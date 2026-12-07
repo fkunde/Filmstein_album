@@ -1,19 +1,20 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { cookies } from 'next/headers'
+import { cookies, headers } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { type AdminRole, findAdminUserById } from '@/lib/auth/adminStore'
+import {
+  createSessionToken,
+  parseSessionToken,
+  readBearerTokenFromHeaderValue,
+  type SessionTokenPayload,
+} from '@/lib/auth/sessionToken'
 
 export const ADMIN_SESSION_COOKIE = 'snapflare_admin_session'
 const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+const DEFAULT_APP_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 180
 const LOCAL_SESSION_SECRET_PATH = path.join(process.cwd(), 'storage', 'admin-session-secret.txt')
-
-type SessionPayload = {
-  sub: string
-  usr: string
-  exp: number
-}
 
 export type AuthenticatedAdminUser = {
   id: string
@@ -37,62 +38,68 @@ function getSessionSecret() {
   return process.env.ADMIN_SESSION_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || getOrCreateLocalSessionSecret()
 }
 
-function encodeBase64Url(value: string) {
-  return Buffer.from(value, 'utf8').toString('base64url')
+export function getAppAccessTokenTtlSeconds() {
+  const raw = Number(process.env.SNAPFLARE_APP_TOKEN_TTL_DAYS)
+  const days = Number.isFinite(raw) && raw > 0 ? Math.min(Math.floor(raw), 365) : DEFAULT_APP_TOKEN_TTL_SECONDS / (60 * 60 * 24)
+  return days * 60 * 60 * 24
 }
 
-function decodeBase64Url(value: string) {
-  return Buffer.from(value, 'base64url').toString('utf8')
-}
-
-function sign(value: string) {
-  return createHmac('sha256', getSessionSecret()).update(value).digest('base64url')
-}
-
-function parseSessionToken(token: string): SessionPayload | null {
-  const [payloadPart, signaturePart] = token.split('.')
-  if (!payloadPart || !signaturePart) return null
-
-  const expectedSignature = sign(payloadPart)
-  const providedBuffer = Buffer.from(signaturePart)
-  const expectedBuffer = Buffer.from(expectedSignature)
-  if (providedBuffer.length !== expectedBuffer.length || !timingSafeEqual(providedBuffer, expectedBuffer)) {
-    return null
+export function buildAdminAccessToken(user: AuthenticatedAdminUser, ttlSeconds = ADMIN_SESSION_TTL_SECONDS) {
+  const payload: SessionTokenPayload = {
+    sub: user.id,
+    usr: user.username,
+    exp: Math.floor(Date.now() / 1000) + Math.max(60, Math.floor(ttlSeconds)),
   }
 
+  return createSessionToken(payload, getSessionSecret())
+}
+
+export function readAppAccessTokenFromRequest(req: Request) {
+  const bearer = readBearerTokenFromHeaderValue(req.headers.get('authorization'))
+  if (bearer) return bearer
+  const customHeader = req.headers.get('x-snapflare-app-token')
+  return customHeader?.trim() || null
+}
+
+function readAppAccessTokenFromHeaders(headerStore: Headers) {
+  const bearer = readBearerTokenFromHeaderValue(headerStore.get('authorization'))
+  if (bearer) return bearer
+  const customHeader = headerStore.get('x-snapflare-app-token')
+  return customHeader?.trim() || null
+}
+
+async function readCookieSessionToken() {
   try {
-    const payload = JSON.parse(decodeBase64Url(payloadPart)) as SessionPayload
-    if (!payload?.sub || !payload?.usr || !payload?.exp) return null
-    if (payload.exp <= Math.floor(Date.now() / 1000)) return null
-    return payload
+    const cookieStore = await cookies()
+    return cookieStore.get(ADMIN_SESSION_COOKIE)?.value || null
   } catch {
     return null
   }
 }
 
-function buildSessionToken(user: AuthenticatedAdminUser) {
-  const payload: SessionPayload = {
-    sub: user.id,
-    usr: user.username,
-    exp: Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SECONDS,
+async function readHeaderSessionToken() {
+  try {
+    const headerStore = await headers()
+    const token = readAppAccessTokenFromHeaders(headerStore)
+    if (process.env.SNAPFLARE_DEBUG_AUTH === '1') {
+      console.error('[debug-auth] bearer', token ? `present len=${token.length}` : 'absent')
+    }
+    return token
+  } catch (error) {
+    if (process.env.SNAPFLARE_DEBUG_AUTH === '1') {
+      console.error('[debug-auth] headers() failed', error instanceof Error ? error.message : error)
+    }
+    return null
   }
-
-  const payloadPart = encodeBase64Url(JSON.stringify(payload))
-  const signaturePart = sign(payloadPart)
-  return `${payloadPart}.${signaturePart}`
 }
 
 async function readSessionPayload() {
-  const cookieStore = await cookies()
-  const token = cookieStore.get(ADMIN_SESSION_COOKIE)?.value
+  const token = (await readCookieSessionToken()) || (await readHeaderSessionToken())
   if (!token) return null
-  return parseSessionToken(token)
+  return parseSessionToken(token, getSessionSecret())
 }
 
-export async function getAuthenticatedAdminUser(): Promise<AuthenticatedAdminUser | null> {
-  const payload = await readSessionPayload()
-  if (!payload) return null
-
+async function resolveAdminUser(payload: SessionTokenPayload): Promise<AuthenticatedAdminUser | null> {
   const adminUser = await findAdminUserById(payload.sub)
   if (!adminUser || adminUser.is_active !== true) {
     return null
@@ -106,9 +113,25 @@ export async function getAuthenticatedAdminUser(): Promise<AuthenticatedAdminUse
   }
 }
 
+export async function getAuthenticatedAdminUser(): Promise<AuthenticatedAdminUser | null> {
+  const payload = await readSessionPayload()
+  if (!payload) return null
+  return resolveAdminUser(payload)
+}
+
+export async function getAdminUserFromSessionToken(token: string) {
+  const payload = parseSessionToken(token, getSessionSecret())
+  if (!payload) return null
+
+  const user = await resolveAdminUser(payload)
+  if (!user) return null
+
+  return { user, payload }
+}
+
 export async function createAdminSession(user: AuthenticatedAdminUser) {
   const cookieStore = await cookies()
-  cookieStore.set(ADMIN_SESSION_COOKIE, buildSessionToken(user), {
+  cookieStore.set(ADMIN_SESSION_COOKIE, buildAdminAccessToken(user, ADMIN_SESSION_TTL_SECONDS), {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'lax',
