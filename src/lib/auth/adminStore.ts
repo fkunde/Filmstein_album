@@ -255,11 +255,22 @@ export async function createAdminInviteCode(
   const normalizedMaxUses = Number.isFinite(maxUses) && maxUses >= 1 ? Math.floor(maxUses) : 1
 
   if (!hasSupabaseServiceRoleKey) {
-    const { data, error } = await supabase.rpc('create_admin_invite_code_for_super_admin', {
-      input_requesting_admin_user_id: createdByAdminUserId,
-      input_role: role,
-      input_max_uses: normalizedMaxUses,
-    })
+    // Only send input_max_uses when it differs from the default, so single-use
+    // codes keep working against a database that has not run the multi-use
+    // migration yet.
+    const { data, error } = await supabase.rpc(
+      'create_admin_invite_code_for_super_admin',
+      normalizedMaxUses > 1
+        ? {
+            input_requesting_admin_user_id: createdByAdminUserId,
+            input_role: role,
+            input_max_uses: normalizedMaxUses,
+          }
+        : {
+            input_requesting_admin_user_id: createdByAdminUserId,
+            input_role: role,
+          },
+    )
 
     if (error) throw error
     const row = Array.isArray(data) ? data[0] : data
