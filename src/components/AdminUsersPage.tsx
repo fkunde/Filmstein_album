@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, Copy, Loader2, ShieldCheck, Ticket, UserCog, Users } from "lucide-react";
+import { Ban, Check, Copy, Loader2, RotateCcw, ShieldCheck, Ticket, UserCog, Users } from "lucide-react";
 
 import Navbar from "@/components/Navbar";
 import { Button } from "@/components/ui/button";
@@ -54,6 +54,7 @@ export default function AdminUsersPage() {
   const [inviteMaxUses, setInviteMaxUses] = useState("1");
   const [loading, setLoading] = useState(true);
   const [creatingInvite, setCreatingInvite] = useState(false);
+  const [updatingInviteId, setUpdatingInviteId] = useState<string | null>(null);
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -110,6 +111,27 @@ export default function AdminUsersPage() {
       setInviteCodes((current) => [body.data!, ...current]);
     } finally {
       setCreatingInvite(false);
+    }
+  };
+
+  const toggleInvite = async (invite: InviteCode, isActive: boolean) => {
+    setUpdatingInviteId(invite.id);
+    setError(null);
+    try {
+      const res = await fetch(`/api/admin/invite-codes/${invite.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isActive }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { success?: boolean; data?: InviteCode; error?: string };
+      if (!res.ok || body.success !== true || !body.data) {
+        setError(body.error ?? "Failed to update invite code");
+        return;
+      }
+      const updated = body.data;
+      setInviteCodes((current) => current.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)));
+    } finally {
+      setUpdatingInviteId(null);
     }
   };
 
@@ -245,16 +267,36 @@ export default function AdminUsersPage() {
                       </td>
                       <td className="px-5 py-4">
                         <span className="rounded-md bg-muted px-2 py-1 text-xs font-medium text-foreground">
-                          {invite.use_count >= invite.max_uses ? "Used up" : invite.is_active ? "Open" : "Inactive"}
+                          {invite.use_count >= invite.max_uses ? "Used up" : invite.is_active ? "Open" : "Disabled"}
                         </span>
                       </td>
                       <td className="px-5 py-4 text-muted-foreground">{invite.used_by_username ?? formatDate(invite.used_at)}</td>
                       <td className="px-5 py-4 text-muted-foreground">{formatDate(invite.created_at)}</td>
                       <td className="px-5 py-4">
-                        <Button type="button" variant="outline" size="sm" onClick={() => void copyInviteCode(invite.code)}>
-                          {copiedCode === invite.code ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                          {copiedCode === invite.code ? "Copied" : "Copy"}
-                        </Button>
+                        <div className="flex items-center gap-2">
+                          <Button type="button" variant="outline" size="sm" onClick={() => void copyInviteCode(invite.code)}>
+                            {copiedCode === invite.code ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                            {copiedCode === invite.code ? "Copied" : "Copy"}
+                          </Button>
+                          {invite.use_count >= invite.max_uses ? null : (
+                            <Button
+                              type="button"
+                              variant={invite.is_active ? "ghost" : "secondary"}
+                              size="sm"
+                              disabled={updatingInviteId === invite.id}
+                              onClick={() => void toggleInvite(invite, !invite.is_active)}
+                            >
+                              {updatingInviteId === invite.id ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : invite.is_active ? (
+                                <Ban className="h-4 w-4" />
+                              ) : (
+                                <RotateCcw className="h-4 w-4" />
+                              )}
+                              {invite.is_active ? "Disable" : "Enable"}
+                            </Button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))

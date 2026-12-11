@@ -312,5 +312,37 @@ export async function findUsableAdminInviteCode(code: string) {
   return normalizeInviteCode(row)
 }
 
+export async function setAdminInviteCodeActive(
+  inviteCodeId: string,
+  isActive: boolean,
+  requestedByAdminUserId?: string,
+) {
+  if (!hasSupabaseServiceRoleKey) {
+    if (!requestedByAdminUserId) {
+      throw new Error('Invite code management requires SUPABASE_SERVICE_ROLE_KEY')
+    }
+
+    const { data, error } = await supabase.rpc('set_admin_invite_code_active_for_super_admin', {
+      input_requesting_admin_user_id: requestedByAdminUserId,
+      input_invite_code_id: inviteCodeId,
+      input_is_active: isActive,
+    })
+
+    if (error) throw error
+    const row = Array.isArray(data) ? data[0] : data
+    return row ? normalizeInviteCode(row as Record<string, unknown>) : null
+  }
+
+  const { data, error } = await supabase
+    .from('admin_invite_codes')
+    .update({ is_active: isActive })
+    .eq('id', inviteCodeId)
+    .select('id, code, role, is_active, expires_at, created_at, created_by_admin_user_id, used_by_admin_user_id, used_at, max_uses, use_count, used_by_admin_users:used_by_admin_user_id(username)')
+    .maybeSingle()
+
+  if (error) throw error
+  return data ? normalizeInviteCode(data as Record<string, unknown>) : null
+}
+
 // Invite code consumption happens inside register_admin_user() so that the
 // use counter, the per-use log and account creation stay in one transaction.
