@@ -33,7 +33,7 @@ export async function GET() {
 
     return Response.json({ success: true, data: { users, inviteCodes }, warning })
   } catch (error) {
-    return Response.json({ success: false, error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })
+    return Response.json({ success: false, error: getErrorMessage(error) }, { status: 500 })
   }
 }
 
@@ -47,6 +47,6 @@ export async function POST(req: Request) {
 
     return Response.json({ success: true, data: inviteCode })
   } catch (error) {
-    return Response.json({ success: false, error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })
+    return Response.json({ success: false, error: getErrorMessage(error) }, { status: 500 })
   }
 }
