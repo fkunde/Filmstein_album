@@ -25,6 +25,8 @@ type InviteCode = {
   used_by_admin_user_id: string | null;
   used_by_username: string | null;
   used_at: string | null;
+  max_uses: number;
+  use_count: number;
 };
 
 type AdminUsersResponse = {
@@ -49,6 +51,7 @@ export default function AdminUsersPage() {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [inviteCodes, setInviteCodes] = useState<InviteCode[]>([]);
   const [inviteRole, setInviteRole] = useState<AdminRole>("admin");
+  const [inviteMaxUses, setInviteMaxUses] = useState("1");
   const [loading, setLoading] = useState(true);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
@@ -57,8 +60,8 @@ export default function AdminUsersPage() {
 
   const stats = useMemo(() => {
     const activeUsers = users.filter((user) => user.is_active).length;
-    const openInvites = inviteCodes.filter((invite) => invite.is_active && !invite.used_by_admin_user_id).length;
-    const usedInvites = inviteCodes.filter((invite) => Boolean(invite.used_by_admin_user_id)).length;
+    const openInvites = inviteCodes.filter((invite) => invite.is_active && invite.use_count < invite.max_uses).length;
+    const usedInvites = inviteCodes.filter((invite) => invite.use_count >= invite.max_uses).length;
     return { activeUsers, openInvites, usedInvites };
   }, [inviteCodes, users]);
 
@@ -97,7 +100,7 @@ export default function AdminUsersPage() {
       const res = await fetch("/api/admin/users", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ role: inviteRole }),
+        body: JSON.stringify({ role: inviteRole, maxUses: Number(inviteMaxUses) || 1 }),
       });
       const body = (await res.json().catch(() => ({}))) as { success?: boolean; data?: InviteCode; error?: string };
       if (!res.ok || body.success !== true || !body.data) {
@@ -165,7 +168,7 @@ export default function AdminUsersPage() {
           <div className="rounded-lg border border-border bg-card p-5">
             <ShieldCheck className="h-5 w-5 text-primary" />
             <p className="mt-4 text-2xl font-semibold text-foreground">{stats.usedInvites}</p>
-            <p className="mt-1 text-sm text-muted-foreground">used invite codes</p>
+            <p className="mt-1 text-sm text-muted-foreground">used-up invite codes</p>
           </div>
         </div>
 
@@ -179,7 +182,7 @@ export default function AdminUsersPage() {
           <div className="flex flex-col gap-4 border-b border-border p-5 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h1 className="text-lg font-semibold text-foreground">Invite codes</h1>
-              <p className="mt-1 text-sm text-muted-foreground">Generate single-use admin registration codes.</p>
+              <p className="mt-1 text-sm text-muted-foreground">Generate admin registration codes. Uses = how many accounts one code can create.</p>
             </div>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
               <select
@@ -191,6 +194,18 @@ export default function AdminUsersPage() {
                 <option value="admin">Admin</option>
                 <option value="super_admin">Super admin</option>
               </select>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                Uses
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={inviteMaxUses}
+                  onChange={(event) => setInviteMaxUses(event.target.value)}
+                  className="h-10 w-20 rounded-md border border-input bg-background px-3 text-sm text-foreground"
+                  aria-label="Invite max uses"
+                />
+              </label>
               <Button type="button" onClick={() => void createInvite()} disabled={creatingInvite}>
                 {creatingInvite ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ticket className="h-4 w-4" />}
                 Generate invite
@@ -204,8 +219,9 @@ export default function AdminUsersPage() {
                 <tr>
                   <th className="px-5 py-3 font-medium">Code</th>
                   <th className="px-5 py-3 font-medium">Role</th>
+                  <th className="px-5 py-3 font-medium">Uses</th>
                   <th className="px-5 py-3 font-medium">Status</th>
-                  <th className="px-5 py-3 font-medium">Used by</th>
+                  <th className="px-5 py-3 font-medium">Last used by</th>
                   <th className="px-5 py-3 font-medium">Created</th>
                   <th className="px-5 py-3 font-medium">Action</th>
                 </tr>
@@ -213,20 +229,23 @@ export default function AdminUsersPage() {
               <tbody className="divide-y divide-border">
                 {loading ? (
                   <tr>
-                    <td className="px-5 py-6 text-muted-foreground" colSpan={6}>Loading...</td>
+                    <td className="px-5 py-6 text-muted-foreground" colSpan={7}>Loading...</td>
                   </tr>
                 ) : inviteCodes.length === 0 ? (
                   <tr>
-                    <td className="px-5 py-6 text-muted-foreground" colSpan={6}>No invite codes yet.</td>
+                    <td className="px-5 py-6 text-muted-foreground" colSpan={7}>No invite codes yet.</td>
                   </tr>
                 ) : (
                   inviteCodes.map((invite) => (
                     <tr key={invite.id}>
                       <td className="px-5 py-4 font-mono text-sm text-foreground">{invite.code}</td>
                       <td className="px-5 py-4 text-muted-foreground">{invite.role === "super_admin" ? "Super admin" : "Admin"}</td>
+                      <td className="px-5 py-4 text-muted-foreground">
+                        {invite.use_count} / {invite.max_uses}
+                      </td>
                       <td className="px-5 py-4">
                         <span className="rounded-md bg-muted px-2 py-1 text-xs font-medium text-foreground">
-                          {invite.used_by_admin_user_id ? "Used" : invite.is_active ? "Open" : "Inactive"}
+                          {invite.use_count >= invite.max_uses ? "Used up" : invite.is_active ? "Open" : "Inactive"}
                         </span>
                       </td>
                       <td className="px-5 py-4 text-muted-foreground">{invite.used_by_username ?? formatDate(invite.used_at)}</td>

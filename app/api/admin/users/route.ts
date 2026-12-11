@@ -43,7 +43,11 @@ export async function POST(req: Request) {
     if (auth instanceof Response) return auth
 
     const body = await req.json().catch(() => ({}))
-    const inviteCode = await createAdminInviteCode(auth.id, normalizeRole(body?.role))
+    const requestedMaxUses = Number(body?.maxUses)
+    const maxUses = Number.isFinite(requestedMaxUses) && requestedMaxUses >= 1
+      ? Math.min(Math.floor(requestedMaxUses), 1000)
+      : 1
+    const inviteCode = await createAdminInviteCode(auth.id, normalizeRole(body?.role), maxUses)
 
     return Response.json({ success: true, data: inviteCode })
   } catch (error) {

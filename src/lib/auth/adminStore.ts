@@ -26,6 +26,8 @@ export type AdminInviteCodeRecord = {
   used_by_admin_user_id: string | null
   used_at: string | null
   used_by_username: string | null
+  max_uses: number
+  use_count: number
 }
 
 function normalizeRole(value: unknown): AdminRole {
@@ -63,6 +65,16 @@ function normalizePublicUser(row: Record<string, unknown>): AdminUserPublicRecor
   }
 }
 
+function toPositiveInt(value: unknown, fallback: number) {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback
+}
+
+function toNonNegativeInt(value: unknown, fallback: number) {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallback
+}
+
 function normalizeInviteCode(row: Record<string, unknown>): AdminInviteCodeRecord {
   const usedBy = row.used_by_admin_users
   const usedByUser = typeof usedBy === 'object' && usedBy !== null ? usedBy as Record<string, unknown> : null
@@ -79,6 +91,8 @@ function normalizeInviteCode(row: Record<string, unknown>): AdminInviteCodeRecor
     used_by_admin_user_id: typeof row.used_by_admin_user_id === 'string' ? row.used_by_admin_user_id : null,
     used_at: typeof row.used_at === 'string' ? row.used_at : null,
     used_by_username: directUsedByUsername ?? (typeof usedByUser?.username === 'string' ? usedByUser.username : null),
+    max_uses: toPositiveInt(row.max_uses, 1),
+    use_count: toNonNegativeInt(row.use_count, 0),
   }
 }
 
@@ -226,18 +240,25 @@ export async function listAdminInviteCodes(requestedByAdminUserId?: string) {
 
   const { data, error } = await supabase
     .from('admin_invite_codes')
-    .select('id, code, role, is_active, expires_at, created_at, created_by_admin_user_id, used_by_admin_user_id, used_at, used_by_admin_users:used_by_admin_user_id(username)')
+    .select('id, code, role, is_active, expires_at, created_at, created_by_admin_user_id, used_by_admin_user_id, used_at, max_uses, use_count, used_by_admin_users:used_by_admin_user_id(username)')
     .order('created_at', { ascending: false })
 
   if (error) throw error
   return (data ?? []).map((row) => normalizeInviteCode(row as Record<string, unknown>))
 }
 
-export async function createAdminInviteCode(createdByAdminUserId: string, role: AdminRole = 'admin') {
+export async function createAdminInviteCode(
+  createdByAdminUserId: string,
+  role: AdminRole = 'admin',
+  maxUses: number = 1,
+) {
+  const normalizedMaxUses = Number.isFinite(maxUses) && maxUses >= 1 ? Math.floor(maxUses) : 1
+
   if (!hasSupabaseServiceRoleKey) {
     const { data, error } = await supabase.rpc('create_admin_invite_code_for_super_admin', {
       input_requesting_admin_user_id: createdByAdminUserId,
       input_role: role,
+      input_max_uses: normalizedMaxUses,
     })
 
     if (error) throw error
@@ -248,8 +269,8 @@ export async function createAdminInviteCode(createdByAdminUserId: string, role: 
   const code = `SF-${randomBytes(5).toString('hex').toUpperCase()}`
   const { data, error } = await supabase
     .from('admin_invite_codes')
-    .insert([{ code, role, created_by_admin_user_id: createdByAdminUserId, is_active: true }])
-    .select('id, code, role, is_active, expires_at, created_at, created_by_admin_user_id, used_by_admin_user_id, used_at')
+    .insert([{ code, role, max_uses: normalizedMaxUses, use_count: 0, created_by_admin_user_id: createdByAdminUserId, is_active: true }])
+    .select('id, code, role, is_active, expires_at, created_at, created_by_admin_user_id, used_by_admin_user_id, used_at, max_uses, use_count')
     .maybeSingle()
 
   if (error) throw error
@@ -264,7 +285,7 @@ export async function findUsableAdminInviteCode(code: string) {
   const normalizedCode = code.trim().toUpperCase()
   const { data, error } = await supabase
     .from('admin_invite_codes')
-    .select('id, code, role, is_active, expires_at, used_by_admin_user_id')
+    .select('id, code, role, is_active, expires_at, used_by_admin_user_id, max_uses, use_count')
     .ilike('code', normalizedCode)
     .maybeSingle()
 
@@ -274,20 +295,11 @@ export async function findUsableAdminInviteCode(code: string) {
   const row = data as Record<string, unknown>
   const expiresAt = typeof row.expires_at === 'string' ? new Date(row.expires_at) : null
   if (row.is_active === false) return null
-  if (typeof row.used_by_admin_user_id === 'string' && row.used_by_admin_user_id.length > 0) return null
+  const maxUses = toPositiveInt(row.max_uses, 1)
+  if (toNonNegativeInt(row.use_count, 0) >= maxUses) return null
   if (expiresAt && expiresAt.getTime() <= Date.now()) return null
   return normalizeInviteCode(row)
 }
 
-export async function markAdminInviteCodeUsed(codeId: string, usedByAdminUserId: string) {
-  if (!hasSupabaseServiceRoleKey) {
-    throw new Error('Invite code management requires SUPABASE_SERVICE_ROLE_KEY')
-  }
-
-  const { error } = await supabase
-    .from('admin_invite_codes')
-    .update({ used_by_admin_user_id: usedByAdminUserId, used_at: new Date().toISOString(), is_active: false })
-    .eq('id', codeId)
-
-  if (error) throw error
-}
+// Invite code consumption happens inside register_admin_user() so that the
+// use counter, the per-use log and account creation stay in one transaction.
