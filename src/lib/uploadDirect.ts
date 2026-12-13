@@ -1,5 +1,6 @@
 import path from 'node:path'
 import crypto from 'node:crypto'
+import {enqueueBlink} from '@/lib/enqueueBlink'
 import sharp from 'sharp'
 import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 
@@ -988,6 +989,7 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
       reason: warnings.length > 0 ? `completed with ${warnings.length} warning(s)` : session.reason,
     })
 
+    if(session.upload_source!=='customer_qr')enqueueBlink(targetProjectId,createdFileIds.display)
     if (createdNewPhoto) {
       await maybeAutoQueuePhoto({
         projectId: targetProjectId,

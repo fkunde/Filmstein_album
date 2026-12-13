@@ -32,6 +32,7 @@ import PhotoGrid, { type ViewMode } from "@/components/PhotoGrid";
 import StatusBadge from "@/components/StatusBadge";
 import AlbumTree from "@/components/AlbumTree";
 import ColorFilterBar from "@/components/ColorFilterBar";
+import BlinkPanel from "./BlinkPanel";
 import UploadPanel from "@/components/UploadPanel";
 import ProjectEditDialog from "@/components/ProjectEditDialog";
 import ShareModal from "@/components/ShareModal";
@@ -1139,6 +1140,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
           </p>
         )}
 
+        {project&&!loading&&!error&&<BlinkPanel key={projectId} projectId={projectId} photos={photos}/>}
         <div className="flex flex-col gap-3 lg:flex-row lg:gap-6">
           {showSidebar && (
             <aside className="w-full shrink-0 space-y-4 lg:w-56">

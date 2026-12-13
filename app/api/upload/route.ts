@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import {enqueueBlink} from '@/lib/enqueueBlink'
 import sharp from 'sharp'
 import { supabase } from '../../../src/lib/supabase/server'
 import { requireAdminApiAuth } from '@/lib/auth/session'
@@ -866,6 +867,7 @@ export async function POST(req: Request) {
       return new Response(JSON.stringify({ success: false, error: updateError.message }), { status: 500 });
     }
 
+    enqueueBlink(targetProjectId,createdFileIds.display)
     return new Response(JSON.stringify({
       success: true,
       url: displayUrl || null,
