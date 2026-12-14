@@ -60,27 +60,35 @@ export default function BlinkPanel({projectId,photos}:{projectId:string;photos:P
     let disposed=false
     let timer:number
     let revision=""
-    let delay=3000
+    let delay=5000
+    let failures=0
+    const controller=new AbortController()
     async function read(){
       if(disposed)return
       try{
         if(!document.hidden){
-          const res=await fetch(endpoint+'?revision='+revision,{cache:'no-store'})
+          const res=await fetch(endpoint+'?revision='+revision,{cache:'no-store',signal:controller.signal})
           if(!res.ok)throw Error()
           const value:Status=await res.json()
           if(!disposed){
             setStatus(old=>({...value,checks:value.checks??old?.checks??[]}))
             setError(false)
-            delay=value.online?3000:10000
+            failures=0
+            delay=value.online&&value.revision!==revision?5000:Math.min(30000,delay*2)
             revision=value.revision||""
-            if(!value.enabled)setKey('')
+            if(!value.enabled){setKey('');return}
           }
         }
-      }catch{if(!disposed){setError(true);revision='';delay=20000}}
+      }catch{
+        if(disposed)return
+        setError(true)
+        if(++failures>=3)return
+        delay=15000*failures
+      }
       if(!disposed)timer=window.setTimeout(read,delay)
     }
     void read()
-    return ()=>{disposed=true;clearTimeout(timer)}
+    return ()=>{disposed=true;controller.abort();clearTimeout(timer)}
   },[endpoint,open,busy])
 
   async function change(action:'pair'|'stop'|'retry'){

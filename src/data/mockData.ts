@@ -93,6 +93,8 @@ export interface AdminUserIdentity {
 }
 
 export interface Photo {
+  revision?: string;
+  projectId?: string;
   id: string;
   url: string;
   file_url: string;

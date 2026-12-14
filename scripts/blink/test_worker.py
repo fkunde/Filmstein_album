@@ -39,3 +39,7 @@ class TestWorker(TestCase):
         self.assertEqual(len(server.sent),1)
         self.assertEqual(sum(r['state']=='failed' for r in server.sent[0]),1)
         self.assertTrue(all(set(r)=={'file','lease','state','boxes','source'} for r in server.sent[0]))
+
+    def test_idle_delay(self):
+        from worker import idle_delay
+        self.assertEqual([idle_delay(i) for i in [1,3,6,9,12,100000]], [3,6,12,24,30,30])

@@ -1,8 +1,9 @@
-import {randomBytes,randomUUID} from 'node:crypto'
+import {randomBytes} from 'node:crypto'
 import {requireAdminApiAuth} from '@/lib/auth/session'
 import {getProjectPermissionContext} from '@/lib/auth/projectPermissions'
-import {supabase,hasSupabaseServiceRoleKey} from '@/lib/supabase/server'
-import {configured,hashKey,type Check} from '@/lib/blink'
+import {blinkDb} from '@/lib/blinkDb'
+import {rememberBlink} from '@/lib/enqueueBlink'
+import {configured,hashKey} from '@/lib/blink'
 
 type Context={params:Promise<{id:string}>}
 const reply=(status:number,data:unknown={})=>Response.json(data,{status,headers:{'Cache-Control':'private, no-store'}})
@@ -10,7 +11,6 @@ const reply=(status:number,data:unknown={})=>Response.json(data,{status,headers:
 async function access(context:Context){
   const auth=await requireAdminApiAuth()
   if(auth instanceof Response)return auth
-  if(!hasSupabaseServiceRoleKey)return reply(503)
   const {id}=await context.params
   const p=await getProjectPermissionContext(auth,id)
   if(!p.canManageProject)return reply(403)
@@ -21,20 +21,11 @@ export async function GET(request:Request,context:Context){
   const scope=await access(context)
   if(scope instanceof Response)return scope
   const {id,owner}=scope
-  const {data,error}=await supabase.from('blink_projects').select('last_seen,revision').eq('project_id',id).maybeSingle()
-  if(error)return reply(503)
-  if(!data)return reply(200,{enabled:false,owner,checks:[]})
-  const summary={enabled:true,owner,revision:data.revision,online:Date.parse(data.last_seen)>Date.now()-120000}
-  if(new URL(request.url).searchParams.get('revision')===data.revision)return reply(200,summary)
-  const checks:Check[]=[]
-  for(let start=0;;start+=500){
-    const page=await supabase.from('blink_checks').select('file_id,state,boxes,source')
-      .eq('project_id',id).order('file_id').range(start,start+499)
-    if(page.error)return reply(503)
-    checks.push(...page.data)
-    if(page.data.length<500)break
-  }
-  return reply(200,{...summary,checks})
+  const revision=new URL(request.url).searchParams.get('revision')
+  const data=await blinkDb({action:'status',id,revision}).catch(()=>null)
+  if(!data)return reply(503)
+  rememberBlink(id,data.enabled)
+  return reply(200,{...data,owner})
 }
 
 export async function POST(request:Request,context:Context){
@@ -47,19 +38,14 @@ export async function POST(request:Request,context:Context){
   if(body?.action==='pair'){
     if(!configured())return reply(503)
     const token='sfblink_'+randomBytes(32).toString('hex')
-    const {error}=await supabase.from('blink_projects').upsert({project_id:id,token_hash:hashKey(token),last_seen:null,scanned_at:null,revision:randomUUID()})
-    return error?reply(503):reply(200,{token})
+    if(!await blinkDb({action:'pair',id,hash:hashKey(token)}).catch(()=>false))return reply(503)
+    rememberBlink(id,true)
+    return reply(200,{token})
   }
-  if(body?.action==='stop'){
-    const {error}=await supabase.from('blink_projects').delete().eq('project_id',id)
-    return reply(error?503:200)
-  }
-  if(body?.action==='retry'){
-    const {error}=await supabase.from('blink_checks').update({state:'queued',attempts:0,available_at:new Date().toISOString()})
-      .eq('project_id',id).eq('state','failed')
-    if(error)return reply(503)
-    const refresh=await supabase.from('blink_projects').update({revision:randomUUID()}).eq('project_id',id)
-    return reply(refresh.error?503:200)
+  if(body?.action==='stop'||body?.action==='retry'){
+    if(!await blinkDb({action:body.action,id}).catch(()=>false))return reply(503)
+    rememberBlink(id,body.action!=='stop')
+    return reply(200)
   }
   return reply(400)
 }

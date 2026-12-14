@@ -1,3 +1,4 @@
+import {shortCache,type Snapshot} from "@/lib/photoPolling"
 import { supabase } from '@/lib/supabase/server'
 import { mapRowToProject } from '@/lib/mapProject'
 import { requireAdminApiAuth } from '@/lib/auth/session'
@@ -16,12 +17,39 @@ type RouteContext = { params: Promise<{ id: string }> }
 
 type FileRow = PhotoFileRow
 
+async function pages<T>(read:(start:number,end:number)=>PromiseLike<{data:T[]|null;error:{message:string}|null}>){
+  const rows:T[]=[]
+  for(let offset=0;;offset+=500){
+    const {data,error}=await read(offset,offset+499)
+    if(error)return {data:[],error}
+    rows.push(...(data??[]))
+    if(!data||data.length<500)return {data:rows,error:null}
+  }
+}
+
+const snapshots=shortCache<Snapshot[]>(2000)
+
+async function statusRows(id:string,ids:string[]){
+  const query=supabase.from("photos")
+    .select("global_photo_id,updated_at,state:metadata->pending_upload->>status")
+    .eq("project_id",id).is("metadata->>bin_id",null).order("global_photo_id")
+  if(ids.length)query.in("global_photo_id",ids)
+  const {data,error}=await pages((a,b)=>query.range(a,b))
+  if(error)throw Error(error.message)
+  if(data.some(row=>row.state==="uploaded")){
+    void runDirectUploadProcessingBatch(3,id).catch(()=>console.error("Upload processing unavailable"))
+  }
+  return data as Snapshot[]
+}
+
 export async function GET(req: Request, context: RouteContext) {
   try {
     const { id } = await context.params
     const url = new URL(req.url)
     const publishedOnly = url.searchParams.get('publishedOnly') === 'true'
 
+    const subset=publishedOnly?[]:url.searchParams.getAll("photo")
+    if(subset.length>100||subset.some(v=>!v||v.length>100))return Response.json({}, {status:400})
     if (!publishedOnly) {
       const auth = await requireAdminApiAuth()
       if (auth instanceof Response) return auth
@@ -32,6 +60,10 @@ export async function GET(req: Request, context: RouteContext) {
       if (!permission.canAccessProject) {
         return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
       }
+    }
+    if(!publishedOnly&&url.searchParams.get("snapshot")==="1"){
+      const rows=await snapshots(JSON.stringify([id,subset]),()=>statusRows(id,subset))
+      return Response.json({rows},{headers:{"Cache-Control":"private, no-store"}})
     }
     const viewerSessionId = url.searchParams.get('viewerSessionId')?.trim() || null
 
@@ -77,6 +109,7 @@ export async function GET(req: Request, context: RouteContext) {
       .select('global_photo_id, project_id, folder_id, original_file_id, retouched_file_id, color_label, status, metadata, updated_at, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at')
       .eq('project_id', id)
 
+    if(subset.length)photosQuery=photosQuery.in("global_photo_id",subset)
     if (publishedOnly) {
       photosQuery = photosQuery.eq('is_published', true)
     }
@@ -128,11 +161,11 @@ export async function GET(req: Request, context: RouteContext) {
         ? row.metadata as Record<string, unknown>
         : null
       const pendingUpload = metadata?.pending_upload
-      return Boolean(pendingUpload && typeof pendingUpload === 'object')
+      return Boolean(pendingUpload && typeof pendingUpload === 'object' && (pendingUpload as Record<string,unknown>).status === 'uploaded')
     })
 
     if (hasPendingPlaceholder) {
-      void runDirectUploadProcessingBatch(3).catch((error) => {
+      void runDirectUploadProcessingBatch(3,id).catch((error) => {
         console.error('[projects/:id] placeholder batch trigger failed:', error)
       })
     }

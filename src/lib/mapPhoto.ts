@@ -76,6 +76,7 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
 
   return {
     id: toStringValue(row.global_photo_id) || toStringValue(row.id),
+    revision: toStringValue(row.updated_at)||undefined,
     projectId: toStringValue(row.project_id),
     url: thumbUrl || displayUrl || downloadUrl,
     file_url: downloadUrl || displayUrl || thumbUrl,

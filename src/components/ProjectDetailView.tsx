@@ -32,6 +32,7 @@ import PhotoGrid, { type ViewMode } from "@/components/PhotoGrid";
 import StatusBadge from "@/components/StatusBadge";
 import AlbumTree from "@/components/AlbumTree";
 import ColorFilterBar from "@/components/ColorFilterBar";
+import {usePhotoPolling} from "./usePhotoPolling"
 import BlinkPanel from "./BlinkPanel";
 import UploadPanel from "@/components/UploadPanel";
 import ProjectEditDialog from "@/components/ProjectEditDialog";
@@ -452,16 +453,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
     }
   }, [projectId]);
 
-  useEffect(() => {
-    const hasProcessingPhotos = photos.some((photo) => Boolean(photo.processingState) && photo.processingState !== "failed");
-    if (!hasProcessingPhotos) return;
-
-    const timer = window.setInterval(() => {
-      void refreshPhotos();
-    }, 3000);
-
-    return () => window.clearInterval(timer);
-  }, [photos, refreshPhotos]);
+  const polling=usePhotoPolling(projectId,photos,setPhotos)
 
   const toggleColorFilter = useCallback((color: ColorLabel) => {
     setColorFilter((prev) => prev.includes(color) ? prev.filter((value) => value !== color) : [...prev, color]);
@@ -509,6 +501,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
   }, [projectId])
 
   const handleRefresh = async () => {
+    polling.restart();
     await Promise.all([refreshPhotos(), refreshFolders()]);
   };
 
@@ -1140,6 +1133,10 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
           </p>
         )}
 
+        {polling.paused&&<div role="status" className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+          Automatic photo updates paused. Your uploads have not been cancelled.
+          <Button size="sm" variant="outline" onClick={handleRefresh}>Refresh</Button>
+        </div>}
         {project&&!loading&&!error&&<BlinkPanel key={projectId} projectId={projectId} photos={photos}/>}
         <div className="flex flex-col gap-3 lg:flex-row lg:gap-6">
           {showSidebar && (
@@ -1509,7 +1506,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
         initialFolderId={activeAlbum !== 'all' ? activeAlbum : undefined}
         folders={folders}
         onFolderCreated={refreshFolders}
-        onUploadDone={refreshPhotos}
+        onUploadDone={handleRefresh}
       />
 
       {project && (

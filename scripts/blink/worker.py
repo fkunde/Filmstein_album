@@ -155,6 +155,9 @@ def process_batch(server,model,local,pool):
             last=time.monotonic()
     return len(jobs)
 
+def idle_delay(empty_batches):
+    return min(30, 3 * 2 ** min(4, empty_batches // 3))
+
 def main():
     base=input('相册网站地址（回车使用 https://snapflare.filmstein.com）\n').strip() or 'https://snapflare.filmstein.com'
     print('即将连接',origin(base))
@@ -169,25 +172,33 @@ def main():
             folder=parts[0]
     local=LocalPhotos(folder)
     print('启动检测，照片只在内存处理。按 Ctrl+C 停止。',flush=True)
-    idle=0
+    idle=failures=0
     with make_model() as model, ThreadPoolExecutor(max_workers=WINDOW) as pool:
         while True:
             try:
-                if process_batch(server,model,local,pool):
+                count=process_batch(server,model,local,pool)
+                failures=0
+                if count:
                     idle=0
                     continue
                 if not idle:
                     print('已连接，等待新照片。',flush=True)
                 idle+=1
-                time.sleep(2 if idle<60 else 8)
+                time.sleep(idle_delay(idle))
             except error.HTTPError as exc:
                 if exc.code in (401,403,404):
                     sys.exit('配对已失效或服务未部署，请检查项目设置。')
-                print('服务器响应',exc.code,'，30 秒后重试。',flush=True)
-                time.sleep(30)
+                print('服务器响应',exc.code,flush=True)
             except (OSError,ValueError,KeyError,TypeError):
-                print('相册暂时不可用，30 秒后重试。',flush=True)
-                time.sleep(30)
+                print('相册暂时不可用。',flush=True)
+            else:
+                continue
+            failures+=1
+            if failures>=4:
+                sys.exit('连续连接失败，已暂停。请在服务恢复后重新启动。')
+            delay=30*2**(failures-1)
+            print(delay,'秒后重试。',flush=True)
+            time.sleep(delay)
 
 if __name__=='__main__':
     try: main()

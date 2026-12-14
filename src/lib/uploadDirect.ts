@@ -565,14 +565,15 @@ export async function claimUploadSessionForProcessing(sessionId: string) {
   return data
 }
 
-export async function runDirectUploadProcessingBatch(limit = 3) {
-  const { data: candidates, error } = await supabase
+export async function runDirectUploadProcessingBatch(limit = 3, projectId?:string) {
+  const queue = supabase
     .from('upload_sessions')
     .select('id')
     .eq('status', 'uploaded')
     .order('created_at', { ascending: true })
     .limit(Math.max(1, Math.min(limit, 20)))
 
+  const { data: candidates, error } = await (projectId?queue.eq("project_id",projectId):queue)
   if (error) throw error
 
   const results: Array<{ sessionId: string; success: boolean; error?: string }> = []

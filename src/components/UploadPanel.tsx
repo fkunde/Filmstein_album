@@ -432,9 +432,8 @@ const UploadPanelContent = ({
       }
       const ok = await uploadOne(file);
       if (ok) completed += 1;
-      onUploadDone?.(completed);
     }
-    onUploadDone?.(completed);
+    if (completed) onUploadDone?.(completed);
   };
 
   const handleUpload = async () => {
