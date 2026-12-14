@@ -140,34 +140,93 @@ export default function PublicUploadPage() {
     return () => window.clearInterval(tick);
   }, [completionNotice, config?.albumUrl, router]);
 
+  const pendingSessionKey = useMemo(
+    () =>
+      uploadItems
+        .filter((item) => item.sessionId && (item.status === "uploaded" || item.status === "processing"))
+        .map((item) => `${item.id}:${item.sessionId}`)
+        .join(","),
+    [uploadItems],
+  );
+
   useEffect(() => {
-    if (!token) return;
-    const pendingSessions = uploadItems.filter((item) => item.sessionId && (item.status === "uploaded" || item.status === "processing"));
-    if (pendingSessions.length === 0) return;
+    if (!token || !pendingSessionKey) return;
+    const targets = pendingSessionKey.split(",").map((entry) => {
+      const idx = entry.indexOf(":");
+      return { id: entry.slice(0, idx), sessionId: entry.slice(idx + 1) };
+    });
 
-    const timer = window.setInterval(() => {
-      void Promise.all(pendingSessions.map(async (item) => {
-        const res = await fetch(`/api/public-upload/${token}/sessions/${item.sessionId}`, { cache: "no-store" });
-        const body = await res.json().catch(() => ({}));
-        if (!res.ok || body.success !== true || !body.data) return;
+    let disposed = false;
+    let timer: number | undefined;
+    let attempt = 0;
+    let failures = 0;
+    const startedAt = Date.now();
+    const MAX_POLL_MS = 10 * 60_000;
+    const controller = new AbortController();
 
-        const status = body.data.status as UploadSessionStatus;
-        const message = status === "completed"
-          ? "Upload complete."
-          : status === "processing"
-            ? "Upload received. Processing…"
-            : status === "uploaded"
-              ? "Upload successful."
-              : status === "failed"
-                ? (body.data.processing_error || "Upload failed")
-                : "Preparing upload…";
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (disposed || document.hidden || failures >= 4 || Date.now() - startedAt >= MAX_POLL_MS) return;
+      const delay = Math.min(15_000, 2000 * 2 ** Math.min(3, Math.floor(attempt / 3) + failures));
+      timer = window.setTimeout(() => void check(), delay);
+    };
 
-        setUploadItems((prev) => prev.map((entry) => entry.id === item.id ? { ...entry, status, message } : entry));
-      }));
-    }, 1500);
+    const check = async () => {
+      if (disposed || document.hidden) return;
+      try {
+        let progressed = false;
+        await Promise.all(targets.map(async (item) => {
+          const res = await fetch(`/api/public-upload/${token}/sessions/${item.sessionId}`, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok || body.success !== true || !body.data) return;
 
-    return () => window.clearInterval(timer);
-  }, [token, uploadItems]);
+          const status = body.data.status as UploadSessionStatus;
+          if (status === "completed" || status === "failed") progressed = true;
+          const message = status === "completed"
+            ? "Upload complete."
+            : status === "processing"
+              ? "Upload received. Processing…"
+              : status === "uploaded"
+                ? "Upload successful."
+                : status === "failed"
+                  ? (body.data.processing_error || "Upload failed")
+                  : "Preparing upload…";
+
+          setUploadItems((prev) => prev.map((entry) =>
+            entry.id === item.id && (entry.status !== status || entry.message !== message)
+              ? { ...entry, status, message }
+              : entry,
+          ));
+        }));
+        failures = 0;
+        attempt = progressed ? 0 : attempt + 1;
+      } catch {
+        if (!controller.signal.aborted) failures += 1;
+      }
+      schedule();
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer);
+      } else {
+        void check();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    schedule();
+
+    return () => {
+      disposed = true;
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [token, pendingSessionKey]);
 
   const summary = useMemo(() => {
     if (!config) return "";

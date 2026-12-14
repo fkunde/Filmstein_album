@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase/server'
 import { requireAdminApiAuth } from '@/lib/auth/session'
+import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 
 const ALLOWED_COLORS = new Set(['red', 'green', 'blue', 'yellow', 'purple'])
 
@@ -79,6 +80,8 @@ export async function POST(req: Request, context: RouteContext) {
     if (tagsError) {
       return Response.json({ success: false, error: tagsError.message }, { status: 500 })
     }
+
+    invalidateProjectReadCaches(projectId)
 
     return Response.json({
       success: true,

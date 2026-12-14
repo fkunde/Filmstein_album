@@ -1,4 +1,5 @@
-import { projectReadCache } from '@/lib/projectReadCache'
+import { createHash } from 'node:crypto'
+import { invalidateProjectReadCaches, projectReadCache } from '@/lib/projectReadCache'
 import {shortCache,type Snapshot} from "@/lib/photoPolling"
 import { supabase } from '@/lib/supabase/server'
 import { mapRowToProject } from '@/lib/mapProject'
@@ -12,7 +13,7 @@ import fs from 'node:fs/promises'
 import { buildLegacyCopyFromPhotoFile } from '@/lib/photoFileCopies'
 import { getWatermarkVersionSignature } from '@/lib/clientWatermark'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, hashSharePassword, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
-import { runDirectUploadProcessingBatch } from '@/lib/uploadDirect'
+import { reconcileStalePendingUploads, runDirectUploadProcessingBatch } from '@/lib/uploadDirect'
 
 type RouteContext = { params: Promise<{ id: string }> }
 
@@ -39,6 +40,10 @@ async function statusRows(id:string,ids:string[]){
   if(error)throw Error(error.message)
   if(data.some(row=>row.state==="uploaded")){
     void runDirectUploadProcessingBatch(3,id).catch(()=>console.error("Upload processing unavailable"))
+  }
+  const staleCutoff=Date.now()-15*60_000
+  if(data.some(row=>row.state&&row.state!=="failed"&&row.updated_at&&Date.parse(row.updated_at)<staleCutoff)){
+    void reconcileStalePendingUploads(id).catch(()=>undefined)
   }
   return data as Snapshot[]
 }
@@ -78,10 +83,41 @@ async function readFiles(photoIds:string[]) {
     return rows
 }
 
+async function readAdminTagsAndMarks(id: string, photoIds: string[]) {
+  if (photoIds.length === 0) {
+    return {
+      adminTags: [] as Array<{ photo_id: string; color: string | null }>,
+      clientMarks: [] as Array<{ photo_id: string; viewer_session_id: string | null; created_at: string | null }>,
+    }
+  }
+  const [adminTagsResult, clientMarksResult] = await Promise.all([
+    supabase
+      .from('photo_admin_color_tags')
+      .select('photo_id, color')
+      .eq('project_id', id)
+      .in('photo_id', photoIds),
+    supabase
+      .from('photo_client_marks')
+      .select('photo_id, viewer_session_id, created_at')
+      .eq('project_id', id)
+      .in('photo_id', photoIds),
+  ])
+  if (adminTagsResult.error) throw new Error(adminTagsResult.error.message)
+  if (clientMarksResult.error) throw new Error(clientMarksResult.error.message)
+  return {
+    adminTags: (adminTagsResult.data ?? []) as Array<{ photo_id: string; color: string | null }>,
+    clientMarks: (clientMarksResult.data ?? []) as Array<{ photo_id: string; viewer_session_id: string | null; created_at: string | null }>,
+  }
+}
+
 async function readAdminLibrary(id:string) {
   const photos=await readPhotos(id,[],false)
-  const files=await readFiles(photos.map(row=>row.global_photo_id))
-  return {photos,files}
+  const photoIds=photos.map(row=>row.global_photo_id)
+  const [files, tagsAndMarks]=await Promise.all([
+    readFiles(photoIds),
+    readAdminTagsAndMarks(id, photoIds),
+  ])
+  return {photos,files,adminTags:tagsAndMarks.adminTags,clientMarks:tagsAndMarks.clientMarks}
 }
 const adminReads=projectReadCache<Awaited<ReturnType<typeof readAdminLibrary>>>()
 
@@ -101,34 +137,41 @@ export async function GET(req: Request, context: RouteContext) {
 
     const subset=publishedOnly?[]:url.searchParams.getAll("photo")
     if(subset.length>100||subset.some(v=>!v||v.length>100))return Response.json({}, {status:400})
+    const isSnapshot = !publishedOnly && url.searchParams.get("snapshot") === "1"
+    let cachedProjectRow: Record<string, unknown> | null = null
     if (!publishedOnly) {
       const auth = await requireAdminApiAuth()
       if (auth instanceof Response) return auth
-      const permission = await getProjectPermissionContext(auth, id)
+      const permission = await getProjectPermissionContext(auth, id, { includeProjectRow: !isSnapshot })
       if (!permission.exists) {
         return Response.json({ success: false, error: 'Not found' }, { status: 404 })
       }
       if (!permission.canAccessProject) {
         return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
       }
+      cachedProjectRow = permission.projectRow ?? null
     }
-    if(!publishedOnly&&url.searchParams.get("snapshot")==="1"){
+    if(isSnapshot){
       const rows=await snapshots(JSON.stringify([id,subset]),()=>statusRows(id,subset))
       return Response.json({rows},{headers:{"Cache-Control":"private, no-store"}})
     }
     const viewerSessionId = url.searchParams.get('viewerSessionId')?.trim() || null
 
-    const { data: projectRow, error: projectError } = await supabase
-      .from('projects')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle()
+    let projectRow = cachedProjectRow
+    if (!projectRow) {
+      const { data: fetchedProjectRow, error: projectError } = await supabase
+        .from('projects')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle()
 
-    if (projectError) {
-      return Response.json(
-        { success: false, error: projectError.message },
-        { status: 500 },
-      )
+      if (projectError) {
+        return Response.json(
+          { success: false, error: projectError.message },
+          { status: 500 },
+        )
+      }
+      projectRow = fetchedProjectRow as Record<string, unknown> | null
     }
 
     if (!projectRow) {
@@ -206,6 +249,23 @@ export async function GET(req: Request, context: RouteContext) {
       })
     }
 
+    const staleCutoffMs = Date.now() - 15 * 60_000
+    const hasStalePlaceholder = !publishedOnly && photoRows.some((row) => {
+      const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? row.metadata as Record<string, unknown>
+        : null
+      const pendingUpload = metadata?.pending_upload && typeof metadata.pending_upload === 'object'
+        ? metadata.pending_upload as Record<string, unknown>
+        : null
+      const status = typeof pendingUpload?.status === 'string' ? pendingUpload.status : null
+      if (!status || status === 'failed') return false
+      const updatedMs = typeof row.updated_at === 'string' ? Date.parse(row.updated_at) : NaN
+      return Number.isFinite(updatedMs) && updatedMs < staleCutoffMs
+    })
+    if (hasStalePlaceholder) {
+      void reconcileStalePendingUploads(id).catch(() => undefined)
+    }
+
     const photoIds = photoRows.map((row) => row.global_photo_id)
 
     const filesByPhotoId = new Map<string, FileRow[]>()
@@ -224,17 +284,10 @@ export async function GET(req: Request, context: RouteContext) {
     const clientMarkedPhotoIds = new Set<string>()
 
     if (photoIds.length > 0) {
-      const [adminTagsResult, clientMarksResult, viewerMarksResult] = await Promise.all([
-        supabase
-          .from('photo_admin_color_tags')
-          .select('photo_id, color')
-          .eq('project_id', id)
-          .in('photo_id', photoIds),
-        supabase
-          .from('photo_client_marks')
-          .select('photo_id, viewer_session_id, created_at')
-          .eq('project_id', id)
-          .in('photo_id', photoIds),
+      const [tagsAndMarks, viewerMarksResult] = await Promise.all([
+        library
+          ? Promise.resolve({ adminTags: library.adminTags, clientMarks: library.clientMarks })
+          : readAdminTagsAndMarks(id, photoIds),
         viewerSessionId
           ? supabase
               .from('photo_client_marks')
@@ -245,23 +298,17 @@ export async function GET(req: Request, context: RouteContext) {
           : Promise.resolve({ data: [], error: null }),
       ])
 
-      if (adminTagsResult.error) {
-        return Response.json({ success: false, error: adminTagsResult.error.message }, { status: 500 })
-      }
-      if (clientMarksResult.error) {
-        return Response.json({ success: false, error: clientMarksResult.error.message }, { status: 500 })
-      }
       if (viewerMarksResult.error) {
         return Response.json({ success: false, error: viewerMarksResult.error.message }, { status: 500 })
       }
 
-      for (const row of adminTagsResult.data ?? []) {
+      for (const row of tagsAndMarks.adminTags) {
         const list = adminColorTagsByPhotoId.get(row.photo_id) ?? []
         if (typeof row.color === 'string') list.push(row.color)
         adminColorTagsByPhotoId.set(row.photo_id, list)
       }
 
-      for (const row of clientMarksResult.data ?? []) {
+      for (const row of tagsAndMarks.clientMarks) {
         clientMarkCounts.set(row.photo_id, (clientMarkCounts.get(row.photo_id) ?? 0) + 1)
         const list = clientMarkDetailsByPhotoId.get(row.photo_id) ?? []
         const viewerSessionId = typeof row.viewer_session_id === 'string' ? row.viewer_session_id : ''
@@ -304,7 +351,7 @@ export async function GET(req: Request, context: RouteContext) {
     })
     project.photoCount = photos.length
 
-    return Response.json({
+    const payload = JSON.stringify({
       success: true,
       data: {
         project,
@@ -313,6 +360,26 @@ export async function GET(req: Request, context: RouteContext) {
           requiresProjectPassword,
           projectUnlocked,
         },
+      },
+    })
+    const etag = `W/"${createHash('sha256').update(payload).digest('base64url').slice(0, 24)}"`
+    const ifNoneMatch = req.headers.get('if-none-match')
+    if (ifNoneMatch && ifNoneMatch.split(',').some((tag) => tag.trim() === etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          'Cache-Control': 'private, no-cache',
+        },
+      })
+    }
+
+    return new Response(payload, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        ETag: etag,
+        'Cache-Control': 'private, no-cache',
       },
     })
   } catch {
@@ -416,6 +483,7 @@ export async function PATCH(req: Request, context: RouteContext) {
       return Response.json({ success: false, error: 'Not found' }, { status: 404 })
     }
 
+    invalidateProjectReadCaches(id)
     return Response.json({ success: true, data })
   } catch {
     return Response.json({ success: false, error: 'Server error' }, { status: 500 })
@@ -497,6 +565,7 @@ export async function DELETE(_req: Request, context: RouteContext) {
       return Response.json({ success: false, error: deleteProjectError.message }, { status: 500 })
     }
 
+    invalidateProjectReadCaches(id)
     return Response.json({ success: true })
   } catch (error) {
     return Response.json({ success: false, error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })

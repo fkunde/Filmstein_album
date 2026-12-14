@@ -162,45 +162,65 @@ export default function BlinkPanel({
     let revision = "";
     let delay = 5000;
     let failures = 0;
+    let stopped = false;
     const controller = new AbortController();
+    const schedule = () => {
+      clearTimeout(timer);
+      if (!disposed && !stopped && !document.hidden) {
+        timer = window.setTimeout(read, delay);
+      }
+    };
     async function read() {
-      if (disposed) return;
+      if (disposed || stopped || document.hidden) return;
       try {
-        if (!document.hidden) {
-          const res = await fetch(endpoint + "?revision=" + revision, {
-            cache: "no-store",
-            signal: controller.signal,
-          });
-          if (!res.ok) throw Error();
-          const value: Status = await res.json();
-          if (!disposed) {
-            setStatus((old) => ({
-              ...value,
-              checks: value.checks ?? old?.checks ?? [],
-            }));
-            setError(false);
-            failures = 0;
-            delay =
-              value.online && value.revision !== revision
-                ? 5000
-                : Math.min(30000, delay * 2);
-            revision = value.revision || "";
-            if (value.available && (!open || !value.enabled)) return;
+        const res = await fetch(endpoint + "?revision=" + revision, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) throw Error();
+        const value: Status = await res.json();
+        if (!disposed) {
+          setStatus((old) => ({
+            ...value,
+            checks: value.checks ?? old?.checks ?? [],
+          }));
+          setError(false);
+          failures = 0;
+          delay =
+            value.online && value.revision !== revision
+              ? 5000
+              : Math.min(30000, delay * 2);
+          revision = value.revision || "";
+          if (value.available && (!open || !value.enabled)) {
+            stopped = true;
+            return;
           }
         }
       } catch {
-        if (disposed) return;
+        if (disposed || controller.signal.aborted) return;
         setError(true);
-        if (++failures >= 3) return;
+        if (++failures >= 3) {
+          stopped = true;
+          return;
+        }
         delay = 15000 * failures;
       }
-      if (!disposed) timer = window.setTimeout(read, delay);
+      schedule();
     }
-    void read();
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearTimeout(timer);
+      } else if (!stopped) {
+        void read();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    if (!document.hidden) void read();
     return () => {
       disposed = true;
       controller.abort();
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [endpoint, open, busy, refresh]);
 

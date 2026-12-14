@@ -428,6 +428,8 @@ export default function ProjectEditDialog({
     }
   }, [open, project.id])
 
+  const hasActiveStorageMigration = Boolean(storageMigrationStatus?.activeMigration)
+
   useEffect(() => {
     if (!open || assignmentPermissions?.isSuperAdmin !== true) {
       if (!open) {
@@ -439,7 +441,10 @@ export default function ProjectEditDialog({
       return
     }
 
-    let cancelled = false
+    let disposed = false
+    let timer: number | undefined
+    let attempt = 0
+    const controller = new AbortController()
 
     const loadStoragePanel = async (isInitial: boolean) => {
       if (isInitial) {
@@ -450,12 +455,12 @@ export default function ProjectEditDialog({
       setStorageMigrationError(null)
       try {
         const [summaryRes, migrationRes] = await Promise.all([
-          fetch(`/api/projects/${project.id}/storage/summary`),
-          fetch(`/api/projects/${project.id}/storage/migrations`),
+          fetch(`/api/projects/${project.id}/storage/summary`, { signal: controller.signal }),
+          fetch(`/api/projects/${project.id}/storage/migrations`, { signal: controller.signal }),
         ])
         const summaryBody = await summaryRes.json().catch(() => null) as { success?: boolean; error?: string; data?: ProjectStorageSummary } | null
         const migrationBody = await migrationRes.json().catch(() => null) as { success?: boolean; error?: string; data?: StorageMigrationStatusPayload } | null
-        if (cancelled) return
+        if (disposed) return null
 
         if (!summaryRes.ok || summaryBody?.success !== true || !summaryBody.data) {
           setStorageSummaryError(summaryBody?.error ?? 'Could not load storage summary')
@@ -467,34 +472,65 @@ export default function ProjectEditDialog({
         if (!migrationRes.ok || migrationBody?.success !== true || !migrationBody.data) {
           setStorageMigrationError(migrationBody?.error ?? 'Could not load storage migrations')
           setStorageMigrationStatus(null)
+          return null
         } else {
           setStorageMigrationStatus(migrationBody.data)
+          return migrationBody.data
         }
       } catch {
-        if (!cancelled) {
+        if (!disposed) {
           setStorageSummaryError('Could not load storage summary')
           setStorageMigrationError('Could not load storage migrations')
           setStorageSummary(null)
           setStorageMigrationStatus(null)
         }
+        return null
       } finally {
-        if (!cancelled && isInitial) {
+        if (!disposed && isInitial) {
           setStorageSummaryLoading(false)
           setStorageMigrationLoading(false)
         }
       }
     }
 
-    void loadStoragePanel(true)
-    const poll = window.setInterval(() => {
-      void loadStoragePanel(false)
-    }, 3000)
+    const schedule = () => {
+      window.clearTimeout(timer)
+      if (disposed || document.hidden) return
+      const delay = Math.min(15_000, 3000 * 2 ** Math.min(2, Math.floor(attempt / 3)))
+      timer = window.setTimeout(async () => {
+        if (disposed || document.hidden) return
+        const next = await loadStoragePanel(false)
+        if (disposed) return
+        attempt += 1
+        if (next?.activeMigration) schedule()
+      }, delay)
+    }
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer)
+      } else if (hasActiveStorageMigration) {
+        attempt = 0
+        void loadStoragePanel(false).then((next) => {
+          if (!disposed && next?.activeMigration) schedule()
+        })
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibility)
+    void loadStoragePanel(true).then((initial) => {
+      if (!disposed && (initial?.activeMigration || hasActiveStorageMigration)) {
+        schedule()
+      }
+    })
 
     return () => {
-      cancelled = true
-      window.clearInterval(poll)
+      disposed = true
+      controller.abort()
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [open, project.id, assignmentPermissions?.isSuperAdmin])
+  }, [open, project.id, assignmentPermissions?.isSuperAdmin, hasActiveStorageMigration])
 
   useEffect(() => {
     const previewUrl = buildProjectAssetApiUrl(project.id, 'watermark_logo', projectAssets.watermark_logo?.version_token || projectAssets.watermark_logo?.file_name || projectAssets.watermark_logo?.file_size_bytes || '1')

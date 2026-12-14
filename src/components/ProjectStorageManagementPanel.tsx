@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Loader2, Upload, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { ProjectStorageSummary, StorageBranchSummary } from '@/lib/storageManagement'
@@ -64,63 +64,103 @@ export default function ProjectStorageManagementPanel({
   const [storageMigrationCancelling, setStorageMigrationCancelling] = useState(false)
   const [storageMigrationSelection, setStorageMigrationSelection] = useState<Record<StorageMigrationBranchType, boolean>>({ thumb: false, display: false, original: false })
 
-  useEffect(() => {
-    let cancelled = false
-
-    const loadStoragePanel = async (isInitial: boolean) => {
-      if (isInitial) {
-        setStorageSummaryLoading(true)
-        setStorageMigrationLoading(true)
-      }
-      setStorageSummaryError(null)
-      setStorageMigrationError(null)
-      try {
-        const [summaryRes, migrationRes] = await Promise.all([
-          fetch(`/api/projects/${projectId}/storage/summary`),
-          fetch(`/api/projects/${projectId}/storage/migrations`),
-        ])
-        const summaryBody = await summaryRes.json().catch(() => null) as { success?: boolean; error?: string; data?: ProjectStorageSummary } | null
-        const migrationBody = await migrationRes.json().catch(() => null) as { success?: boolean; error?: string; data?: StorageMigrationStatusPayload } | null
-        if (cancelled) return
-
-        if (!summaryRes.ok || summaryBody?.success !== true || !summaryBody.data) {
-          setStorageSummaryError(summaryBody?.error ?? 'Could not load storage summary')
-          setStorageSummary(null)
-        } else {
-          setStorageSummary(summaryBody.data)
-        }
-
-        if (!migrationRes.ok || migrationBody?.success !== true || !migrationBody.data) {
-          setStorageMigrationError(migrationBody?.error ?? 'Could not load storage migrations')
-          setStorageMigrationStatus(null)
-        } else {
-          setStorageMigrationStatus(migrationBody.data)
-        }
-      } catch {
-        if (!cancelled) {
-          setStorageSummaryError('Could not load storage summary')
-          setStorageMigrationError('Could not load storage migrations')
-          setStorageSummary(null)
-          setStorageMigrationStatus(null)
-        }
-      } finally {
-        if (!cancelled && isInitial) {
-          setStorageSummaryLoading(false)
-          setStorageMigrationLoading(false)
-        }
-      }
+  const loadStoragePanel = useCallback(async (isInitial: boolean, signal?: AbortSignal) => {
+    if (isInitial) {
+      setStorageSummaryLoading(true)
+      setStorageMigrationLoading(true)
     }
+    setStorageSummaryError(null)
+    setStorageMigrationError(null)
+    try {
+      const [summaryRes, migrationRes] = await Promise.all([
+        fetch(`/api/projects/${projectId}/storage/summary`, { signal }),
+        fetch(`/api/projects/${projectId}/storage/migrations`, { signal }),
+      ])
+      const summaryBody = await summaryRes.json().catch(() => null) as { success?: boolean; error?: string; data?: ProjectStorageSummary } | null
+      const migrationBody = await migrationRes.json().catch(() => null) as { success?: boolean; error?: string; data?: StorageMigrationStatusPayload } | null
+      if (signal?.aborted) return null
 
-    void loadStoragePanel(true)
-    const poll = window.setInterval(() => {
-      void loadStoragePanel(false)
-    }, 3000)
+      if (!summaryRes.ok || summaryBody?.success !== true || !summaryBody.data) {
+        setStorageSummaryError(summaryBody?.error ?? 'Could not load storage summary')
+        setStorageSummary(null)
+      } else {
+        setStorageSummary(summaryBody.data)
+      }
 
-    return () => {
-      cancelled = true
-      window.clearInterval(poll)
+      if (!migrationRes.ok || migrationBody?.success !== true || !migrationBody.data) {
+        setStorageMigrationError(migrationBody?.error ?? 'Could not load storage migrations')
+        setStorageMigrationStatus(null)
+        return null
+      } else {
+        setStorageMigrationStatus(migrationBody.data)
+        return migrationBody.data
+      }
+    } catch {
+      if (!signal?.aborted) {
+        setStorageSummaryError('Could not load storage summary')
+        setStorageMigrationError('Could not load storage migrations')
+        setStorageSummary(null)
+        setStorageMigrationStatus(null)
+      }
+      return null
+    } finally {
+      if (!signal?.aborted && isInitial) {
+        setStorageSummaryLoading(false)
+        setStorageMigrationLoading(false)
+      }
     }
   }, [projectId])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadStoragePanel(true, controller.signal)
+    return () => controller.abort()
+  }, [loadStoragePanel])
+
+  const hasActiveMigration = Boolean(storageMigrationStatus?.activeMigration)
+
+  useEffect(() => {
+    if (!hasActiveMigration) return
+
+    let disposed = false
+    let timer: number | undefined
+    let attempt = 0
+    const controller = new AbortController()
+
+    const schedule = () => {
+      window.clearTimeout(timer)
+      if (disposed || document.hidden) return
+      const delay = Math.min(15_000, 3000 * 2 ** Math.min(2, Math.floor(attempt / 3)))
+      timer = window.setTimeout(async () => {
+        if (disposed || document.hidden) return
+        const next = await loadStoragePanel(false, controller.signal)
+        if (disposed) return
+        attempt += 1
+        if (next?.activeMigration) schedule()
+      }, delay)
+    }
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer)
+      } else {
+        attempt = 0
+        void loadStoragePanel(false, controller.signal).then((next) => {
+          if (!disposed && next?.activeMigration) schedule()
+        })
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibility)
+    schedule()
+
+    return () => {
+      disposed = true
+      controller.abort()
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [hasActiveMigration, loadStoragePanel])
 
   const handleToggleStorageMigrationBranch = (branchType: StorageMigrationBranchType) => {
     setStorageMigrationSelection((current) => ({ ...current, [branchType]: !current[branchType] }))

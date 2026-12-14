@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {projectReadCache,versionOf} from '../src/lib/projectReadCache.ts'
+import {invalidateProjectReadCaches,projectReadCache,versionOf} from '../src/lib/projectReadCache.ts'
 
 test('15 unchanged admin polls in a minute read one library, expiry is absolute', async()=>{
   let t=0,loads=0,checks=0
@@ -37,4 +37,17 @@ test('never answer from stale data when the database version check fails',async(
   await assert.rejects(read('a',fail,fail))
   await read('a',fail,load)
   await assert.rejects(read('a',fail,load))
+})
+
+test('invalidateProjectReadCaches forces next read to reload even when photo version is unchanged', async()=>{
+  let loads=0
+  const read=projectReadCache(60_000,()=>0)
+  const photos=[{updated_at:'2026-12-14T20:00:00+00:00'}]
+  const get=()=>read('proj-1',async()=>versionOf(photos),async()=>{loads++;return {photos}})
+  await get()
+  await get()
+  assert.equal(loads,1)
+  invalidateProjectReadCaches('proj-1')
+  await get()
+  assert.equal(loads,2)
 })

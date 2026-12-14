@@ -1,5 +1,12 @@
 type Stamp = { updated_at: string | null }
 type Version = { count: number; latest: string | null }
+
+const invalidators = new Set<(key: string) => void>()
+
+export function invalidateProjectReadCaches(key: string) {
+  for (const fn of invalidators) fn(key)
+}
+
 export function versionOf(rows: Stamp[]): Version {
   let latest: string | null = null
   for (const row of rows) {
@@ -15,7 +22,9 @@ export function versionOf(rows: Stamp[]): Version {
 export function projectReadCache<T extends {photos: Stamp[]}>(ttl=60_000, now=Date.now) {
   const entries = new Map<string,{until:number; version:Version; data:T}>()
   const pending = new Map<string,Promise<T>>()
-  return async function read(key:string, revision:()=>Promise<Version>, load:()=>Promise<T>, fresh=false) {
+  const invalidate = (key: string) => { entries.delete(key) }
+  invalidators.add(invalidate)
+  const read = async function read(key:string, revision:()=>Promise<Version>, load:()=>Promise<T>, fresh=false) {
     const current = pending.get(key)
     if(current && !fresh) return current
     const start=now()
@@ -40,4 +49,5 @@ export function projectReadCache<T extends {photos: Stamp[]}>(ttl=60_000, now=Da
     pending.set(key,request)
     try{return await request}finally{if(pending.get(key)===request)pending.delete(key)}
   }
+  return Object.assign(read, { invalidate })
 }

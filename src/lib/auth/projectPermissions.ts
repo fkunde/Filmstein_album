@@ -13,6 +13,7 @@ export type ProjectPermissionContext = {
   canManageAssignments: boolean
   canDeleteProject: boolean
   ownerAdminUserId: string | null
+  projectRow?: Record<string, unknown> | null
 }
 
 export type ProjectAssignmentListItem = {
@@ -79,12 +80,22 @@ export async function getAccessibleProjectIdsForAdmin(adminUser: AuthenticatedAd
   return Array.from(ids)
 }
 
-export async function getProjectPermissionContext(adminUser: AuthenticatedAdminUser, projectId: string): Promise<ProjectPermissionContext> {
-  const { data: projectRow, error: projectError } = await supabase
-    .from('projects')
-    .select('id, created_by_admin_user_id')
-    .eq('id', projectId)
-    .maybeSingle()
+export async function getProjectPermissionContext(
+  adminUser: AuthenticatedAdminUser,
+  projectId: string,
+  options?: { includeProjectRow?: boolean },
+): Promise<ProjectPermissionContext> {
+  const { data: projectRow, error: projectError } = options?.includeProjectRow
+    ? await supabase
+        .from('projects')
+        .select('*')
+        .eq('id', projectId)
+        .maybeSingle()
+    : await supabase
+        .from('projects')
+        .select('id, created_by_admin_user_id')
+        .eq('id', projectId)
+        .maybeSingle()
 
   if (projectError) throw projectError
   if (!projectRow) {
@@ -99,11 +110,13 @@ export async function getProjectPermissionContext(adminUser: AuthenticatedAdminU
       canManageAssignments: false,
       canDeleteProject: false,
       ownerAdminUserId: null,
+      projectRow: null,
     }
   }
 
+  const rowRecord = projectRow as unknown as Record<string, unknown>
   const isSuperAdmin = adminUser.role === 'super_admin'
-  const ownerAdminUserId = typeof projectRow.created_by_admin_user_id === 'string' ? projectRow.created_by_admin_user_id : null
+  const ownerAdminUserId = typeof rowRecord.created_by_admin_user_id === 'string' ? rowRecord.created_by_admin_user_id : null
   let isAssigned = false
 
   if (!isSuperAdmin && ownerAdminUserId !== adminUser.id) {
@@ -142,6 +155,7 @@ export async function getProjectPermissionContext(adminUser: AuthenticatedAdminU
     canManageAssignments: isSuperAdmin || isOwner,
     canDeleteProject: isSuperAdmin || isOwner,
     ownerAdminUserId,
+    ...(options?.includeProjectRow ? { projectRow: rowRecord } : {}),
   }
 }
 

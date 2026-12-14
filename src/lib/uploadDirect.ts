@@ -652,6 +652,16 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
       await supabase.from('photos').delete().eq('global_photo_id', targetPhotoId)
     }
 
+    if (!createdNewPhoto && shouldUsePlaceholderState && targetPhotoId) {
+      await setPhotoPendingUploadState({
+        photoId: targetPhotoId,
+        sessionId,
+        fileName: session.file_name,
+        status: 'failed',
+        message: reason || 'Processing failed',
+      }).catch(() => undefined)
+    }
+
     await setUploadSessionStatus(sessionId, { status: 'failed', processing_error: reason, warnings })
     return { success: false as const, error: reason }
   }
@@ -1028,6 +1038,95 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     await setUploadSessionStatus(sessionId, { status: 'failed', processing_error: message, warnings }).catch(() => undefined)
     throw error
   }
+}
+
+const STALE_PENDING_RECONCILE_INTERVAL_MS = 60_000
+const DEFAULT_STALE_PENDING_MAX_AGE_MS = 15 * 60_000
+const lastStaleReconcileByProject = new Map<string, number>()
+
+export async function reconcileStalePendingUploads(
+  projectId: string,
+  maxAgeMs = DEFAULT_STALE_PENDING_MAX_AGE_MS,
+) {
+  const nowMs = Date.now()
+  const lastRun = lastStaleReconcileByProject.get(projectId) ?? 0
+  if (nowMs - lastRun < STALE_PENDING_RECONCILE_INTERVAL_MS) return 0
+  lastStaleReconcileByProject.set(projectId, nowMs)
+
+  const cutoffIso = new Date(nowMs - maxAgeMs).toISOString()
+  const { data: stalePhotos, error: stalePhotosError } = await supabase
+    .from('photos')
+    .select('global_photo_id, metadata, updated_at')
+    .eq('project_id', projectId)
+    .in('metadata->pending_upload->>status', ['uploading', 'uploaded', 'processing'])
+    .lt('updated_at', cutoffIso)
+    .limit(50)
+
+  if (stalePhotosError || !stalePhotos?.length) return 0
+
+  const sessionIds = Array.from(
+    new Set(
+      stalePhotos
+        .map((row) => {
+          const meta = asRecord(row.metadata)
+          const pending = asRecord(meta?.pending_upload)
+          return typeof pending?.session_id === 'string' ? pending.session_id : null
+        })
+        .filter((value): value is string => Boolean(value)),
+    ),
+  )
+
+  const sessionById = new Map<string, { id: string; status: string; processing_error: string | null; updated_at: string | null }>()
+  if (sessionIds.length > 0) {
+    const { data: sessions } = await supabase
+      .from('upload_sessions')
+      .select('id, status, processing_error, updated_at')
+      .in('id', sessionIds)
+
+    for (const s of sessions ?? []) {
+      sessionById.set(String(s.id), {
+        id: String(s.id),
+        status: String(s.status ?? ''),
+        processing_error: typeof s.processing_error === 'string' ? s.processing_error : null,
+        updated_at: typeof s.updated_at === 'string' ? s.updated_at : null,
+      })
+    }
+  }
+
+  let reconciled = 0
+  for (const row of stalePhotos) {
+    const meta = asRecord(row.metadata)
+    const pending = asRecord(meta?.pending_upload)
+    if (!pending) continue
+    const sessionId = typeof pending.session_id === 'string' ? pending.session_id : ''
+    const fileName = typeof pending.file_name === 'string' ? pending.file_name : 'Upload'
+    const session = sessionId ? sessionById.get(sessionId) : undefined
+
+    if (session?.status === 'completed') {
+      await clearPhotoPendingUploadState(String(row.global_photo_id)).catch(() => undefined)
+      reconciled += 1
+      continue
+    }
+
+    const reason = session?.processing_error || 'Upload processing timed out. Please retry.'
+    if (session && session.status !== 'failed') {
+      await setUploadSessionStatus(session.id, {
+        status: 'failed',
+        processing_error: reason,
+      }).catch(() => undefined)
+    }
+
+    await setPhotoPendingUploadState({
+      photoId: String(row.global_photo_id),
+      sessionId: sessionId || 'unknown',
+      fileName,
+      status: 'failed',
+      message: reason,
+    }).catch(() => undefined)
+    reconciled += 1
+  }
+
+  return reconciled
 }
 
 export async function headDirectUploadObject(bucket: string, key: string) {

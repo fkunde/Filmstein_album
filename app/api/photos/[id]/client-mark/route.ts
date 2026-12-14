@@ -1,4 +1,5 @@
 import { supabase } from '@/lib/supabase/server'
+import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 
 type RouteContext = { params: Promise<{ id: string }> }
 
@@ -99,6 +100,7 @@ export async function POST(req: Request, context: RouteContext) {
     }
 
     const clientMarkDetails = await loadMarkDetails(projectId, photoId)
+    invalidateProjectReadCaches(projectId)
 
     return Response.json({
       success: true,
@@ -148,6 +150,7 @@ export async function DELETE(req: Request, context: RouteContext) {
     }
 
     const clientMarkDetails = await loadMarkDetails(projectId, photoId)
+    invalidateProjectReadCaches(projectId)
 
     return Response.json({
       success: true,

@@ -2,23 +2,27 @@ import { supabase } from '@/lib/supabase/server'
 import { runProjectFtpIngest } from '@/lib/ftpIngest'
 
 const SCHEDULER_TICK_MS = 5_000
+const SCHEDULER_IDLE_MAX_MS = 60_000
 const projectLastRunAt = new Map<string, number>()
 let schedulerStarted = false
 let timer: NodeJS.Timeout | null = null
 let syncRoundRunning = false
+let consecutiveIdleRounds = 0
 
-async function runFtpIngestSyncForEnabledProjectsOnce(origin: string) {
-  console.log('[ftp-ingest:auto] tick start')
+async function runFtpIngestSyncForEnabledProjectsOnce(origin: string): Promise<number> {
   const { data: projects, error } = await supabase
     .from('projects')
     .select('id, ftp_ingest')
 
   if (error) {
     console.error('[ftp-ingest:auto] failed to load projects:', error.message)
-    return
+    return 0
   }
 
   const enabledProjects = (projects ?? []).filter((project) => (project.ftp_ingest as { enabled?: boolean } | null)?.enabled === true)
+  if (enabledProjects.length === 0) {
+    return 0
+  }
   console.log(`[ftp-ingest:auto] scanning ${enabledProjects.length} enabled project(s)`)
 
   for (const project of enabledProjects) {
@@ -51,6 +55,29 @@ async function runFtpIngestSyncForEnabledProjectsOnce(origin: string) {
       console.error(`[ftp-ingest:auto] project=${project.id} failed:`, error instanceof Error ? error.message : String(error))
     }
   }
+  return enabledProjects.length
+}
+
+function scheduleNextFtpIngestRound(origin: string) {
+  const delay = consecutiveIdleRounds === 0
+    ? SCHEDULER_TICK_MS
+    : Math.min(SCHEDULER_IDLE_MAX_MS, SCHEDULER_TICK_MS * 2 ** Math.min(4, consecutiveIdleRounds))
+  timer = setTimeout(() => {
+    if (syncRoundRunning) {
+      scheduleNextFtpIngestRound(origin)
+      return
+    }
+    syncRoundRunning = true
+    void runFtpIngestSyncForEnabledProjectsOnce(origin)
+      .then((enabledCount) => {
+        consecutiveIdleRounds = enabledCount > 0 ? 0 : Math.min(4, consecutiveIdleRounds + 1)
+      })
+      .finally(() => {
+        syncRoundRunning = false
+        scheduleNextFtpIngestRound(origin)
+      })
+  }, delay)
+  timer.unref?.()
 }
 
 export function ensureFtpIngestAutoSync(origin: string) {
@@ -58,22 +85,16 @@ export function ensureFtpIngestAutoSync(origin: string) {
   schedulerStarted = true
 
   syncRoundRunning = true
-  void runFtpIngestSyncForEnabledProjectsOnce(origin).finally(() => {
-    syncRoundRunning = false
-  })
-  timer = setInterval(() => {
-    if (syncRoundRunning) {
-      console.log('[ftp-ingest:auto] skip tick: previous sync round still running')
-      return
-    }
-    syncRoundRunning = true
-    void runFtpIngestSyncForEnabledProjectsOnce(origin).finally(() => {
-      syncRoundRunning = false
+  void runFtpIngestSyncForEnabledProjectsOnce(origin)
+    .then((enabledCount) => {
+      consecutiveIdleRounds = enabledCount > 0 ? 0 : 1
     })
-  }, SCHEDULER_TICK_MS)
-  timer.unref?.()
+    .finally(() => {
+      syncRoundRunning = false
+      scheduleNextFtpIngestRound(origin)
+    })
 
-  console.log(`[ftp-ingest:auto] scheduler started, tick=${SCHEDULER_TICK_MS}ms`)
+  console.log(`[ftp-ingest:auto] scheduler started, activeTick=${SCHEDULER_TICK_MS}ms, idleMax=${SCHEDULER_IDLE_MAX_MS}ms`)
 }
 
 export function getFtpIngestAutoSyncIntervalMs() {

@@ -63,11 +63,45 @@ export function usePhotoPolling(
       stopped = false;
     let start = Date.now();
     let controller: AbortController | undefined;
+    let peerSyncedAt = 0;
+    const channel =
+      typeof BroadcastChannel !== "undefined"
+        ? new BroadcastChannel(`snapflare-photo-poll:${id}`)
+        : null;
     const schedule = (delay: number) => {
       clearTimeout(timer);
       if (!disposed && !document.hidden)
         timer = window.setTimeout(check, delay);
     };
+    if (channel) {
+      channel.onmessage = (event: MessageEvent) => {
+        if (disposed || !event.data || typeof event.data !== "object") return;
+        const msg = event.data as {
+          type?: string;
+          at?: number;
+          added?: Photo[];
+          updated?: Photo[];
+          removed?: string[];
+        };
+        if (msg.type === "checked" && typeof msg.at === "number") {
+          peerSyncedAt = Math.max(peerSyncedAt, msg.at);
+          if ((msg.updated?.length || msg.added?.length || msg.removed?.length) && !running) {
+            const removedSet = new Set(msg.removed ?? []);
+            const updatedMap = new Map((msg.updated ?? []).map((p) => [p.id, p]));
+            setPhotos((prev) => {
+              const existing = new Set(prev.map((p) => p.id));
+              const added = (msg.added ?? []).filter((p) => !existing.has(p.id));
+              return [
+                ...added,
+                ...prev.flatMap((p) =>
+                  removedSet.has(p.id) ? [] : [updatedMap.get(p.id) ?? p],
+                ),
+              ];
+            });
+          }
+        }
+      };
+    }
     function stop() {
       stopped = true;
       setPaused(true);
@@ -77,6 +111,11 @@ export function usePhotoPolling(
       if (pending && !nextPoll(start, Date.now(), attempt, errors))
         return stop();
       const full = all;
+      if (!full && Date.now() - peerSyncedAt < 3500) {
+        const delay = nextPoll(start, Date.now(), attempt, errors);
+        if (delay) schedule(delay);
+        return;
+      }
       all = false;
       const known = current.current.filter(
         (p) =>
@@ -104,11 +143,11 @@ export function usePhotoPolling(
         if (disposed || signal.aborted) return;
         if (removed.size || updates.size) {
           const original = new Map(known.map((p) => [p.id, p]));
+          const addedList = [...updates.values()].filter((p) => !original.has(p.id));
+          const updatedList = [...updates.values()].filter((p) => original.has(p.id));
           setPhotos((prev) => {
             const existing = new Set(prev.map((p) => p.id));
-            const added = [...updates.values()].filter(
-              (p) => !existing.has(p.id) && !original.has(p.id),
-            );
+            const added = addedList.filter((p) => !existing.has(p.id));
             return [
               ...added,
               ...prev.flatMap((p) =>
@@ -120,6 +159,15 @@ export function usePhotoPolling(
               ),
             ];
           });
+          channel?.postMessage({
+            type: "checked",
+            at: Date.now(),
+            added: addedList,
+            updated: updatedList,
+            removed: [...removed],
+          });
+        } else {
+          channel?.postMessage({ type: "checked", at: Date.now() });
         }
         errors = 0;
         attempt = changed.length || removed.size ? 0 : attempt + 1;
@@ -157,6 +205,7 @@ export function usePhotoPolling(
       requestSync.current = () => {};
       controller?.abort();
       clearTimeout(timer);
+      channel?.close();
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [id, pending, retry, setPhotos]);

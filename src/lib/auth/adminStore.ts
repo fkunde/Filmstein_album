@@ -120,12 +120,31 @@ export async function authenticateAdminUser(username: string, password: string) 
   return row ? normalizeDbUser(row as Record<string, unknown>) : null
 }
 
+const ADMIN_USER_CACHE_TTL_MS = 15_000
+const adminUserByIdCache = new Map<string, { until: number; user: AdminUserRecord }>()
+
+export function invalidateAdminUserCache(id?: string) {
+  if (id) {
+    adminUserByIdCache.delete(id.trim())
+  } else {
+    adminUserByIdCache.clear()
+  }
+}
+
 export async function findAdminUserById(id: string) {
   const normalizedId = id.trim()
   if (!isUuid(normalizedId)) {
     return null
   }
 
+  const now = Date.now()
+  const cached = adminUserByIdCache.get(normalizedId)
+  if (cached) {
+    if (cached.until > now) return cached.user
+    adminUserByIdCache.delete(normalizedId)
+  }
+
+  let user: AdminUserRecord | null = null
   if (hasSupabaseServiceRoleKey) {
     const { data, error } = await supabase
       .from('admin_users')
@@ -134,16 +153,25 @@ export async function findAdminUserById(id: string) {
       .maybeSingle()
 
     if (error) throw error
-    return data ? normalizeDbUser(data as Record<string, unknown>) : null
+    user = data ? normalizeDbUser(data as Record<string, unknown>) : null
+  } else {
+    const { data, error } = await supabase.rpc('get_admin_user_by_id', {
+      input_id: normalizedId,
+    })
+
+    if (error) throw error
+    const row = Array.isArray(data) ? data[0] : data
+    user = row ? { ...normalizePublicUser(row as Record<string, unknown>), password: '' } : null
   }
 
-  const { data, error } = await supabase.rpc('get_admin_user_by_id', {
-    input_id: normalizedId,
-  })
+  if (user && user.is_active) {
+    if (adminUserByIdCache.size >= 128) {
+      adminUserByIdCache.delete(adminUserByIdCache.keys().next().value!)
+    }
+    adminUserByIdCache.set(normalizedId, { until: now + ADMIN_USER_CACHE_TTL_MS, user })
+  }
 
-  if (error) throw error
-  const row = Array.isArray(data) ? data[0] : data
-  return row ? { ...normalizePublicUser(row as Record<string, unknown>), password: '' } : null
+  return user
 }
 
 export async function findAdminUserByShortId(shortId: string) {
@@ -201,6 +229,7 @@ export async function updateAdminUser(id: string, updates: { isActive?: boolean;
     })
 
     if (error) throw error
+    invalidateAdminUserCache(id)
     const row = Array.isArray(data) ? data[0] : data
     return row ? normalizePublicUser(row as Record<string, unknown>) : null
   }
@@ -221,6 +250,7 @@ export async function updateAdminUser(id: string, updates: { isActive?: boolean;
     .maybeSingle()
 
   if (error) throw error
+  invalidateAdminUserCache(id)
   return data ? normalizePublicUser(data as Record<string, unknown>) : null
 }
 
