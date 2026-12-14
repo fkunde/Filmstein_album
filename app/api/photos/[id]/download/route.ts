@@ -5,6 +5,21 @@ import { createClient } from "@supabase/supabase-js";
 import path from "node:path";
 import { getFirstVersionFiles, getLatestVersionFiles, type PhotoFileRow } from '@/lib/photoVersions'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
+import { resolveSelfFetchOrigin } from '@/lib/internalOrigin'
+
+async function fetchSelfRender(request: NextRequest, renderPath: string, method: 'GET' | 'HEAD') {
+  // Prefer an origin the server can reach itself over (loopback). Behind the
+  // reverse proxy, request.nextUrl.origin is https://snapflare.filmstein.com,
+  // whose AAAA records resolve to Cloudflare; this host has no IPv6 route, so
+  // undici fails with "fetch failed". Fall back to the public origin only if
+  // the loopback attempt throws.
+  const internalUrl = `${resolveSelfFetchOrigin(request)}${renderPath}`
+  try {
+    return await fetch(internalUrl, { method })
+  } catch {
+    return await fetch(`${request.nextUrl.origin}${renderPath}`, { method })
+  }
+}
 
 function getSupabaseAdmin() {
   const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -136,9 +151,8 @@ async function resolveDownload(
     const shouldUseWatermarkedHighRes = variant === 'original' || variant === 'retouched-original' || variant === 'client-original'
 
     if (shouldUseWatermarkedHighRes) {
-      const origin = request.nextUrl.origin
-      const renderUrl = `${origin}/api/photos/${id}/client-render?mode=download&disposition=attachment`
-      const upstream = await fetch(renderUrl, { method: options?.headOnly ? 'HEAD' : 'GET' })
+      const renderPath = `/api/photos/${id}/client-render?mode=download&disposition=attachment`
+      const upstream = await fetchSelfRender(request, renderPath, options?.headOnly ? 'HEAD' : 'GET')
       if (!upstream.ok) {
         const errorText = await upstream.text().catch(() => '')
         return Response.json({ error: errorText || `Watermarked download failed: ${upstream.status}` }, { status: 502 })
@@ -182,9 +196,8 @@ async function resolveDownload(
       return Response.json({ error: 'Photo is not available for watermarked download' }, { status: 403 })
     }
 
-    const origin = request.nextUrl.origin
-    const renderUrl = `${origin}/api/photos/${id}/client-render?mode=preview&disposition=attachment`
-    const upstream = await fetch(renderUrl, { method: options?.headOnly ? 'HEAD' : 'GET' })
+    const renderPath = `/api/photos/${id}/client-render?mode=preview&disposition=attachment`
+    const upstream = await fetchSelfRender(request, renderPath, options?.headOnly ? 'HEAD' : 'GET')
     if (!upstream.ok) {
       const errorText = await upstream.text().catch(() => '')
       return Response.json({ error: errorText || `Preview download failed: ${upstream.status}` }, { status: 502 })
