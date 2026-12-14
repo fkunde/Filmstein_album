@@ -28,6 +28,7 @@ class Server:
             raise ValueError('配对密钥格式不正确')
         self.key = key
         self.http = request.build_opener(NoRedirect)
+        self.http.addheaders = [('User-Agent', 'Snapflare-Blink/1.0 (+https://snapflare.filmstein.com)')]
 
     def call(self, action, **data):
         req = request.Request(self.endpoint, json.dumps(dict(action=action, **data)).encode(),

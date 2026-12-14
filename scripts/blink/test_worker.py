@@ -43,3 +43,10 @@ class TestWorker(TestCase):
     def test_idle_delay(self):
         from worker import idle_delay
         self.assertEqual([idle_delay(i) for i in [1,3,6,9,12,100000]], [3,6,12,24,30,30])
+
+    def test_worker_identifies_itself_without_default_credentials(self):
+        from worker import Server
+        api=Server('https://snapflare.filmstein.com','sfblink_'+'0'*64)
+        headers=dict(api.http.addheaders)
+        self.assertTrue(headers['User-Agent'].startswith('Snapflare-Blink/'))
+        self.assertNotIn('Authorization',headers)
