@@ -1,3 +1,4 @@
+import { projectReadCache } from '@/lib/projectReadCache'
 import {shortCache,type Snapshot} from "@/lib/photoPolling"
 import { supabase } from '@/lib/supabase/server'
 import { mapRowToProject } from '@/lib/mapProject'
@@ -40,6 +41,56 @@ async function statusRows(id:string,ids:string[]){
     void runDirectUploadProcessingBatch(3,id).catch(()=>console.error("Upload processing unavailable"))
   }
   return data as Snapshot[]
+}
+
+
+async function readPhotos(id:string,subset:string[],publishedOnly:boolean) {
+    let photosQuery = supabase
+      .from('photos')
+      .select('global_photo_id, project_id, folder_id, original_file_id, retouched_file_id, color_label, status, metadata, updated_at, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at')
+      .eq('project_id', id)
+
+    if(subset.length)photosQuery=photosQuery.in("global_photo_id",subset)
+    if (publishedOnly) {
+      photosQuery = photosQuery.eq('is_published', true)
+    }
+
+    const { data,error }=await photosQuery
+    if(error)throw new Error(error.message)
+    return data ?? []
+}
+
+async function readFiles(photoIds:string[]) {
+    const rows: FileRow[] = []
+    if (photoIds.length > 0) {
+      const { data: fileRows, error: filesError } = await supabase
+        .from('photo_files')
+        .select('id, photo_id, file_name, original_file_name, object_key, storage_provider, created_at, branch_type, version_no, processing_meta')
+        .in('photo_id', photoIds)
+
+      if (filesError) throw new Error(filesError.message)
+
+      for (const row of (fileRows ?? []) as FileRow[]) {
+        rows.push(row)
+      }
+    }
+
+    return rows
+}
+
+async function readAdminLibrary(id:string) {
+  const photos=await readPhotos(id,[],false)
+  const files=await readFiles(photos.map(row=>row.global_photo_id))
+  return {photos,files}
+}
+const adminReads=projectReadCache<Awaited<ReturnType<typeof readAdminLibrary>>>()
+
+async function libraryVersion(id:string) {
+  const {data,count,error}=await supabase.from('photos')
+    .select('updated_at',{count:'exact'}).eq('project_id',id)
+    .order('updated_at',{ascending:false}).limit(1)
+  if(error || count===null)throw new Error('Photo version unavailable')
+  return {count,latest:data?.[0]?.updated_at??null}
 }
 
 export async function GET(req: Request, context: RouteContext) {
@@ -104,30 +155,15 @@ export async function GET(req: Request, context: RouteContext) {
       })
     }
 
-    let photosQuery = supabase
-      .from('photos')
-      .select('global_photo_id, project_id, folder_id, original_file_id, retouched_file_id, color_label, status, metadata, updated_at, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at')
-      .eq('project_id', id)
-
-    if(subset.length)photosQuery=photosQuery.in("global_photo_id",subset)
-    if (publishedOnly) {
-      photosQuery = photosQuery.eq('is_published', true)
-    }
-
-    const [{ data: rawPhotoRows, error: photosError }, { data: folderRows, error: folderRowsError }] = await Promise.all([
-      photosQuery,
-      supabase
-        .from('project_folders')
-        .select('id, access_mode, password_hash')
-        .eq('project_id', id),
-    ])
-
-    if (photosError) {
-      return Response.json(
-        { success: false, error: photosError.message },
-        { status: 500 },
-      )
-    }
+    // Shared albums must always evaluate current publication and folder
+    // visibility. Subset requests already have a separate incremental path.
+    const library = !publishedOnly && !subset.length
+      ? await adminReads(id,()=>libraryVersion(id),()=>readAdminLibrary(id),url.searchParams.get("fresh")==="1")
+      : null
+    const rawPhotoRows = library?.photos ?? await readPhotos(id,subset,publishedOnly)
+    const {data:folderRows,error:folderRowsError} = publishedOnly
+      ? await supabase.from('project_folders').select('id, access_mode, password_hash').eq('project_id',id)
+      : {data:[],error:null}
     if (folderRowsError) {
       return Response.json(
         { success: false, error: folderRowsError.message },
@@ -173,24 +209,10 @@ export async function GET(req: Request, context: RouteContext) {
     const photoIds = photoRows.map((row) => row.global_photo_id)
 
     const filesByPhotoId = new Map<string, FileRow[]>()
-    if (photoIds.length > 0) {
-      const { data: fileRows, error: filesError } = await supabase
-        .from('photo_files')
-        .select('id, photo_id, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, branch_type, version_no, file_size_bytes, checksum_sha256, processing_meta, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)')
-        .in('photo_id', photoIds)
-
-      if (filesError) {
-        return Response.json(
-          { success: false, error: filesError.message },
-          { status: 500 },
-        )
-      }
-
-      for (const row of (fileRows ?? []) as FileRow[]) {
-        const list = filesByPhotoId.get(row.photo_id) ?? []
-        list.push(row)
-        filesByPhotoId.set(row.photo_id, list)
-      }
+    for(const row of library?.files ?? await readFiles(photoIds)){
+      const list=filesByPhotoId.get(row.photo_id)??[]
+      list.push(row)
+      filesByPhotoId.set(row.photo_id,list)
     }
 
     const project = mapRowToProject(projectRow as Record<string, unknown>)
