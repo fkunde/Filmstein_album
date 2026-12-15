@@ -8,6 +8,7 @@ export type AdminUserRecord = {
   id: string
   short_id: string
   username: string
+  display_name: string | null
   password: string
   is_active: boolean
   role: AdminRole
@@ -49,6 +50,7 @@ function normalizeDbUser(row: Record<string, unknown>): AdminUserRecord {
     id: String(row.id ?? ''),
     short_id: typeof row.short_id === 'string' ? row.short_id : '',
     username: typeof row.username === 'string' ? row.username : '',
+    display_name: typeof row.display_name === 'string' && row.display_name.trim() ? row.display_name : null,
     password,
     is_active: row.is_active !== false,
     role: normalizeRole(row.role),
@@ -60,6 +62,7 @@ function normalizePublicUser(row: Record<string, unknown>): AdminUserPublicRecor
     id: String(row.id ?? ''),
     short_id: typeof row.short_id === 'string' ? row.short_id : '',
     username: typeof row.username === 'string' ? row.username : '',
+    display_name: typeof row.display_name === 'string' && row.display_name.trim() ? row.display_name : null,
     is_active: row.is_active !== false,
     role: normalizeRole(row.role),
   }
@@ -102,7 +105,7 @@ export async function authenticateAdminUser(username: string, password: string) 
   if (hasSupabaseServiceRoleKey) {
     const { data, error } = await supabase
       .from('admin_users')
-      .select('id, short_id, username, password, password_hash, is_active, role')
+      .select('id, short_id, username, display_name, password, password_hash, is_active, role')
       .ilike('username', normalizedUsername)
       .maybeSingle()
 
@@ -148,7 +151,7 @@ export async function findAdminUserById(id: string) {
   if (hasSupabaseServiceRoleKey) {
     const { data, error } = await supabase
       .from('admin_users')
-      .select('id, short_id, username, password, password_hash, is_active, role')
+      .select('id, short_id, username, display_name, password, password_hash, is_active, role')
       .eq('id', normalizedId)
       .maybeSingle()
 
@@ -181,7 +184,7 @@ export async function findAdminUserByShortId(shortId: string) {
   if (hasSupabaseServiceRoleKey) {
     const { data, error } = await supabase
       .from('admin_users')
-      .select('id, short_id, username, password, password_hash, is_active, role')
+      .select('id, short_id, username, display_name, password, password_hash, is_active, role')
       .eq('short_id', normalizedShortId)
       .maybeSingle()
 
@@ -202,7 +205,7 @@ export async function listAdminUsers() {
   if (hasSupabaseServiceRoleKey) {
     const { data, error } = await supabase
       .from('admin_users')
-      .select('id, short_id, username, is_active, role')
+      .select('id, short_id, username, display_name, is_active, role')
       .order('username', { ascending: true })
 
     if (error) throw error
@@ -246,7 +249,7 @@ export async function updateAdminUser(id: string, updates: { isActive?: boolean;
     .from('admin_users')
     .update(payload)
     .eq('id', id)
-    .select('id, short_id, username, is_active, role')
+    .select('id, short_id, username, display_name, is_active, role')
     .maybeSingle()
 
   if (error) throw error

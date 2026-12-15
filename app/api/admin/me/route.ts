@@ -10,6 +10,7 @@ export async function GET() {
       id: auth.id,
       shortId: auth.shortId,
       username: auth.username,
+      display_name: auth.displayName,
       role: auth.role,
     },
   })

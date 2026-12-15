@@ -44,6 +44,7 @@ export async function POST(req: Request) {
       id: String(row.id ?? ''),
       shortId: typeof row.short_id === 'string' ? row.short_id : '',
       username: typeof row.username === 'string' ? row.username : username,
+      displayName: null,
       role: row.role === 'super_admin' ? 'super_admin' : 'admin',
     })
 

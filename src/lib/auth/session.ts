@@ -20,6 +20,7 @@ export type AuthenticatedAdminUser = {
   id: string
   shortId: string
   username: string
+  displayName: string | null
   role: AdminRole
 }
 
@@ -109,6 +110,7 @@ async function resolveAdminUser(payload: SessionTokenPayload): Promise<Authentic
     id: adminUser.id,
     shortId: adminUser.short_id,
     username: typeof adminUser.username === 'string' ? adminUser.username : payload.usr,
+    displayName: adminUser.display_name,
     role: adminUser.role,
   }
 }
