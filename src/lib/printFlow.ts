@@ -89,6 +89,7 @@ async function loadPhotoFiles(supabase: ReturnType<typeof getSupabaseAdmin>, pho
   const { data, error } = await supabase
     .from('photo_files')
     .select('id, photo_id, branch_type, version_no, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, processing_meta, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)')
+    .is("processing_meta->>bin_id",null)
     .eq('photo_id', photoId)
     .order('version_no', { ascending: false })
     .order('created_at', { ascending: false })
@@ -137,6 +138,7 @@ export async function loadPrintPhotoByCode(printCode: string) {
   const { data, error } = await supabase
     .from('photos')
     .select('global_photo_id, project_id, folder_id, metadata, updated_at, color_label, status, original_file_id, retouched_file_id, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at, project_folders:folder_id(id, name, folder_kind, settings, access_mode)')
+    .is("metadata->>bin_id",null)
     .eq('print_code', printCode)
     .maybeSingle()
 
@@ -150,6 +152,7 @@ export async function loadPrintPhotoById(photoId: string) {
   const { data, error } = await supabase
     .from('photos')
     .select('global_photo_id, project_id, folder_id, metadata, updated_at, color_label, status, original_file_id, retouched_file_id, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at, project_folders:folder_id(id, name, folder_kind, settings, access_mode)')
+    .is("metadata->>bin_id",null)
     .eq('global_photo_id', photoId)
     .maybeSingle()
 

@@ -3,21 +3,13 @@ import { headers } from "next/headers";
 import ClientGallery from "@/components/ClientGallery";
 import { supabase } from "@/lib/supabase/server";
 import { mapRowToProject } from "@/lib/mapProject";
-import { mapRowToPhoto } from "@/lib/mapPhoto";
-import {
-  getFirstVersionFiles,
-  getLatestVersionFiles,
-  groupPhotoFilesByVersion,
-  type PhotoFileRow,
-} from "@/lib/photoVersions";
-
 type PageProps = {
   params: Promise<{ id: string }>;
 };
 
 const DEFAULT_SHARE_ORIGIN = "https://snapflare.filmstein.com";
 const DEFAULT_SHARE_DESCRIPTION = "Open this shared photo album on Snapflare.";
-const DEFAULT_SHARE_IMAGE = "/default-cover.svg";
+const DEFAULT_SHARE_IMAGE = "/branding/snapflare-cover.png";
 
 function readShareCardSettings(project: ReturnType<typeof mapRowToProject>) {
   const visualSettings = project.visual_settings && typeof project.visual_settings === "object"
@@ -85,56 +77,14 @@ async function fetchShareMeta(projectId: string, origin: string) {
     .eq("id", projectId)
     .maybeSingle();
 
-  if (projectError || !projectRow) {
+  if (projectError || !projectRow || projectRow.visual_settings?.share_access?.paused) {
     return null;
   }
 
   const project = mapRowToProject(projectRow as Record<string, unknown>);
 
-  const { data: photoRow } = await supabase
-    .from("photos")
-    .select("global_photo_id, project_id, folder_id, original_file_id, retouched_file_id, color_label, status, metadata, updated_at, is_published")
-    .eq("project_id", projectId)
-    .eq("is_published", true)
-    .order("updated_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  let fallbackPhotoUrl = "";
-
-  if (photoRow?.global_photo_id) {
-    const { data: fileRows } = await supabase
-      .from("photo_files")
-      .select("id, photo_id, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, branch_type, version_no")
-      .eq("photo_id", photoRow.global_photo_id);
-
-    const typedFileRows = (fileRows ?? []) as PhotoFileRow[];
-    const latestVersion = getLatestVersionFiles(typedFileRows);
-    const firstVersion = getFirstVersionFiles(typedFileRows);
-    const versionCount = groupPhotoFilesByVersion(typedFileRows).length;
-
-    const mappedPhoto = mapRowToPhoto({
-      ...(photoRow as Record<string, unknown>),
-      latest_original_file: latestVersion?.byBranch.original ?? null,
-      latest_thumb_file: latestVersion?.byBranch.thumb ?? null,
-      latest_display_file: latestVersion?.byBranch.display ?? null,
-      latest_client_preview_file: latestVersion?.byBranch.client_preview ?? null,
-      first_original_file: firstVersion?.byBranch.original ?? null,
-      version_count: versionCount,
-      latest_version_no: latestVersion?.versionNo ?? null,
-      first_version_no: firstVersion?.versionNo ?? null,
-    });
-
-    fallbackPhotoUrl =
-      mappedPhoto.displayUrl ||
-      mappedPhoto.thumbUrl ||
-      mappedPhoto.originalUrl ||
-      mappedPhoto.url ||
-      "";
-  }
-
   const imageUrl = toAbsoluteUrl(
-    pickProjectCoverImage(project) || fallbackPhotoUrl || DEFAULT_SHARE_IMAGE,
+    pickProjectCoverImage(project) || DEFAULT_SHARE_IMAGE,
     origin,
   );
 

@@ -1,0 +1,23 @@
+[Unit]
+Description=Snapflare AI Retouch & Burst Culling Python Service (v5.0)
+After=network.target
+
+[Service]
+Type=simple
+# Replace with your server username & repository path:
+User=www-data
+WorkingDirectory=/opt/filmstein_album
+Environment=PYTHONPATH=/opt/filmstein_album/ai-lab
+Environment=HOST=127.0.0.1
+Environment=PORT=8787
+Environment=YUNET_PATH=/opt/filmstein_album/ai-lab/retouch_service/models/yunet.onnx
+Environment=SNAPFLARE_LANDMARKER_PATH=/opt/filmstein_album/scripts/blink/face_landmarker.task
+Environment=MALLOC_ARENA_MAX=2
+Environment=RETOUCH_QUIET_LOGS=1
+ExecStart=/opt/snapflare-retouch-venv/bin/python -m retouch_service.server --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=3
+MemoryMax=1500M
+
+[Install]
+WantedBy=multi-user.target

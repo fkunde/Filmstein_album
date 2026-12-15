@@ -1,8 +1,10 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useEffect, useState, useCallback, useMemo } from "react";
-import { Plus, X } from "lucide-react";
+import { Plus, X, LayoutGrid, List } from "lucide-react";
 
+import ShareModal from "./ShareModal";
 import Navbar from "@/components/Navbar";
 import SearchBar from "@/components/SearchBar";
 import ProjectGrid from "@/components/ProjectGrid";
@@ -12,6 +14,12 @@ import ProjectStorageManagementPanel from "@/components/ProjectStorageManagement
 import type { Project } from "@/data/mockData";
 
 export default function ProjectsHomePage() {
+  const tr = useTranslator();
+  const [favorites,setFavorites] = useState<string[]>([]);
+  const [favoriteKey,setFavoriteKey] = useState("");
+  const [sharing,setSharing] = useState<Project | null>(null);
+  const [loading,setLoading] = useState(true);
+  const [failed,setFailed] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [page, setPage] = useState(1);
@@ -25,7 +33,7 @@ export default function ProjectsHomePage() {
     const json: unknown = await res.json();
     if (typeof json !== "object" || json === null) return [];
     const body = json as { success?: boolean; data?: unknown };
-    if (!body.success || !Array.isArray(body.data)) return [];
+    if (!body.success || !Array.isArray(body.data)) throw new Error("Projects unavailable");
     return body.data as Project[];
   }, []);
 
@@ -44,6 +52,14 @@ export default function ProjectsHomePage() {
       ]);
       if (!cancelled) {
         setProjects(mapped);
+        if(adminMe?.data?.id){
+          const key = "snapflare:favorites:"+adminMe.data.id;
+          setFavoriteKey(key);
+          try {
+            const saved = JSON.parse(localStorage.getItem(key) || "[]");
+            if(Array.isArray(saved)) setFavorites(saved.filter(id=>typeof id==="string"));
+          } catch { setFavorites([]); }
+        }
         setAdminRole(adminMe?.success === true ? adminMe?.data?.role ?? null : null);
         setSelectedMigrationProjectId((current) => {
           if (current && mapped.some((project) => project.id === current)) return current;
@@ -52,24 +68,40 @@ export default function ProjectsHomePage() {
       }
     };
 
-    void loadProjects();
+    void loadProjects().catch(()=>{if(!cancelled)setFailed(true)}).finally(()=>{if(!cancelled)setLoading(false)});
 
     return () => {
       cancelled = true;
     };
   }, [fetchProjects]);
 
+  const [view,setView] = useState("All projects");
+  const [grid, setGrid] = useState(true);
+  const toggleFavorite = (id:string) => {
+    const next = favorites.includes(id) ? favorites.filter(x=>x!==id) : [...favorites,id];
+    try {
+      if(!favoriteKey) throw new Error();
+      localStorage.setItem(favoriteKey,JSON.stringify(next));
+      setFavorites(next);
+    } catch { alert(tr("Unable to save favorites in this browser.")); }
+  };
+  const views = useMemo(()=>({
+    "All projects": projects,
+    "Recently edited": projects.filter(p=>p.lastEdited).sort((a,b)=>(b.lastEdited??0)-(a.lastEdited??0)),
+    "Favorites": projects.filter(p=>favorites.includes(p.id)),
+  }),[projects,favorites]);
   const filteredProjects = useMemo(() => {
     const keyword = searchQuery.trim().toLowerCase();
-    if (!keyword) return projects;
-    return projects.filter((project) =>
-      [project.name, project.clientName, project.description, project.status, project.type]
+    const scoped = views[view as keyof typeof views];
+    if (!keyword) return scoped;
+    return scoped.filter((project) =>
+      [project.name, project.clientName, project.description, project.type]
         .filter(Boolean)
         .some((value) => value.toLowerCase().includes(keyword))
     );
-  }, [projects, searchQuery]);
+  }, [views, searchQuery, view]);
 
-  const pageSize = 10;
+  const pageSize = 12;
   const totalPages = Math.max(1, Math.ceil(filteredProjects.length / pageSize));
   const currentPage = Math.min(page, totalPages);
   const pagedProjects = useMemo(() => {
@@ -85,45 +117,55 @@ export default function ProjectsHomePage() {
   return (
     <div className="min-h-screen bg-surface">
       <Navbar />
-      <main className="container py-8 space-y-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h1 className="text-2xl font-bold text-foreground">Projects</h1>
-            <p className="text-sm text-muted-foreground mt-1">{filteredProjects.length} projects</p>
+      <main className="sf-work mx-auto max-w-[1680px] px-4 py-5 sm:px-7 lg:px-9 lg:py-8">
+        <section className="min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h1 className="mr-auto text-xl font-semibold tracking-tight sm:text-2xl">{tr("Projects")}</h1>
+            <div className="order-last w-full sm:order-none sm:w-64">
+              <SearchBar placeholder={tr("Search projects...")} value={searchQuery} onChange={handleSearchChange} />
+            </div>
+            <Button onClick={() => setDialogOpen(true)}><Plus className="mr-1.5 h-4 w-4"/>{tr("Create New Project")}</Button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button onClick={() => setDialogOpen(true)}>
-              <Plus className="mr-2 h-4 w-4" />
-              Create New Project
-            </Button>
+          <div className="mb-5 mt-3 flex items-center justify-between gap-2 border-b">
+            <nav aria-label={tr("Projects")} className="flex gap-4 overflow-auto sm:gap-7">
+              {Object.entries(views).map(([key,items]) => (
+                <button key={key} aria-pressed={view===key} onClick={()=>{setView(key);setPage(1)}}
+                  className="whitespace-nowrap border-b-2 border-transparent py-3 text-sm text-muted-foreground aria-pressed:border-foreground aria-pressed:font-medium aria-pressed:text-foreground">
+                  {tr(key)}<span className="ml-1.5 hidden text-xs tabular-nums text-muted-foreground sm:inline">{view===key?filteredProjects.length:items.length}</span>
+                </button>
+              ))}
+            </nav>
+            <div className="flex shrink-0 gap-1">
+              {[true,false].map(mode=><button key={String(mode)} title={tr(mode?"Grid":"List")} aria-label={tr(mode?"Grid":"List")} aria-pressed={grid===mode} onClick={()=>setGrid(mode)}
+                className="grid size-9 place-items-center rounded-md text-muted-foreground hover:bg-muted aria-pressed:bg-secondary aria-pressed:text-foreground">
+                  {mode?<LayoutGrid size={17}/>:<List size={18}/>}
+              </button>)}
+            </div>
           </div>
-        </div>
-        <div className="max-w-sm">
-          <SearchBar value={searchQuery} onChange={handleSearchChange} />
-        </div>
-        <ProjectGrid
+        {loading ? <p>{tr("Loading…")}</p> : failed ? <p role="alert">{tr("Could not load projects.")}</p> : !pagedProjects.length && (searchQuery || view!=="All projects") ? <p className="py-16 text-center text-muted-foreground">{tr(view==="Favorites" && !searchQuery?"Star a project to save it here.":"No matching projects")}</p> : <ProjectGrid recent={view==="Recently edited"} grid={grid} favorites={favorites} onFavorite={toggleFavorite} onShare={setSharing}
           projects={pagedProjects}
           isSuperAdmin={adminRole === 'super_admin'}
           onOpenMigration={(project) => {
             setSelectedMigrationProjectId(project.id);
             setMigrationOpen(true);
           }}
-        />
-        <div className="flex items-center justify-between rounded-xl border border-border bg-card px-4 py-3">
-          <p className="text-sm text-muted-foreground">
-            Page {currentPage} of {totalPages}
+        />}
+        {totalPages > 1 && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3">
+          <p className="text-sm text-muted-foreground">{tr("Page {page} of {total}").replace("{page}", String(currentPage)).replace("{total}", String(totalPages))}
           </p>
           <div className="flex items-center gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={currentPage <= 1}>
-              Previous
-            </Button>
-            <Button type="button" variant="outline" size="sm" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage >= totalPages}>
-              Next
-            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={currentPage <= 1}>{tr("Previous")}</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={currentPage >= totalPages}>{tr("Next")}</Button>
           </div>
-        </div>
+        </div>}
+        </section>
       </main>
 
+      {sharing && <ShareModal open projectId={sharing.id} projectName={sharing.name}
+        projectDescription={sharing.description} projectCoverUrl={sharing.cover_url}
+        shareCardTitle={sharing.visual_settings?.share_card?.title}
+        shareCardSubtitle={sharing.visual_settings?.share_card?.subtitle}
+        onClose={()=>setSharing(null)} onSaved={()=>void refreshProjects()} />}
       <CreateProjectDialog
         open={dialogOpen}
         onClose={() => setDialogOpen(false)}
@@ -135,7 +177,7 @@ export default function ProjectsHomePage() {
           <div className="flex h-[min(90vh,880px)] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
             <div className="flex items-center justify-between border-b border-border px-5 py-4">
               <div>
-                <h2 className="text-base font-semibold text-foreground">Migration</h2>
+                <h2 className="text-base font-semibold text-foreground">{tr("Migration")}</h2>
                 <p className="text-sm text-muted-foreground">
                   {projects.find((project) => project.id === selectedMigrationProjectId)?.name || 'Selected project'}
                 </p>
@@ -151,9 +193,7 @@ export default function ProjectsHomePage() {
                   projectName={projects.find((project) => project.id === selectedMigrationProjectId)?.name}
                 />
               ) : (
-                <div className="rounded-lg border border-dashed border-border p-8 text-sm text-muted-foreground">
-                  No project selected.
-                </div>
+                <div className="rounded-lg border border-dashed border-border p-8 text-sm text-muted-foreground">{tr("No project selected.")}</div>
               )}
             </div>
           </div>

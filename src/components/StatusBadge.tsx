@@ -1,3 +1,5 @@
+"use client";
+import { useTranslator } from "@/i18n/client";
 import type { ProjectStatus } from "@/data/mockData";
 
 const statusStyles: Record<ProjectStatus, string> = {
@@ -7,9 +9,10 @@ const statusStyles: Record<ProjectStatus, string> = {
 };
 
 const StatusBadge = ({ status }: { status: ProjectStatus }) => {
+  const tr = useTranslator();
   return (
     <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${statusStyles[status]}`}>
-      {status}
+      {tr(status)}
     </span>
   );
 };

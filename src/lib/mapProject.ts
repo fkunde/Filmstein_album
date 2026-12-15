@@ -1,7 +1,8 @@
+import {canPublish} from "@/lib/liveGallery";
 import type { Project, ProjectStatus, ProjectType } from "@/data/mockData";
 import { sanitizeProjectVisualSettings } from "@/lib/shareAccess";
 
-const FALLBACK_COVER = "/default-cover.svg";
+const FALLBACK_COVER = "/branding/snapflare-cover.png";
 
 const PROJECT_TYPES: ProjectType[] = ["Wedding", "Event", "Campaign"];
 const PROJECT_STATUSES: ProjectStatus[] = ["Draft", "Reviewing", "Delivered"];
@@ -29,9 +30,9 @@ export function mapRowToProject(row: Record<string, unknown>): Project {
     typeof row.date === "string" && row.date.length >= 10 ? row.date.slice(0, 10) : "";
   const date = dateFromCol || dateFromCreated;
 
-  const coverRaw = row.cover_url;
+  const coverRaw = (row.project_assets as Project["project_assets"])?.cover?.url || row.cover_url;
   const coverUrl =
-    typeof coverRaw === "string" && coverRaw.length > 0 ? coverRaw : FALLBACK_COVER;
+    typeof coverRaw === "string" && coverRaw.trim().length > 0 && coverRaw !== "/default-cover.svg" ? coverRaw : FALLBACK_COVER;
 
   const photoRaw = row.photo_count;
   const photoCount = typeof photoRaw === "number" ? photoRaw : 0;
@@ -61,6 +62,7 @@ export function mapRowToProject(row: Record<string, unknown>): Project {
         : "";
 
   return {
+    clientSelectionEnabled: row.client_selection_enabled === true,
     id: String(row.id ?? ""),
     name,
     type: asProjectType(row.type),
@@ -70,6 +72,8 @@ export function mapRowToProject(row: Record<string, unknown>): Project {
     created_at: typeof row.created_at === "string" ? row.created_at : undefined,
     cover_url: coverUrl,
     photoCount,
+    publishedCount: Number(row.published_count ?? 0),
+    lastEdited: Number(row.last_edited ?? 0),
     storage_used_bytes: storageUsedBytes,
     status: asProjectStatus(row.status),
     clientName,
@@ -78,6 +82,6 @@ export function mapRowToProject(row: Record<string, unknown>): Project {
     storage_state: typeof row.storage_state === 'object' && row.storage_state !== null ? row.storage_state as { location_mode?: 'r2' | 'node_local'; holder_node_id?: string | null; holder_node_name?: string | null; holder_node_key?: string | null } : undefined,
     ftp_ingest: typeof row.ftp_ingest === 'object' && row.ftp_ingest !== null ? row.ftp_ingest : undefined,
     project_assets: typeof row.project_assets === 'object' && row.project_assets !== null ? row.project_assets : undefined,
-    visual_settings: typeof row.visual_settings === 'object' && row.visual_settings !== null ? sanitizeProjectVisualSettings(row.visual_settings) as Record<string, unknown> : undefined,
+    visual_settings: typeof row.visual_settings === 'object' && row.visual_settings !== null ? {...sanitizeProjectVisualSettings(row.visual_settings) as Record<string,unknown>,auto_publish:canPublish(row.visual_settings as Record<string,unknown>)} : undefined,
   } as Project & { ftp_ingest?: Record<string, unknown>; project_assets?: Record<string, unknown>; visual_settings?: Record<string, unknown> };
 }

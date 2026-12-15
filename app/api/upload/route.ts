@@ -1,7 +1,13 @@
+import {readCapture} from "@/lib/captureMatch"
+import {cameraDate} from "@/lib/cameraDate"
+import {canPublish} from "@/lib/liveGallery"
+import {embeddedXmp,markFields,markMeta} from "@/lib/bridge"
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import {enqueueBlink} from '@/lib/enqueueBlink'
+import {enqueuePhoto} from '@/lib/automaticRetouch'
+import {eligibleNewUpload} from '@/lib/aiRetouchConfig'
 import sharp from 'sharp'
 import { supabase } from '../../../src/lib/supabase/server'
 import { requireAdminApiAuth } from '@/lib/auth/session'
@@ -65,6 +71,7 @@ async function getProjectPhotoIds(projectId: string) {
   const { data, error } = await supabase
     .from('photos')
     .select('global_photo_id')
+    .is("metadata->>bin_id",null)
     .eq('project_id', projectId)
 
   if (error) {
@@ -79,6 +86,7 @@ async function getProjectPhotoIds(projectId: string) {
 async function getImageMetadata(buffer: Buffer) {
   const metadata = await sharp(buffer).metadata();
   const exifPayload: Record<string, unknown> = {
+    captured_at: cameraDate(buffer),
     format: metadata.format ?? null,
     space: metadata.space ?? null,
     channels: metadata.channels ?? null,
@@ -310,9 +318,11 @@ async function deleteStoredAsset(file: { storage_provider?: string | null; bucke
 }
 
 export async function POST(req: Request) {
+  let actor="ftp"
   if (!hasValidInternalUploadToken(req)) {
     const auth = await requireAdminApiAuth()
     if (auth instanceof Response) return auth
+    actor=auth.username
   }
 
   try {
@@ -377,6 +387,7 @@ export async function POST(req: Request) {
               .from('photo_files')
               .select('photo_id, version_no, checksum_sha256')
               .eq('checksum_sha256', checksum)
+              .is("processing_meta->>bin_id",null)
               .in('photo_id', scopedPhotoIds)
               .limit(5)).data
           : [];
@@ -394,6 +405,7 @@ export async function POST(req: Request) {
                 .select('photo_id, version_no, original_file_name')
                 .in('original_file_name', candidateOriginalNames)
                 .eq('branch_type', 'original')
+                .is("processing_meta->>bin_id",null)
                 .in('photo_id', scopedPhotoIds)
                 .limit(5)).data
             : [];
@@ -554,6 +566,7 @@ export async function POST(req: Request) {
           .from('photo_files')
           .select('id, photo_id, version_no, checksum_sha256')
           .eq('checksum_sha256', checksum)
+          .is("processing_meta->>bin_id",null)
           .in('photo_id', scopedPhotoIds)
           .limit(5)
       : { data: [], error: null }
@@ -589,13 +602,16 @@ export async function POST(req: Request) {
     if (targetPhotoId) {
       const { data: existingVersions, error: existingVersionsError } = await supabase
         .from('photo_files')
-        .select('id, version_no, storage_provider, bucket_name, object_key')
+        .select('id, version_no, storage_provider, bucket_name, object_key, processing_meta')
         .eq('photo_id', targetPhotoId);
 
       if (existingVersionsError) {
         return new Response(JSON.stringify({ success: false, error: existingVersionsError.message }), { status: 500 });
       }
 
+      if(existingVersions?.some(row=>row.processing_meta?.bin_id) && (overwriteOriginal || existingVersions.every(row=>row.processing_meta?.bin_id))){
+        return Response.json({success:false,error:"Restore deleted versions before overwriting"},{status:409})
+      }
       const versionNos = Array.from(new Set((existingVersions ?? []).map((row) => Number(row.version_no) || 0).filter(Boolean))).sort((a, b) => a - b)
 
       if (overwriteOriginal && versionNos.length > 0) {
@@ -655,7 +671,7 @@ export async function POST(req: Request) {
       const originalMeta = await getImageMetadata(originalBuffer);
       originalWidth = originalMeta.width;
       originalHeight = originalMeta.height;
-      originalExif = originalMeta.exif;
+      originalExif = {...originalMeta.exif,capture:await readCapture(originalBuffer)};
     }
 
     const originalInsert = {
@@ -845,10 +861,17 @@ export async function POST(req: Request) {
 
     const photoUpdates: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
-      folder_id: effectiveFolderId,
       upload_source: 'ftp',
     };
 
+    let uploadSettings: unknown
+    if (createdNewPhoto) {
+      const bridge=embeddedXmp(originalBuffer);
+      Object.assign(photoUpdates,markFields(bridge),{metadata:markMeta(bridge)});
+      const {data: settings} = await supabase.from('projects').select('visual_settings').eq('id',targetProjectId).maybeSingle();
+      uploadSettings = settings?.visual_settings
+      if (canPublish(settings?.visual_settings)) photoUpdates.is_published = true;
+    }
     if (createdFileIds.original) {
       photoUpdates.original_file_id = createdFileIds.original;
     }
@@ -867,7 +890,20 @@ export async function POST(req: Request) {
       return new Response(JSON.stringify({ success: false, error: updateError.message }), { status: 500 });
     }
 
+    await supabase.from("project_events").insert({project_id:targetProjectId,actor,action:"upload",photo_id:targetPhotoId,file_name:file.name})
     enqueueBlink(targetProjectId,createdFileIds.display)
+    if (eligibleNewUpload({ source: 'ftp', created: createdNewPhoto, version: nextVersionNo, category: uploadCategory })) {
+      await enqueuePhoto({
+        projectId: targetProjectId,
+        photoId: targetPhotoId,
+        folderId: effectiveFolderId,
+        originalId: createdFileIds.original,
+        displayId: createdFileIds.display,
+      }, uploadSettings).catch(error => {
+        console.error('[photo queue] enqueue failed', error)
+        warnings.push('Could not queue automatic processing')
+      })
+    }
     return new Response(JSON.stringify({
       success: true,
       url: displayUrl || null,

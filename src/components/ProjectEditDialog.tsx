@@ -1,8 +1,9 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useState, useEffect, useMemo } from "react";
 import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight } from "lucide-react";
-import type { Project, ProjectType, ProjectStatus } from "@/data/mockData";
+import type { Project, ProjectType } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 import { buildProjectAssetApiUrl, type ProjectAssetKey } from '@/lib/projectAssetUrl'
 import { clampWatermarkOpacity, clampWatermarkScale, getClientWatermarkConfig, getWatermarkStyle } from '@/lib/clientWatermark'
@@ -12,6 +13,7 @@ import type { CurrentStorageNodeInfo, ProjectStoragePermissions, ProjectStorageS
 import type { ProjectStorageOperationRow } from '@/lib/storageOperations'
 
 interface ProjectEditDialogProps {
+  section?: "settings" | "appearance";
   open: boolean;
   onClose: () => void;
   project: Project;
@@ -50,7 +52,6 @@ type AssetValue = { url?: string; file_name?: string; mime_type?: string; file_s
 type ProjectAssetsState = NonNullable<Project['project_assets']>
 
 const PROJECT_TYPES: ProjectType[] = ["Wedding", "Event", "Campaign"];
-const PROJECT_STATUSES: ProjectStatus[] = ["Draft", "Reviewing", "Delivered"];
 
 const EMPTY_ASSETS: ProjectAssetsState = {}
 
@@ -115,18 +116,17 @@ function formatNodeModeLabel(locationMode?: 'r2' | 'node_local' | null) {
   return 'R2'
 }
 
-function AssetPreview({ asset, label, previewUrl }: { asset?: AssetValue; label: string; previewUrl?: string }) {
+function AssetPreview({ asset, label, previewUrl, square }: { square: boolean; asset?: AssetValue; label: string; previewUrl?: string }) {
+  const tr = useTranslator();
   if (!asset?.url && !previewUrl) {
     return (
-      <div className="flex aspect-[4/3] w-28 items-center justify-center rounded-md border border-dashed border-border bg-muted text-[11px] text-muted-foreground">
-        No preview
-      </div>
+      <div className={`flex ${square?"aspect-square":"aspect-[4/3]"} w-28 items-center justify-center rounded-md border border-dashed border-border bg-muted text-[11px] text-muted-foreground`}>{tr("No preview")}</div>
     )
   }
 
   return (
     <div className="overflow-hidden rounded-md border border-border bg-muted">
-      <img src={previewUrl || asset?.url || ''} alt={label} className="aspect-[4/3] w-28 object-cover" />
+      <img src={previewUrl || asset?.url || ''} alt={label} className={`${square?"aspect-square":"aspect-[4/3]"} w-28 object-cover`} />
     </div>
   )
 }
@@ -160,6 +160,7 @@ function AssetSection({
   alwaysVisible?: boolean
   previewUrl?: string
 }) {
+  const tr = useTranslator();
   const showContent = alwaysVisible || enabled
 
   return (
@@ -178,18 +179,16 @@ function AssetSection({
             <div>
               <p className="text-sm font-medium text-foreground">{title}</p>
               <p className="text-xs text-muted-foreground">
-                {asset?.file_name ? `${asset.file_name} · ${formatBytesToMb(asset.file_size_bytes || 0)}` : 'No file uploaded'}
+                {asset?.file_name ? `${asset.file_name} · ${formatBytesToMb(asset.file_size_bytes || 0)}` : tr("No file uploaded")}
               </p>
-              <p className="text-[11px] text-muted-foreground">
-                Recommended: {ASSET_SPECS[assetKey].recommendedSize ? `${ASSET_SPECS[assetKey].recommendedSize} · ` : ''}max {ASSET_SPECS[assetKey].maxMb} MB
-              </p>
+              <p className="text-[11px] text-muted-foreground">{tr("Recommended:")} {ASSET_SPECS[assetKey].recommendedSize ? `${ASSET_SPECS[assetKey].recommendedSize} · ` : ''}{tr("max")} {ASSET_SPECS[assetKey].maxMb} {tr("MB")}</p>
             </div>
           </button>
         </div>
         {alwaysVisible || enabled ? (
           <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
             <label className="inline-flex cursor-pointer items-center rounded-md border border-border px-3 py-2 text-xs font-medium text-foreground hover:bg-muted">
-              {uploading ? 'Uploading…' : 'Upload'}
+              {uploading ? tr("Uploading…") : tr("Upload")}
               <input
                 type="file"
                 className="hidden"
@@ -200,9 +199,7 @@ function AssetSection({
                 }}
               />
             </label>
-            <Button type="button" variant="outline" size="sm" onClick={() => onDelete(assetKey)} disabled={!asset?.url || uploading}>
-              Delete
-            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => onDelete(assetKey)} disabled={!asset?.url || uploading}>{tr("Delete")}</Button>
           </div>
         ) : null}
       </div>
@@ -210,9 +207,9 @@ function AssetSection({
       {showContent && expanded ? (
         <div className="border-t border-border px-4 py-4">
           <div className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-start">
-            <AssetPreview asset={asset} label={title} previewUrl={previewUrl} />
+            <AssetPreview square={assetKey==="cover"} asset={asset} label={title} previewUrl={previewUrl} />
             <div className="min-w-0 flex-1 space-y-2 text-xs text-muted-foreground sm:min-w-[180px]">
-              <p>{asset?.url ? 'Uploaded and linked to project assets.' : 'No file uploaded yet.'}</p>
+              <p>{asset?.url ? tr("Uploaded and linked to project assets.") : tr("No file uploaded yet.")}</p>
               {asset?.url ? <p className="break-all">{asset.url}</p> : null}
               {children}
             </div>
@@ -225,15 +222,16 @@ function AssetSection({
 
 export default function ProjectEditDialog({
   open,
+  section,
   onClose,
   project,
   onSaved,
 }: ProjectEditDialogProps) {
+  const tr = useTranslator();
   const [name, setName] = useState(project.name);
   const [clientName, setClientName] = useState(project.clientName);
   const [description, setDescription] = useState(project.description || '');
   const [type, setType] = useState<ProjectType>(project.type);
-  const [status, setStatus] = useState<ProjectStatus>(project.status);
   const [ftpEnabled, setFtpEnabled] = useState(Boolean((project as Project & { ftp_ingest?: { enabled?: boolean } }).ftp_ingest?.enabled));
   const [projectAssets, setProjectAssets] = useState<ProjectAssetsState>((project.project_assets || EMPTY_ASSETS) as ProjectAssetsState);
   const [watermarkEnabled, setWatermarkEnabled] = useState(Boolean(project.visual_settings?.watermark?.enabled));
@@ -242,6 +240,8 @@ export default function ProjectEditDialog({
   const [watermarkOffsetY, setWatermarkOffsetY] = useState(String(project.visual_settings?.watermark?.offset_y ?? 0));
   const [watermarkScale, setWatermarkScale] = useState(String(project.visual_settings?.watermark?.scale ?? 1));
   const [watermarkOpacity, setWatermarkOpacity] = useState(String(project.visual_settings?.watermark?.opacity ?? 1));
+  const [autoPublish,setAutoPublish]=useState(project.visual_settings?.auto_publish===true);
+  const [paused,setPaused] = useState(Boolean(project.visual_settings?.share_access?.paused));
   const [sharePasswordEnabled, setSharePasswordEnabled] = useState(Boolean(project.visual_settings?.share_access?.enabled));
   const [sharePasswordValue, setSharePasswordValue] = useState('');
   const [assetUploading, setAssetUploading] = useState<string | null>(null);
@@ -308,7 +308,7 @@ export default function ProjectEditDialog({
       setOrphanScanResult(data);
       setOrphanScanSummary(`R2 ${data.r2_orphans.count} · ${formatBytesToMb(data.r2_orphans.totalBytes)} · Local ${data.local_orphans.count} · ${formatBytesToMb(data.local_orphans.totalBytes)} · DB ${data.db_orphans.count}`);
     } catch {
-      setError('Orphan scan failed. Please try again.');
+      setError(tr("Orphan scan failed. Please try again."));
     } finally {
       setScanningOrphans(false);
     }
@@ -334,7 +334,7 @@ export default function ProjectEditDialog({
       setOrphanCleanupSummary(`Deleted ${data.deletedCount ?? 0} · Freed ${formatBytesToMb(data.freedBytes ?? 0)} · Skipped ${data.skippedCount ?? 0} · Failed ${data.failedItems?.length ?? 0}`);
       await handleScanOrphans();
     } catch {
-      setError('Orphan cleanup failed. Please try again.');
+      setError(tr("Orphan cleanup failed. Please try again."));
     } finally {
       setCleaningOrphans(false);
     }
@@ -598,7 +598,7 @@ export default function ProjectEditDialog({
       if (assetType === 'loading_gif') setGifEnabled(true)
       if (assetType === 'watermark_logo') setWatermarkSectionEnabled(true)
     } catch {
-      setError('Asset upload failed. Please try again.');
+      setError(tr("Asset upload failed. Please try again."));
     } finally {
       setAssetUploading(null);
     }
@@ -633,7 +633,7 @@ export default function ProjectEditDialog({
       setIngestResult(`Found ${data.foundJobs ?? 0} jobs · Imported ${data.importedSuccess ?? 0} · Failed ${data.failedCount ?? 0}${(data.confirmFailedCount ?? 0) > 0 ? ` · Confirm failed ${data.confirmFailedCount}` : ''}`);
       setFtpErrorDetails(Array.isArray(data.errors) ? data.errors : []);
     } catch {
-      setError('FTP ingest failed. Please try again.');
+      setError(tr("FTP ingest failed. Please try again."));
     } finally {
       setIngesting(false);
     }
@@ -706,7 +706,7 @@ export default function ProjectEditDialog({
   const renderLocationBreakdown = (counts: Record<'r2' | 'local_backup_server' | 'other_remote_storage' | 'app_local_storage', number>) => {
     const visibleEntries = Object.entries(counts).filter(([, value]) => value > 0) as Array<[keyof typeof counts, number]>
     if (visibleEntries.length === 0) {
-      return <p className="text-xs text-muted-foreground">None detected</p>
+      return <p className="text-xs text-muted-foreground">{tr("None detected")}</p>
     }
 
     return (
@@ -757,46 +757,46 @@ export default function ProjectEditDialog({
     <div key={branch.branchType} className="rounded-md border border-border bg-background p-4 space-y-3">
       <div>
         <p className="text-sm font-semibold text-foreground capitalize">{STORAGE_BRANCH_LABELS[branch.branchType]}</p>
-        <p className="text-xs text-muted-foreground">{branch.totalFiles} files in this project</p>
+        <p className="text-xs text-muted-foreground">{branch.totalFiles} {tr("files in this project")}</p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-2">
-          <p className="text-xs font-medium text-foreground">Primary read source</p>
+          <p className="text-xs font-medium text-foreground">{tr("Primary read source")}</p>
           {renderLocationBreakdown(branch.primaryReadSource)}
         </div>
         <div className="space-y-2">
-          <p className="text-xs font-medium text-foreground">Copy distribution</p>
+          <p className="text-xs font-medium text-foreground">{tr("Copy distribution")}</p>
           {renderLocationBreakdown(branch.copyDistribution.byLocation)}
         </div>
       </div>
 
       <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">Readable</p>
+          <p className="text-muted-foreground">{tr("Readable")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.readableFiles}</p>
         </div>
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">Verified</p>
+          <p className="text-muted-foreground">{tr("Verified")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.verifiedFiles}</p>
         </div>
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">Failed / abnormal</p>
+          <p className="text-muted-foreground">{tr("Failed / abnormal")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.failedFiles} / {branch.abnormalFiles}</p>
         </div>
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">No primary / no readable</p>
+          <p className="text-muted-foreground">{tr("No primary / no readable")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.noPrimaryFiles} / {branch.noReadableFiles}</p>
         </div>
       </div>
 
       <div className="rounded border border-border/70 px-3 py-3 text-xs text-muted-foreground">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-          <span>Total copies: {branch.copyDistribution.totalCopies}</span>
-          <span>Available: {branch.copyDistribution.availableCopies}</span>
-          <span>Queued: {branch.copyDistribution.queuedCopies}</span>
-          <span>Copying: {branch.copyDistribution.copyingCopies}</span>
-          <span>Verifying: {branch.copyDistribution.verifyingCopies}</span>
+          <span>{tr("Total copies:")} {branch.copyDistribution.totalCopies}</span>
+          <span>{tr("Available:")} {branch.copyDistribution.availableCopies}</span>
+          <span>{tr("Queued:")} {branch.copyDistribution.queuedCopies}</span>
+          <span>{tr("Copying:")} {branch.copyDistribution.copyingCopies}</span>
+          <span>{tr("Verifying:")} {branch.copyDistribution.verifyingCopies}</span>
         </div>
       </div>
     </div>
@@ -815,7 +815,7 @@ export default function ProjectEditDialog({
       <div key={operation.id} className={`rounded-md border border-border bg-background p-4 ${compact ? 'space-y-2' : 'space-y-3'}`}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <p className="text-sm font-semibold text-foreground">Pull to current node</p>
+            <p className="text-sm font-semibold text-foreground">{tr("Pull to current node")}</p>
             <p className="text-[11px] text-muted-foreground">{operation.requested_branch_types.join(', ')} · {operation.status}{operation.current_phase ? ` · phase ${operation.current_phase}` : ''}</p>
           </div>
           <p className="text-[11px] text-muted-foreground">{operation.created_at ? new Date(operation.created_at).toLocaleString() : ''}</p>
@@ -823,8 +823,8 @@ export default function ProjectEditDialog({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>Progress</span>
-            <span>{operation.done_files} / {operation.total_files} files</span>
+            <span>{tr("Progress")}</span>
+            <span>{operation.done_files} / {operation.total_files} {tr("files")}</span>
           </div>
           <div className="h-2 overflow-hidden rounded-full bg-muted">
             <div className="h-full bg-foreground/80 transition-all" style={{ width: `${progress}%` }} />
@@ -833,25 +833,25 @@ export default function ProjectEditDialog({
 
         <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">Failed files</p>
+            <p className="text-muted-foreground">{tr("Failed files")}</p>
             <p className="mt-1 font-medium text-foreground">{operation.failed_files}</p>
           </div>
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">Transferred</p>
+            <p className="text-muted-foreground">{tr("Transferred")}</p>
             <p className="mt-1 font-medium text-foreground">{formatBytes(operation.transferred_bytes)} / {formatBytes(operation.total_bytes)}</p>
           </div>
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">Node</p>
+            <p className="text-muted-foreground">{tr("Node")}</p>
             <p className="mt-1 font-medium text-foreground">{operation.node_name || operation.node_key || '—'}</p>
           </div>
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">State switch</p>
+            <p className="text-muted-foreground">{tr("State switch")}</p>
             <p className="mt-1 font-medium text-foreground">{projectStorageState?.transitionState || 'idle'}</p>
           </div>
         </div>
 
         {operation.error_message ? (
-          <p className="text-xs text-destructive">Last error: {operation.error_message}</p>
+          <p className="text-xs text-destructive">{tr("Last error:")} {operation.error_message}</p>
         ) : null}
       </div>
     )
@@ -878,6 +878,7 @@ export default function ProjectEditDialog({
 
       const nextCoverUrl = normalizedProjectAssets.cover?.url || ''
       const nextVisualSettings = {
+        auto_publish: autoPublish,
         watermark: {
           enabled: watermarkSectionEnabled ? watermarkEnabled : false,
           position: watermarkPosition,
@@ -887,6 +888,7 @@ export default function ProjectEditDialog({
           opacity: clampWatermarkOpacity(Number(watermarkOpacity)),
         },
         share_access: {
+          paused,
           enabled: sharePasswordEnabled,
           ...(sharePasswordValue.trim() ? { password: sharePasswordValue.trim() } : {}),
         },
@@ -900,7 +902,6 @@ export default function ProjectEditDialog({
           client_name: clientName,
           description,
           type,
-          status,
           cover_url: nextCoverUrl,
           ftp_ingest: {
             enabled: ftpEnabled,
@@ -909,7 +910,7 @@ export default function ProjectEditDialog({
             auto_sync_interval_seconds: Math.max(1, Number(ftpAutoSyncIntervalSeconds) || 15),
           },
           project_assets: normalizedProjectAssets,
-          visual_settings: nextVisualSettings,
+          visual_settings: section === "appearance" ? { watermark: nextVisualSettings.watermark } : nextVisualSettings,
         }),
       });
       const body = await res.json();
@@ -923,7 +924,6 @@ export default function ProjectEditDialog({
         clientName,
         description,
         type,
-        status,
         cover_url: nextCoverUrl,
         ftp_ingest: {
           enabled: ftpEnabled,
@@ -936,14 +936,15 @@ export default function ProjectEditDialog({
           ...project.visual_settings,
           ...nextVisualSettings,
           share_access: {
-            enabled: sharePasswordEnabled,
+            paused,
+          enabled: sharePasswordEnabled,
             has_password: sharePasswordEnabled ? true : false,
           },
         },
       });
       onClose();
     } catch {
-      setError("Save failed. Please try again.");
+      setError(tr("Save failed. Please try again."));
     } finally {
       setSaving(false);
     }
@@ -990,7 +991,7 @@ export default function ProjectEditDialog({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-4">
       <div className="flex max-h-[calc(100vh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl sm:max-h-[calc(100vh-2rem)]">
         <div className="flex items-center justify-between border-b border-border px-4 py-4 sm:px-6">
-          <h2 className="text-base font-semibold text-foreground">Edit Project</h2>
+          <h2 className="text-base font-semibold text-foreground">{tr(section==="appearance" ? "Gallery appearance" : "Edit Project")}</h2>
           <button
             type="button"
             onClick={onClose}
@@ -1001,14 +1002,15 @@ export default function ProjectEditDialog({
         </div>
 
         <div className="space-y-4 overflow-y-auto p-4 sm:p-6">
+          {section !== "appearance" && <>
           <div className="space-y-4 rounded-lg border border-border bg-muted/30 p-4">
             <div>
-              <h3 className="text-sm font-semibold text-foreground">Basic Information</h3>
-              <p className="text-xs text-muted-foreground">Core project details used across the dashboard.</p>
+              <h3 className="text-sm font-semibold text-foreground">{tr("Basic Information")}</h3>
+              <p className="text-xs text-muted-foreground">{tr("Core project details used across the dashboard.")}</p>
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-sm font-medium text-foreground" htmlFor="edit-name">Project Name</label>
+              <label className="text-sm font-medium text-foreground" htmlFor="edit-name">{tr("Project Name")}</label>
               <input
                 id="edit-name"
                 type="text"
@@ -1019,7 +1021,7 @@ export default function ProjectEditDialog({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-sm font-medium text-foreground" htmlFor="edit-client">Client Name</label>
+              <label className="text-sm font-medium text-foreground" htmlFor="edit-client">{tr("Client Name")}</label>
               <input
                 id="edit-client"
                 type="text"
@@ -1030,7 +1032,7 @@ export default function ProjectEditDialog({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-sm font-medium text-foreground" htmlFor="edit-description">Description</label>
+              <label className="text-sm font-medium text-foreground" htmlFor="edit-description">{tr("Description")}</label>
               <textarea
                 id="edit-description"
                 value={description}
@@ -1042,34 +1044,24 @@ export default function ProjectEditDialog({
 
             <div className="flex flex-col gap-4 sm:flex-row">
               <div className="flex-1 space-y-1.5">
-                <label className="text-sm font-medium text-foreground" htmlFor="edit-type">Type</label>
+                <label className="text-sm font-medium text-foreground" htmlFor="edit-type">{tr("Type")}</label>
                 <select
                   id="edit-type"
                   value={type}
                   onChange={(e) => setType(e.target.value as ProjectType)}
                   className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
                 >
-                  {PROJECT_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                  {PROJECT_TYPES.map((t) => <option key={t} value={t}>{tr(t)}</option>)}
                 </select>
               </div>
-              <div className="flex-1 space-y-1.5">
-                <label className="text-sm font-medium text-foreground" htmlFor="edit-status">Status</label>
-                <select
-                  id="edit-status"
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value as ProjectStatus)}
-                  className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
-                >
-                  {PROJECT_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </div>
+
             </div>
 
             {assignmentPermissions?.canManageAssignments ? (
               <div className="space-y-3 rounded-lg border border-border bg-background p-3">
                 <div>
-                  <h4 className="text-sm font-medium text-foreground">Assign users</h4>
-                  <p className="text-xs text-muted-foreground">Add a backend user by short ID so they can manage this project.</p>
+                  <h4 className="text-sm font-medium text-foreground">{tr("Assign users")}</h4>
+                  <p className="text-xs text-muted-foreground">{tr("Add a backend user by short ID so they can manage this project.")}</p>
                 </div>
 
                 <div className="flex flex-col gap-2 sm:flex-row">
@@ -1077,18 +1069,16 @@ export default function ProjectEditDialog({
                     type="text"
                     value={assignmentInput}
                     onChange={(e) => setAssignmentInput(e.target.value)}
-                    placeholder="Paste backend user short ID"
+                    placeholder={tr("Paste backend user short ID")}
                     className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
                     disabled={assignmentsSaving}
                   />
-                  <Button type="button" variant="outline" onClick={() => void handleAddAssignment()} disabled={assignmentsSaving || !assignmentInput.trim()}>
-                    Add
-                  </Button>
+                  <Button type="button" variant="outline" onClick={() => void handleAddAssignment()} disabled={assignmentsSaving || !assignmentInput.trim()}>{tr("Add")}</Button>
                 </div>
 
                 {assignmentError ? <p className="text-sm text-destructive">{assignmentError}</p> : null}
                 {assignmentNotice ? <p className="text-sm text-foreground">{assignmentNotice}</p> : null}
-                {assignmentsLoading ? <p className="text-sm text-muted-foreground">Loading assigned users…</p> : null}
+                {assignmentsLoading ? <p className="text-sm text-muted-foreground">{tr("Loading assigned users…")}</p> : null}
 
                 <div className="space-y-2">
                   {assignments.map((assignment) => (
@@ -1096,7 +1086,7 @@ export default function ProjectEditDialog({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <p className="truncate text-sm font-medium text-foreground">{assignment.username}</p>
-                          <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">{assignment.isOwner ? 'Creator' : assignment.role === 'super_admin' ? 'Super admin' : 'Assigned'}</span>
+                          <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">{assignment.isOwner ? tr("Creator") : assignment.role === 'super_admin' ? tr("Super admin") : tr("Assigned")}</span>
                         </div>
                         <p className="truncate text-xs text-muted-foreground">{assignment.shortId}</p>
                       </div>
@@ -1107,12 +1097,12 @@ export default function ProjectEditDialog({
                         onClick={() => void handleRemoveAssignment(assignment.adminUserId)}
                         disabled={assignmentsSaving || assignment.isOwner}
                       >
-                        {assignment.isOwner ? 'Locked' : 'Remove'}
+                        {assignment.isOwner ? tr("Locked") : tr("Remove")}
                       </Button>
                     </div>
                   ))}
                   {!assignmentsLoading && assignments.length === 0 ? (
-                    <p className="text-sm text-muted-foreground">No assigned users yet.</p>
+                    <p className="text-sm text-muted-foreground">{tr("No assigned users yet.")}</p>
                   ) : null}
                 </div>
               </div>
@@ -1121,39 +1111,52 @@ export default function ProjectEditDialog({
 
           <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
             <div>
-              <h3 className="text-sm font-semibold text-foreground">Project Settings</h3>
-              <p className="text-xs text-muted-foreground">Control the client-facing entrance for this share page.</p>
+              <h3 className="text-sm font-semibold text-foreground">{tr("Project Settings")}</h3>
+              <p className="text-xs text-muted-foreground">{tr("Control the client-facing entrance for this share page.")}</p>
             </div>
 
             <div className="rounded-lg border border-border bg-background p-4 space-y-3">
-              <label className="flex items-center gap-2 text-sm font-medium text-foreground">
-                <input type="checkbox" checked={sharePasswordEnabled} onChange={(e) => setSharePasswordEnabled(e.target.checked)} />
-                Enable project password
+              <label className="flex items-start gap-2 text-sm">
+                <input className="mt-1" type="checkbox" checked={autoPublish} onChange={e=>setAutoPublish(e.target.checked)}/>
+                {tr("Publish new web and FTP photos automatically after processing")}
               </label>
+              <label className="grid gap-2 text-sm font-medium">{tr("Gallery access")}
+                <select className="rounded-md border bg-background p-2" value={paused?"paused":sharePasswordEnabled?"password":"open"}
+                  onChange={e=>{
+                    setPaused(e.target.value==="paused");
+                    if(e.target.value!=="paused") setSharePasswordEnabled(e.target.value==="password");
+                  }}>
+                  <option value="open">{tr("Open access")}</option>
+                  <option value="password">{tr("Password required")}</option>
+                  <option value="paused">{tr("Access paused")}</option>
+                </select>
+              </label>
+              {paused && <p className="text-sm text-muted-foreground">{tr("The gallery link will stop working until you restore access.")}</p>}
+              {sharePasswordEnabled && !paused && (
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">Project share password</label>
+                <label className="text-xs font-medium text-foreground">{tr("Project share password")}</label>
                 <input
                   type="password"
                   value={sharePasswordValue}
                   onChange={(e) => setSharePasswordValue(e.target.value)}
-                  placeholder={project.visual_settings?.share_access?.has_password ? 'Leave blank to keep current password' : 'Enter a project password'}
+                  placeholder={project.visual_settings?.share_access?.has_password ? tr("Leave blank to keep current password") : tr("Enter a project password")}
                   className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
                 />
-                <p className="text-xs text-muted-foreground">
-                  When enabled, clients must enter this password once per device/session before viewing the share project.
-                </p>
-              </div>
+                <p className="text-xs text-muted-foreground">{tr("When enabled, clients must enter this password once per device/session before viewing the share project.")}</p>
+              </div>)}
             </div>
           </div>
 
+          </>}
+          {section !== "settings" && <>
           <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
             <div>
-              <h3 className="text-sm font-semibold text-foreground">Project Assets</h3>
-              <p className="text-xs text-muted-foreground">Manage cover, banner, poster, loading, and watermark assets without sending them into the gallery photo pipeline.</p>
+              <h3 className="text-sm font-semibold text-foreground">{tr("Project Assets")}</h3>
+              <p className="text-xs text-muted-foreground">{tr("Manage cover, banner, poster, loading, and watermark assets without sending them into the gallery photo pipeline.")}</p>
             </div>
 
             <AssetSection
-              title="Cover"
+              title={tr("Cover")}
               assetKey="cover"
               asset={projectAssets.cover}
               enabled={true}
@@ -1167,7 +1170,7 @@ export default function ProjectEditDialog({
             />
 
             <AssetSection
-              title="Banner"
+              title={tr("Banner")}
               assetKey="banner"
               asset={projectAssets.banner}
               enabled={bannerEnabled}
@@ -1181,7 +1184,7 @@ export default function ProjectEditDialog({
             />
 
             <AssetSection
-              title="Splash Poster"
+              title={tr("Splash Poster")}
               assetKey="splash_poster"
               asset={projectAssets.splash_poster}
               enabled={posterEnabled}
@@ -1194,7 +1197,7 @@ export default function ProjectEditDialog({
               previewUrl={getAssetPreviewUrl('splash_poster', projectAssets.splash_poster)}
             >
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">Display Duration (seconds)</label>
+                <label className="text-xs font-medium text-foreground">{tr("Display Duration (seconds)")}</label>
                 <input
                   type="number"
                   min="1"
@@ -1206,7 +1209,7 @@ export default function ProjectEditDialog({
             </AssetSection>
 
             <AssetSection
-              title="Loading GIF"
+              title={tr("Loading GIF")}
               assetKey="loading_gif"
               asset={projectAssets.loading_gif}
               enabled={gifEnabled}
@@ -1220,7 +1223,7 @@ export default function ProjectEditDialog({
             />
 
             <AssetSection
-              title="Watermark"
+              title={tr("Watermark")}
               assetKey="watermark_logo"
               asset={projectAssets.watermark_logo}
               enabled={watermarkSectionEnabled}
@@ -1234,42 +1237,40 @@ export default function ProjectEditDialog({
             >
               <div className="space-y-3">
                 <label className="flex items-center gap-2 text-sm text-foreground">
-                  <input type="checkbox" checked={watermarkEnabled} onChange={(e) => setWatermarkEnabled(e.target.checked)} />
-                  Enable Watermark
-                </label>
+                  <input type="checkbox" checked={watermarkEnabled} onChange={(e) => setWatermarkEnabled(e.target.checked)} />{tr("Enable Watermark")}</label>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-foreground">Position</label>
+                    <label className="text-xs font-medium text-foreground">{tr("Position")}</label>
                     <select value={watermarkPosition} onChange={(e) => setWatermarkPosition(e.target.value)} className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground">
-                      <option value="top-left">Top Left</option>
-                      <option value="top-right">Top Right</option>
-                      <option value="bottom-left">Bottom Left</option>
-                      <option value="bottom-right">Bottom Right</option>
-                      <option value="custom">Custom</option>
+                      <option value="top-left">{tr("Top Left")}</option>
+                      <option value="top-right">{tr("Top Right")}</option>
+                      <option value="bottom-left">{tr("Bottom Left")}</option>
+                      <option value="bottom-right">{tr("Bottom Right")}</option>
+                      <option value="custom">{tr("Custom")}</option>
                     </select>
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-foreground">Scale</label>
+                    <label className="text-xs font-medium text-foreground">{tr("Scale")}</label>
                     <input type="number" step="0.1" value={watermarkScale} onChange={(e) => setWatermarkScale(e.target.value)} className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-foreground">Offset X</label>
+                    <label className="text-xs font-medium text-foreground">{tr("Offset X")}</label>
                     <input type="number" value={watermarkOffsetX} onChange={(e) => setWatermarkOffsetX(e.target.value)} className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-foreground">Offset Y</label>
+                    <label className="text-xs font-medium text-foreground">{tr("Offset Y")}</label>
                     <input type="number" value={watermarkOffsetY} onChange={(e) => setWatermarkOffsetY(e.target.value)} className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-foreground">Opacity</label>
+                    <label className="text-xs font-medium text-foreground">{tr("Opacity")}</label>
                     <input type="number" step="0.1" min="0" max="1" value={watermarkOpacity} onChange={(e) => setWatermarkOpacity(e.target.value)} className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
                   </div>
                 </div>
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-3">
                     <div>
-                      <p className="text-xs font-medium text-foreground">Watermark Preview</p>
-                      <p className="text-[11px] text-muted-foreground">3:2 preview with the same relative watermark layout used by client preview.</p>
+                      <p className="text-xs font-medium text-foreground">{tr("Watermark Preview")}</p>
+                      <p className="text-[11px] text-muted-foreground">{tr("3:2 preview with the same relative watermark layout used by client preview.")}</p>
                     </div>
                     <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
                       <input
@@ -1277,89 +1278,83 @@ export default function ProjectEditDialog({
                         checked={useAlbumPhotoPreview && Boolean(previewPhotoUrl)}
                         disabled={!previewPhotoUrl}
                         onChange={(e) => setUseAlbumPhotoPreview(e.target.checked)}
-                      />
-                      Use first album photo
-                    </label>
+                      />{tr("Use first album photo")}</label>
                   </div>
                   <div className="relative aspect-[3/2] overflow-hidden rounded-md border border-border bg-zinc-200">
                     {watermarkPreviewBackground ? (
                       <img
                         src={watermarkPreviewBackground}
-                        alt="Album preview"
+                        alt={tr("Album preview")}
                         className="absolute inset-0 h-full w-full object-cover"
                       />
                     ) : (
                       <>
                         <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(255,255,255,0.9),rgba(255,255,255,0.2)_35%,transparent_55%),linear-gradient(135deg,#d6d3d1,#e7e5e4_38%,#cbd5e1_100%)]" />
                         <div className="absolute inset-0 bg-[linear-gradient(135deg,rgba(255,255,255,0.15)_25%,transparent_25%,transparent_50%,rgba(255,255,255,0.15)_50%,rgba(255,255,255,0.15)_75%,transparent_75%,transparent)] bg-[length:24px_24px] opacity-40" />
-                        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/30 via-black/5 to-transparent px-4 py-3 text-[11px] text-white/90">
-                          Default 3:2 preview canvas
-                        </div>
+                        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/30 via-black/5 to-transparent px-4 py-3 text-[11px] text-white/90">{tr("Default 3:2 preview canvas")}</div>
                       </>
                     )}
                     {projectAssets.watermark_logo?.url ? (
                       <img
                         src={getAssetPreviewUrl('watermark_logo', projectAssets.watermark_logo) || projectAssets.watermark_logo.url}
-                        alt="Watermark preview"
+                        alt={tr("Watermark preview")}
                         className="absolute max-w-none object-contain"
                         style={watermarkPreviewStyle}
                       />
                     ) : (
-                      <div className="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">
-                        No watermark logo
-                      </div>
+                      <div className="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">{tr("No watermark logo")}</div>
                     )}
                   </div>
                   <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                    <span>{watermarkPreviewBackground ? 'Using first album photo' : 'Using built-in preview canvas'}</span>
-                    <span>Offset is treated as % of image width/height</span>
+                    <span>{watermarkPreviewBackground ? tr("Using first album photo") : 'Using built-in preview canvas'}</span>
+                    <span>{tr("Offset is treated as % of image width/height")}</span>
                   </div>
                 </div>
               </div>
             </AssetSection>
           </div>
 
+          </>}
+          {section !== "appearance" && <>
           <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
             <div>
-              <h3 className="text-sm font-semibold text-foreground">FTP Ingest</h3>
-              <p className="text-xs text-muted-foreground">Enable manual ingest from an FTP buffer API for this project.</p>
+              <h3 className="text-sm font-semibold text-foreground">{tr("FTP Ingest")}</h3>
+              <p className="text-xs text-muted-foreground">{tr("Enable manual ingest from an FTP buffer API for this project.")}</p>
             </div>
             <label className="flex items-center gap-2 text-sm text-foreground">
-              <input type="checkbox" checked={ftpEnabled} onChange={(e) => setFtpEnabled(e.target.checked)} />
-              Enable FTP Ingest
-            </label>
+              <input type="checkbox" checked={ftpEnabled} onChange={(e) => setFtpEnabled(e.target.checked)} />{tr("Enable FTP Ingest")}</label>
             {ftpEnabled && (
               <>
                 <div className="space-y-1.5">
-                  <label className="text-sm font-medium text-foreground">Buffer API Base URL</label>
-                  <input type="text" value={ftpBufferApiBaseUrl} onChange={(e) => setFtpBufferApiBaseUrl(e.target.value)} placeholder="http://1.2.3.4:9090" className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
+                  <label className="text-sm font-medium text-foreground">{tr("Buffer API Base URL")}</label>
+                  <input type="text" value={ftpBufferApiBaseUrl} onChange={(e) => setFtpBufferApiBaseUrl(e.target.value)} placeholder={tr("http://1.2.3.4:9090")} className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-sm font-medium text-foreground">Project Code</label>
+                  <label className="text-sm font-medium text-foreground">{tr("Project Code")}</label>
                   <code className="flex min-h-9 w-full items-center break-all rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground">{ftpProjectCode}</code>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-sm font-medium text-foreground">Auto Sync Interval (seconds)</label>
+                  <label className="text-sm font-medium text-foreground">{tr("Auto Sync Interval (seconds)")}</label>
                   <input type="number" min="1" value={ftpAutoSyncIntervalSeconds} onChange={(e) => setFtpAutoSyncIntervalSeconds(e.target.value)} placeholder="15" className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground" />
                 </div>
                 {ftpProjectCode.trim() && (
                   <div className="rounded-md border border-dashed border-border bg-background p-3 text-xs text-muted-foreground">
-                    <p className="font-medium text-foreground">FTP Setup Guide</p>
-                    <p className="mt-1">This project expects incoming files under:</p>
+                    <p className="font-medium text-foreground">{tr("FTP Setup Guide")}</p>
+                    <p className="mt-1">{tr("This project expects incoming files under:")}</p>
                     <code className="mt-1 block rounded bg-muted px-2 py-1 text-foreground">/{ftpProjectCode.trim()}/</code>
-                    <p className="mt-2">Create any FTP account manually on the buffer server.</p>
-                    <p>As long as files are uploaded into this project directory, the main gallery can ingest them.</p>
-                    <p>The main site does not manage FTP usernames or passwords.</p>
+                    <p className="mt-2">{tr("Create any FTP account manually on the buffer server.")}</p>
+                    <p>{tr("As long as files are uploaded into this project directory, the main gallery can ingest them.")}</p>
+                    <p>{tr("The main site does not manage FTP usernames or passwords.")}</p>
                   </div>
                 )}
                 <div className="space-y-2 rounded-md border border-border bg-background p-3 text-xs text-muted-foreground">
-                  <p className="font-medium text-foreground">FTP Ingest Status</p>
+                  <p className="font-medium text-foreground">{tr("FTP Ingest Status")}</p>
                   {ftpStatusSummary && <p>{ftpStatusSummary}</p>}
                   {ftpStatusError && <p className="text-destructive">{ftpStatusError}</p>}
                   {ingestResult && <p>{ingestResult}</p>}
                   {ftpErrorDetails.length > 0 && (
                     <div className="space-y-1 text-destructive">
-                      <p className="font-medium">Error details</p>
+                      <p className="font-medium">{tr("Error details")}</p>
                       <ul className="space-y-1">
                         {ftpErrorDetails.map((detail, index) => (
                           <li key={`${detail}-${index}`} className="break-words">{detail}</li>
@@ -1368,11 +1363,9 @@ export default function ProjectEditDialog({
                     </div>
                   )}
                   <div className="flex items-center gap-2">
-                    <Button type="button" variant="outline" size="sm" onClick={handleLoadFtpStatus}>Refresh status</Button>
+                    <Button type="button" variant="outline" size="sm" onClick={handleLoadFtpStatus}>{tr("Refresh status")}</Button>
                     <Button type="button" variant="outline" size="sm" onClick={handleRunFtpIngest} disabled={ingesting}>
-                      {ingesting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1.5 h-3.5 w-3.5" />}
-                      Run sync now
-                    </Button>
+                      {ingesting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1.5 h-3.5 w-3.5" />}{tr("Run sync now")}</Button>
                   </div>
                 </div>
               </>
@@ -1381,31 +1374,27 @@ export default function ProjectEditDialog({
 
           <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
             <div>
-              <h3 className="text-sm font-semibold text-foreground">Storage Maintenance</h3>
-              <p className="text-xs text-muted-foreground">Scan this project for orphaned storage objects before cleanup.</p>
+              <h3 className="text-sm font-semibold text-foreground">{tr("Storage Maintenance")}</h3>
+              <p className="text-xs text-muted-foreground">{tr("Scan this project for orphaned storage objects before cleanup.")}</p>
             </div>
             <div className="flex items-center gap-2">
               <Button type="button" variant="outline" size="sm" onClick={handleScanOrphans} disabled={scanningOrphans}>
-                {scanningOrphans ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}
-                Scan orphan files
-              </Button>
+                {scanningOrphans ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}{tr("Scan orphan files")}</Button>
               {orphanScanSummary && <p className="text-xs text-muted-foreground">{orphanScanSummary}</p>}
             </div>
             {orphanScanResult && (
               <div className="space-y-3 text-xs text-muted-foreground">
                 <div className="flex items-center gap-2">
                   <Button type="button" variant="destructive" size="sm" onClick={() => setCleanupConfirmOpen(true)} disabled={cleaningOrphans}>
-                    {cleaningOrphans ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}
-                    Clean scanned orphans
-                  </Button>
+                    {cleaningOrphans ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}{tr("Clean scanned orphans")}</Button>
                   {orphanCleanupSummary && <p>{orphanCleanupSummary}</p>}
                 </div>
                 <div className="rounded-md border border-border bg-background p-3">
-                  <p className="font-medium text-foreground">Scan Summary</p>
+                  <p className="font-medium text-foreground">{tr("Scan Summary")}</p>
                   <ul className="mt-2 space-y-1">
-                    <li>R2 orphan count: {orphanScanResult.r2_orphans.count} / {formatBytesToMb(orphanScanResult.r2_orphans.totalBytes)}</li>
-                    <li>Local orphan count: {orphanScanResult.local_orphans.count} / {formatBytesToMb(orphanScanResult.local_orphans.totalBytes)}</li>
-                    <li>DB orphan count: {orphanScanResult.db_orphans.count}</li>
+                    <li>{tr("R2 orphan count:")} {orphanScanResult.r2_orphans.count} / {formatBytesToMb(orphanScanResult.r2_orphans.totalBytes)}</li>
+                    <li>{tr("Local orphan count:")} {orphanScanResult.local_orphans.count} / {formatBytesToMb(orphanScanResult.local_orphans.totalBytes)}</li>
+                    <li>{tr("DB orphan count:")} {orphanScanResult.db_orphans.count}</li>
                   </ul>
                 </div>
                 {([
@@ -1416,7 +1405,7 @@ export default function ProjectEditDialog({
                   <details key={title} className="rounded-md border border-border bg-background p-3">
                     <summary className="cursor-pointer font-medium text-foreground">{title} ({items.length})</summary>
                     <div className="mt-2 space-y-2">
-                      {items.length === 0 ? <p>No items</p> : items.map((item) => (
+                      {items.length === 0 ? <p>{tr("No items")}</p> : items.map((item) => (
                         <div key={`${title}-${item.path}`} className="rounded border border-border/60 p-2">
                           <p className="break-all text-foreground">{item.path}</p>
                           <p>{item.reason}</p>
@@ -1430,36 +1419,32 @@ export default function ProjectEditDialog({
             )}
           </div>
 
+          </>}
           {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
         </div>
 
         {cleanupConfirmOpen && orphanScanResult && (
           <div className="border-t border-border bg-muted/30 px-6 py-4">
-            <p className="text-sm font-semibold text-foreground">Confirm orphan cleanup</p>
-            <p className="mt-1 text-sm text-muted-foreground">
-              This will delete {orphanScanResult.r2_orphans.count + orphanScanResult.local_orphans.count} storage files and clean {orphanScanResult.db_orphans.count} orphan database records.
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Estimated space to free: {formatBytesToMb(orphanScanResult.r2_orphans.totalBytes + orphanScanResult.local_orphans.totalBytes)}.
+            <p className="text-sm font-semibold text-foreground">{tr("Confirm orphan cleanup")}</p>
+            <p className="mt-1 text-sm text-muted-foreground">{tr("This will delete")} {orphanScanResult.r2_orphans.count + orphanScanResult.local_orphans.count} {tr("storage files and clean")} {orphanScanResult.db_orphans.count} {tr("orphan database records.")}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{tr("Estimated space to free:")} {formatBytesToMb(orphanScanResult.r2_orphans.totalBytes + orphanScanResult.local_orphans.totalBytes)}.
             </p>
             <div className="mt-3 flex justify-end gap-2">
-              <Button type="button" variant="outline" onClick={() => setCleanupConfirmOpen(false)} disabled={cleaningOrphans}>Cancel</Button>
+              <Button type="button" variant="outline" onClick={() => setCleanupConfirmOpen(false)} disabled={cleaningOrphans}>{tr("Cancel")}</Button>
               <Button type="button" variant="destructive" onClick={async () => {
                 await handleCleanupOrphans(['r2', 'local', 'db']);
                 setCleanupConfirmOpen(false);
               }} disabled={cleaningOrphans}>
-                {cleaningOrphans ? 'Cleaning…' : 'Confirm cleanup'}
+                {cleaningOrphans ? tr("Cleaning…") : tr("Confirm cleanup")}
               </Button>
             </div>
           </div>
         )}
 
         <div className="flex justify-end gap-2 border-t border-border px-6 py-4">
-          <Button type="button" variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
+          <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{tr("Cancel")}</Button>
           <Button type="button" onClick={handleSave} disabled={saving || !name.trim()}>
-            {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-            Save Changes
-          </Button>
+            {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}{tr("Save Changes")}</Button>
         </div>
       </div>
     </div>

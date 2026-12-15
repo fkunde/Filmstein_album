@@ -25,6 +25,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
     }
 
     const shareAccess = extractProjectShareAccessConfig(projectRow.visual_settings)
+    if (shareAccess.paused) return Response.json({ error: 'Sharing paused' }, { status: 403 })
     if (shareAccess.enabled !== true || !shareAccess.password_hash) {
       return Response.json({ success: true, data: { unlocked: true } })
     }

@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 
@@ -29,6 +30,7 @@ export default function PrintClient({
   initialPrintCount,
   initialLastPrintedAt,
 }: PrintClientProps) {
+  const tr = useTranslator();
   const [imageLoaded, setImageLoaded] = useState(false);
   const [didAutoPrint, setDidAutoPrint] = useState(false);
   const [markingPrinted, setMarkingPrinted] = useState(false);
@@ -81,20 +83,18 @@ export default function PrintClient({
         <div className="min-w-0">
           <p className="truncate text-sm font-medium">{photoName}</p>
           <p className="mt-1 text-xs text-white/60">
-            {printCode ? `Print code: ${printCode}` : "Print preview"}
-            {printCount > 0 ? ` · Printed ${printCount} time${printCount === 1 ? "" : "s"}` : " · Not printed yet"}
+            {printCode ? `Print code: ${printCode}` : tr("Print preview")}
+            {printCount > 0 ? ` · Printed ${printCount} time${printCount === 1 ? "" : "s"}` : tr("· Not printed yet")}
             {lastPrintedAt ? ` · Last printed: ${formatLastPrinted(lastPrintedAt)}` : ""}
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button type="button" variant="outline" onClick={handlePrintAgain}>
-            Print again
-          </Button>
+          <Button type="button" variant="outline" onClick={handlePrintAgain}>{tr("Print again")}</Button>
           <Button type="button" onClick={() => void handleMarkPrinted()} disabled={markingPrinted}>
-            {markingPrinted ? "Saving…" : "Mark as printed"}
+            {markingPrinted ? tr("Saving…") : tr("Mark as printed")}
           </Button>
           <Button type="button" variant="ghost" asChild>
-            <Link href={`/projects/${encodeURIComponent(projectId)}`}>Back to project</Link>
+            <Link href={`/projects/${encodeURIComponent(projectId)}`}>{tr("Back to project")}</Link>
           </Button>
         </div>
       </div>

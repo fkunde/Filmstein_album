@@ -13,7 +13,7 @@ const copy = {
     disabled: "项目所有者尚未启用检测。",
     title: "自动闭眼检测",
     explain:
-      "自动检查本项目已有和新上传的照片，仅供管理员复核。不检查浏览者上传的照片。",
+      "检查已有和新增照片，跳过访客上传。",
     online: "检测中",
     offline: "等待后台响应",
     unavailable: "检测服务暂不可用，稍后会自动重试。",
@@ -156,7 +156,7 @@ export default function BlinkPanel({
   }, []);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (busy) return;
+    if (busy || !open) return;
     let disposed = false;
     let timer: number;
     let revision = "";
@@ -191,7 +191,7 @@ export default function BlinkPanel({
               ? 5000
               : Math.min(30000, delay * 2);
           revision = value.revision || "";
-          if (value.available && (!open || !value.enabled)) {
+          if (!value.enabled) {
             stopped = true;
             return;
           }
@@ -275,10 +275,10 @@ export default function BlinkPanel({
 
   const done = rows.filter((r) => r.group !== "pending").length;
   return (
-    <section id="blink" className="mb-4 rounded-xl border bg-card text-sm">
-      <div className="flex items-center gap-3 px-4">
+    <section id="blink" className="contents text-sm">
+      <div className="flex items-center gap-2">
         <button
-          className="flex min-w-0 flex-1 items-center gap-2 py-3 text-left font-medium"
+          className="sf-icon sm:w-auto sm:gap-1.5 sm:px-2" title={t.title} aria-label={t.title}
           aria-expanded={open}
           disabled={busy}
           onClick={() => {
@@ -287,15 +287,15 @@ export default function BlinkPanel({
           }}
         >
           <ScanFace size={18} />
-          {t.title}
+          <span className="hidden xl:inline">{t.title}</span>
           {open && status?.enabled && (
             <span className="text-xs text-muted-foreground">
               {status.online ? t.online : t.offline}
             </span>
           )}
-          <span className="ml-auto">{open ? "−" : "+"}</span>
+
         </button>
-        {status?.owner && (
+        {open && status?.owner && (
           <label className="flex items-center gap-3 font-medium">
             <input
               type="checkbox"
@@ -305,15 +305,15 @@ export default function BlinkPanel({
               onChange={(e) =>
                 void change(e.target.checked ? "enable" : "stop")
               }
-              className="h-6 w-11 cursor-pointer appearance-none rounded-full bg-slate-300 p-1 transition-colors before:block before:size-4 before:rounded-full before:bg-white before:transition-transform checked:bg-blue-600 checked:before:translate-x-5 disabled:opacity-50"
+              className="sf-switch"
             />
             <span className="sr-only">{t.title}</span>
           </label>
         )}
       </div>
       {open && (
-        <div className="space-y-3 border-t p-4">
-          <p className="text-muted-foreground">{t.explain}</p>
+        <div className="order-last w-full space-y-3 rounded-lg bg-muted/50 p-3">
+          {!status?.enabled && status?.owner && status.available && <p className="text-xs text-muted-foreground">{t.explain}</p>}
           {(error || changeFailed) && (
             <div role="alert" className="flex flex-wrap items-center gap-2">
               <span className="text-destructive">
@@ -356,7 +356,7 @@ export default function BlinkPanel({
               <p aria-live="polite">
                 {t.done} {done} / {total}
               </p>
-              <p className="text-xs text-muted-foreground">{t.note}</p>
+
               <div className="flex flex-wrap gap-2">
                 {groups.map((g) => (
                   <button

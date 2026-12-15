@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 
 type ShareAccessSettings = {
+  paused?: boolean
   enabled?: boolean
   password_hash?: string
 }
@@ -61,6 +62,7 @@ export function extractProjectShareAccessConfig(visualSettings: unknown): ShareA
   if (!shareAccess || typeof shareAccess !== 'object') return {}
 
   return {
+    paused: (shareAccess as { paused?: unknown }).paused === true,
     enabled: (shareAccess as { enabled?: unknown }).enabled === true,
     password_hash: typeof (shareAccess as { password_hash?: unknown }).password_hash === 'string'
       ? (shareAccess as { password_hash?: string }).password_hash
@@ -90,9 +92,10 @@ export function sanitizeProjectVisualSettings(visualSettings: unknown) {
 
   return {
     ...source,
-    ...(shareAccess.enabled || shareAccess.password_hash
+    ...(shareAccess.paused || shareAccess.enabled || shareAccess.password_hash
       ? {
           share_access: {
+            paused: shareAccess.paused,
             enabled: shareAccess.enabled === true,
             has_password: Boolean(shareAccess.password_hash),
           },

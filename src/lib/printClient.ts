@@ -89,10 +89,12 @@ export async function loadPrintClientStateByToken(token: string) {
       client
         .from('photos')
         .select('global_photo_id, print_code, updated_at')
+        .is("metadata->>bin_id",null)
         .in('global_photo_id', photoIds),
       client
         .from('photo_files')
         .select('id, photo_id, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, branch_type, version_no, file_size_bytes, checksum_sha256, processing_meta')
+        .is("processing_meta->>bin_id",null)
         .in('photo_id', photoIds),
     ])
 

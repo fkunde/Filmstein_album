@@ -1,9 +1,9 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import Link from "next/link";
-import { Calendar, FolderOpen, HardDrive, Camera } from "lucide-react";
+import { Camera, MoreHorizontal, Eye, Star, Share2, LockKeyhole, Pause } from "lucide-react";
 import type { Project } from "@/data/mockData";
-import StatusBadge from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
 
@@ -42,14 +42,22 @@ function getStorageBadge(project: Project) {
 }
 
 export default function ProjectListRow({
-  project,
+  grid, recent, project, favorite, onFavorite, onShare,
   isSuperAdmin = false,
   onOpenMigration,
 }: {
+  favorite: boolean
+  onFavorite: (id:string)=>void
+  onShare: (project:Project)=>void
+  recent: boolean
+  grid?: boolean
   project: Project
   isSuperAdmin?: boolean
   onOpenMigration?: (project: Project) => void
 }) {
+  const tr = useTranslator();
+  const published = project.publishedCount ?? 0
+  const access = project.visual_settings?.share_access
   const ftpEnabled = Boolean(project.ftp_ingest?.enabled)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [dangerConfirmOpen, setDangerConfirmOpen] = useState(false)
@@ -75,79 +83,45 @@ export default function ProjectListRow({
 
   return (
     <>
-      <div className="rounded-xl border border-border bg-card transition-colors hover:border-primary/20">
-        <div className="flex flex-col gap-4 p-4 lg:flex-row lg:items-center lg:gap-6">
-          <div className="flex min-w-0 flex-1 items-center gap-4">
-            <div className="overflow-hidden rounded-lg border border-border bg-muted">
-              <img src={project.cover_url} alt={project.name} className="h-20 w-20 object-cover" />
-            </div>
-
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="truncate text-sm font-semibold text-foreground sm:text-base">{project.name}</h3>
-                <StatusBadge status={project.status} />
+      <article className={`group relative min-w-0 ${grid ? "" : "flex items-center gap-4 py-3"}`}>
+        <button onClick={()=>onFavorite(project.id)} aria-pressed={favorite} aria-label={tr(favorite?"Remove from favorites":"Add to favorites")+" · "+project.name}
+          className={`absolute z-10 rounded-full bg-black/50 p-2 text-white hover:bg-black/70 aria-pressed:text-amber-300 ${grid?"right-2 top-2":"left-1 top-4"}`}>
+          <Star size={16} fill={favorite?"currentColor":"none"}/>
+        </button>
+        <Link href={`/projects/${project.id}`} aria-label={project.name} className={`block shrink-0 overflow-hidden bg-muted ${grid ? "aspect-[3/2] rounded-lg" : "h-16 w-20 rounded-md"}`}>
+          {project.cover_url ? <img src={project.cover_url} alt="" className="size-full object-cover object-center" /> : <Camera className="size-full p-[22%] text-muted-foreground/30" />}
+        </Link>
+        <div className={`min-w-0 flex-1 ${grid ? "pt-2" : ""}`}>
+          <div className="flex items-center justify-between gap-2">
+            <Link href={`/projects/${project.id}`} className="truncate text-sm font-semibold hover:text-primary" title={project.name}>{project.name}</Link>
+            <details className="relative shrink-0" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open=false}}>
+              <summary aria-label={tr("More actions")} className="cursor-pointer list-none rounded-md p-1 hover:bg-muted"><MoreHorizontal size={18}/></summary>
+              <div className="absolute right-0 z-30 grid w-44 gap-1 rounded-lg border bg-card p-2 text-sm shadow-lg">
+                <button className="flex items-center gap-2 rounded p-2 hover:bg-muted" onClick={e=>{e.currentTarget.closest("details")?.removeAttribute("open");onShare(project)}}><Share2 size={15}/>{tr("Share")}</button>
+                <Link className="flex items-center gap-2 rounded p-2 hover:bg-muted" href={`/projects/${project.id}/preview`}><Eye size={15}/>{tr("Preview")}</Link>
+                <div className="border-t px-2 pt-2 text-xs text-muted-foreground">{tr("Published")} {published} / {project.photoCount}</div>
+                <div className="px-2 py-1 text-xs text-muted-foreground">{storageBadge.label} · {formatStorage(project.storage_used_bytes)} · FTP {tr(ftpEnabled?"On":"Off")}</div>
+                {isSuperAdmin && <button className="rounded p-2 text-left hover:bg-muted" onClick={()=>onOpenMigration?.(project)}>{tr("Migration")}</button>}
+                {project.permissions?.canDelete !== false && <button className="rounded p-2 text-left text-destructive hover:bg-muted" onClick={()=>setConfirmOpen(true)}>{tr("Delete")}</button>}
               </div>
-              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1">
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  {project.type}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <Calendar className="h-3.5 w-3.5" />
-                  {formatCreatedAt(project)}
-                </span>
-              </div>
-            </div>
+            </details>
           </div>
-
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:min-w-[360px] lg:flex-none">
-            <div className="rounded-lg bg-muted/40 px-3 py-2 text-sm font-medium text-foreground inline-flex items-center gap-1.5">
-              <Camera className="h-3.5 w-3.5" />
-              {project.photoCount}
-            </div>
-
-            <div className="rounded-lg bg-muted/40 px-3 py-2 text-sm font-medium text-foreground inline-flex items-center gap-1.5">
-              <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${storageBadge.className}`}>
-                {storageBadge.label}
-              </span>
-              <HardDrive className="h-3.5 w-3.5" />
-              {formatStorage(project.storage_used_bytes)}
-            </div>
-
-            <div className={`rounded-lg px-3 py-2 text-sm font-medium ${ftpEnabled ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>
-              FTP {ftpEnabled ? 'On' : 'Off'}
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end lg:min-w-[320px] lg:flex-none">
-            {isSuperAdmin ? (
-              <Button type="button" variant="outline" size="sm" className="w-full sm:w-auto" onClick={() => onOpenMigration?.(project)}>
-                Migration
-              </Button>
-            ) : null}
-            <Button type="button" variant="outline" size="sm" className="w-full sm:w-auto" asChild>
-              <Link href={`/projects/${project.id}/preview`}>View</Link>
-            </Button>
-            <Button type="button" variant="outline" size="sm" className="w-full sm:w-auto" asChild>
-              <Link href={`/projects/${project.id}`}>Manage</Link>
-            </Button>
-            {project.permissions?.canDelete !== false ? (
-              <Button type="button" variant="destructive" size="sm" className="w-full sm:w-auto" onClick={() => setConfirmOpen(true)}>
-                Delete
-              </Button>
-            ) : null}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+            <span>{project.photoCount} {tr("photos")}</span>
+            <time>{recent && project.lastEdited ? new Date(project.lastEdited).toLocaleDateString(document.documentElement.lang) : formatCreatedAt(project)}</time>
+            {access?.paused ? <span className="inline-flex items-center gap-1 text-amber-700"><Pause size={13}/>{tr("Access paused")}</span> : access?.enabled && <span title={tr("Password required")}><LockKeyhole size={13} aria-label={tr("Password required")}/></span>}
           </div>
         </div>
-      </div>
+      </article>
 
       {confirmOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-xl">
-            <h3 className="text-base font-semibold text-foreground">Delete project?</h3>
-            <p className="mt-2 text-sm text-muted-foreground">This project and all associated data will be removed. Continue to second confirmation.</p>
+            <h3 className="text-base font-semibold text-foreground">{tr("Delete project?")}</h3>
+            <p className="mt-2 text-sm text-muted-foreground">{tr("This project and all associated data will be removed. Continue to second confirmation.")}</p>
             <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => setConfirmOpen(false)} disabled={deleting}>Cancel</Button>
-              <Button type="button" variant="destructive" className="w-full sm:w-auto" onClick={() => { setConfirmOpen(false); setDangerConfirmOpen(true) }} disabled={deleting}>Continue</Button>
+              <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => setConfirmOpen(false)} disabled={deleting}>{tr("Cancel")}</Button>
+              <Button type="button" variant="destructive" className="w-full sm:w-auto" onClick={() => { setConfirmOpen(false); setDangerConfirmOpen(true) }} disabled={deleting}>{tr("Continue")}</Button>
             </div>
           </div>
         </div>
@@ -156,11 +130,11 @@ export default function ProjectListRow({
       {dangerConfirmOpen && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-2xl">
-            <h3 className="text-base font-semibold text-foreground">Confirm permanent deletion</h3>
-            <p className="mt-2 text-sm text-muted-foreground">This will delete the project, related photos, photo_files, project assets, storage objects, and associated database records.</p>
+            <h3 className="text-base font-semibold text-foreground">{tr("Confirm permanent deletion")}</h3>
+            <p className="mt-2 text-sm text-muted-foreground">{tr("This will delete the project, related photos, photo_files, project assets, storage objects, and associated database records.")}</p>
             <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => setDangerConfirmOpen(false)} disabled={deleting}>Cancel</Button>
-              <Button type="button" variant="destructive" className="w-full sm:w-auto" onClick={() => void handleDelete()} disabled={deleting}>{deleting ? 'Deleting…' : 'Delete project'}</Button>
+              <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => setDangerConfirmOpen(false)} disabled={deleting}>{tr("Cancel")}</Button>
+              <Button type="button" variant="destructive" className="w-full sm:w-auto" onClick={() => void handleDelete()} disabled={deleting}>{deleting ? tr("Deleting…") : tr("Delete project")}</Button>
             </div>
           </div>
         </div>

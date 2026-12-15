@@ -3,6 +3,7 @@ import { resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
 import type { PhotoFileCopyRow } from '@/lib/photoFileCopies'
 
 export type PhotoFileRow = {
+  exif?: Record<string,unknown> | null
   id: string
   photo_id: string
   branch_type: string | null

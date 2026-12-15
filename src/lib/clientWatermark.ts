@@ -48,7 +48,7 @@ export function normalizeWatermarkConfig(config: WatermarkConfig): WatermarkConf
 }
 
 export function getClientHeroImage(project: Project | null) {
-  return project?.project_assets?.banner?.url || project?.project_assets?.cover?.url || project?.cover_url || "/default-cover.svg";
+  return project?.project_assets?.banner?.url || project?.project_assets?.cover?.url || project?.cover_url || "/branding/snapflare-cover.png";
 }
 
 export function clampWatermarkScale(value: number) {

@@ -76,6 +76,7 @@ export async function POST(request: NextRequest) {
       const { data: publishedPhotos, error: publishedError } = await supabase
         .from('photos')
         .select('global_photo_id, project_id, folder_id, projects:project_id(visual_settings), project_folders:folder_id(access_mode, password_hash)')
+        .is("metadata->>bin_id",null)
         .in('global_photo_id', photoIds)
         .eq('is_published', true);
 
@@ -86,6 +87,7 @@ export async function POST(request: NextRequest) {
       const accessiblePublishedPhotos = (publishedPhotos ?? []).filter((row) => {
         const projectRow = Array.isArray(row.projects) ? row.projects[0] : row.projects
         const shareAccess = extractProjectShareAccessConfig(projectRow?.visual_settings)
+        if (shareAccess.paused) return false
         if (shareAccess.enabled === true && shareAccess.password_hash && !isProjectShareAccessGranted(request, row.project_id, shareAccess.password_hash)) {
           return false
         }
@@ -111,6 +113,7 @@ export async function POST(request: NextRequest) {
       let photosQuery = supabase
         .from('photos')
         .select('global_photo_id, project_id')
+        .is("metadata->>bin_id",null)
         .in('global_photo_id', photoIds)
 
       if (Array.isArray(accessibleProjectIds)) {
@@ -135,6 +138,7 @@ export async function POST(request: NextRequest) {
     const { data: files, error } = await supabase
       .from("photo_files")
       .select("id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at")
+      .is("processing_meta->>bin_id",null)
       .in("photo_id", allowedPhotoIds)
       .eq("branch_type", branchType);
 

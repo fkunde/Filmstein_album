@@ -429,6 +429,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     const { data: photoRow, error: photoError } = await supabase
       .from('photos')
       .select('global_photo_id, project_id, is_published')
+      .is("metadata->>bin_id",null)
       .eq('global_photo_id', id)
       .maybeSingle()
 
@@ -473,6 +474,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     const { data: fileRows, error: fileError } = await supabase
       .from('photo_files')
       .select('id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at, file_size_bytes, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)')
+      .is("processing_meta->>bin_id",null)
       .eq('photo_id', id)
       .order('version_no', { ascending: false })
       .order('created_at', { ascending: false })

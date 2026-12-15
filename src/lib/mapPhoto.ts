@@ -18,6 +18,8 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
   const firstOriginalFile = asRecord(row.first_original_file);
   const metadata = asRecord(row.metadata);
   const pendingUpload = asRecord(metadata?.pending_upload);
+  const aiRetouchRaw = asRecord(metadata?.ai_retouch);
+  const aiCullRaw = asRecord(metadata?.ai_cull);
 
   const cardFile = latestThumbFile ?? latestDisplayFile ?? latestOriginalFile ?? firstOriginalFile ?? row;
   const displayActiveFile = latestDisplayFile ?? latestOriginalFile ?? firstOriginalFile ?? row;
@@ -75,8 +77,8 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
   const clientMarkCount = Number(row.client_mark_count) || clientMarkDetails.length || 0
 
   return {
-    id: toStringValue(row.global_photo_id) || toStringValue(row.id),
     revision: toStringValue(row.updated_at)||undefined,
+    id: toStringValue(row.global_photo_id) || toStringValue(row.id),
     projectId: toStringValue(row.project_id),
     url: thumbUrl || displayUrl || downloadUrl,
     file_url: downloadUrl || displayUrl || thumbUrl,
@@ -89,6 +91,7 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     fileName,
     tag: toStringValue(row.tag),
     selected: false,
+    capturedAt: toStringValue(asRecord(firstOriginalFile?.exif)?.captured_at) || undefined,
     uploadedAt: toStringValue(displayActiveFile?.created_at) || toStringValue(latestOriginalFile?.created_at) || toStringValue(pendingUpload?.created_at) || toStringValue(row.updated_at),
     status: toStringValue(row.status) || "1",
     photoStatus,
@@ -116,10 +119,42 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     clientMarkCount,
     hasClientMarks: clientMarkCount > 0,
     clientMarkDetails,
-    adminColorTags,
+    rating: metadata?.bridge_rejected===true ? -1 : Number(row.star_rating)||0,
+    xmpLabel: toStringValue(metadata?.bridge_label),
+    sourceName: toStringValue(firstOriginalFile?.original_file_name) || fileName,
+    adminColorTags: typeof row.color_label==="string" && ["none","red","yellow","green","blue","purple"].includes(row.color_label)
+      ? (row.color_label==="none"?[]:[row.color_label]) : adminColorTags,
     isPlaceholder: !thumbUrl && !displayUrl && !downloadUrl && Boolean(processingState),
     processingState,
     processingMessage: toStringValue(pendingUpload?.message) || undefined,
     uploadSessionId: toStringValue(pendingUpload?.session_id) || undefined,
+    aiRetouch: aiRetouchRaw?.engine_version
+      ? {
+          engineVersion: toStringValue(aiRetouchRaw.engine_version),
+          preset: toStringValue(aiRetouchRaw.preset) || undefined,
+          intensity: typeof aiRetouchRaw.intensity === 'number' ? aiRetouchRaw.intensity : undefined,
+          route: toStringValue(aiRetouchRaw.route) || undefined,
+          isGroupPhoto: aiRetouchRaw.is_group_photo === true,
+          cropApplied: aiRetouchRaw.crop_applied === true,
+          cropDeg: typeof aiRetouchRaw.crop_deg === 'number' ? aiRetouchRaw.crop_deg : undefined,
+          moireApplied: aiRetouchRaw.moire_applied === true,
+          qcPassed: aiRetouchRaw.qc_passed !== false,
+          timingMs: typeof aiRetouchRaw.timing_ms === 'number' ? aiRetouchRaw.timing_ms : undefined,
+          versionNo: typeof aiRetouchRaw.version_no === 'number' ? aiRetouchRaw.version_no : undefined,
+          appliedAt: toStringValue(aiRetouchRaw.applied_at) || undefined,
+        }
+      : undefined,
+    aiCull: aiCullRaw?.status
+      ? {
+          status: toStringValue(aiCullRaw.status),
+          reason: toStringValue(aiCullRaw.reason) || undefined,
+          burstId: typeof aiCullRaw.burst_id === 'number' ? aiCullRaw.burst_id : undefined,
+          burstScore: typeof aiCullRaw.burst_score === 'number' ? aiCullRaw.burst_score : undefined,
+          eyeOpenScore: typeof aiCullRaw.eye_open_score === 'number' ? aiCullRaw.eye_open_score : null,
+          faceSharpness: typeof aiCullRaw.face_sharpness === 'number' ? aiCullRaw.face_sharpness : null,
+          blinkState: toStringValue(aiCullRaw.blink_state) || null,
+          updatedAt: toStringValue(aiCullRaw.updated_at) || undefined,
+        }
+      : undefined,
   };
 }

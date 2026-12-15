@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto'
 import { invalidateProjectReadCaches, projectReadCache } from '@/lib/projectReadCache'
 import {shortCache,type Snapshot} from "@/lib/photoPolling"
+import {createHash} from "node:crypto"
 import { supabase } from '@/lib/supabase/server'
 import { mapRowToProject } from '@/lib/mapProject'
 import { requireAdminApiAuth } from '@/lib/auth/session'
@@ -52,26 +52,28 @@ async function statusRows(id:string,ids:string[]){
 async function readPhotos(id:string,subset:string[],publishedOnly:boolean) {
     let photosQuery = supabase
       .from('photos')
-      .select('global_photo_id, project_id, folder_id, original_file_id, retouched_file_id, color_label, status, metadata, updated_at, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at')
-      .eq('project_id', id)
+      .select('global_photo_id, project_id, folder_id, original_file_id, retouched_file_id, star_rating, color_label, status, metadata, updated_at, is_published, upload_source, customer_public_consent, print_code, print_count, last_printed_at')
+      .is("metadata->>bin_id",null)
+      .eq('project_id', id).order('global_photo_id')
 
     if(subset.length)photosQuery=photosQuery.in("global_photo_id",subset)
     if (publishedOnly) {
       photosQuery = photosQuery.eq('is_published', true)
     }
 
-    const { data,error }=await photosQuery
+    const { data,error }=await pages((start,end)=>photosQuery.range(start,end))
     if(error)throw new Error(error.message)
     return data ?? []
 }
 
 async function readFiles(photoIds:string[]) {
     const rows: FileRow[] = []
-    if (photoIds.length > 0) {
-      const { data: fileRows, error: filesError } = await supabase
+    for(let i=0;i<photoIds.length;i+=150){
+      const { data: fileRows, error: filesError } = await pages((start,end)=>supabase
         .from('photo_files')
-        .select('id, photo_id, file_name, original_file_name, object_key, storage_provider, created_at, branch_type, version_no, processing_meta')
-        .in('photo_id', photoIds)
+        .select('id, photo_id, file_name, original_file_name, exif, object_key, storage_provider, created_at, branch_type, version_no, processing_meta')
+        .is("processing_meta->>bin_id",null)
+        .in('photo_id', photoIds.slice(i,i+150)).order('id').range(start,end))
 
       if (filesError) throw new Error(filesError.message)
 
@@ -84,30 +86,28 @@ async function readFiles(photoIds:string[]) {
 }
 
 async function readAdminTagsAndMarks(id: string, photoIds: string[]) {
-  if (photoIds.length === 0) {
-    return {
-      adminTags: [] as Array<{ photo_id: string; color: string | null }>,
-      clientMarks: [] as Array<{ photo_id: string; viewer_session_id: string | null; created_at: string | null }>,
-    }
+  const adminTags: Array<{ photo_id: string; color: string | null }> = []
+  const clientMarks: Array<{ photo_id: string; viewer_session_id: string | null; created_at: string | null }> = []
+  for (let i = 0; i < photoIds.length; i += 150) {
+    const chunk = photoIds.slice(i, i + 150)
+    const [adminTagsResult, clientMarksResult] = await Promise.all([
+      supabase
+        .from('photo_admin_color_tags')
+        .select('photo_id, color')
+        .eq('project_id', id)
+        .in('photo_id', chunk),
+      supabase
+        .from('photo_client_marks')
+        .select('photo_id, viewer_session_id, created_at')
+        .eq('project_id', id)
+        .in('photo_id', chunk),
+    ])
+    if (adminTagsResult.error) throw new Error(adminTagsResult.error.message)
+    if (clientMarksResult.error) throw new Error(clientMarksResult.error.message)
+    for (const row of adminTagsResult.data ?? []) adminTags.push(row as { photo_id: string; color: string | null })
+    for (const row of clientMarksResult.data ?? []) clientMarks.push(row as { photo_id: string; viewer_session_id: string | null; created_at: string | null })
   }
-  const [adminTagsResult, clientMarksResult] = await Promise.all([
-    supabase
-      .from('photo_admin_color_tags')
-      .select('photo_id, color')
-      .eq('project_id', id)
-      .in('photo_id', photoIds),
-    supabase
-      .from('photo_client_marks')
-      .select('photo_id, viewer_session_id, created_at')
-      .eq('project_id', id)
-      .in('photo_id', photoIds),
-  ])
-  if (adminTagsResult.error) throw new Error(adminTagsResult.error.message)
-  if (clientMarksResult.error) throw new Error(clientMarksResult.error.message)
-  return {
-    adminTags: (adminTagsResult.data ?? []) as Array<{ photo_id: string; color: string | null }>,
-    clientMarks: (clientMarksResult.data ?? []) as Array<{ photo_id: string; viewer_session_id: string | null; created_at: string | null }>,
-  }
+  return { adminTags, clientMarks }
 }
 
 async function readAdminLibrary(id:string) {
@@ -124,6 +124,7 @@ const adminReads=projectReadCache<Awaited<ReturnType<typeof readAdminLibrary>>>(
 async function libraryVersion(id:string) {
   const {data,count,error}=await supabase.from('photos')
     .select('updated_at',{count:'exact'}).eq('project_id',id)
+    .is("metadata->>bin_id",null)
     .order('updated_at',{ascending:false}).limit(1)
   if(error || count===null)throw new Error('Photo version unavailable')
   return {count,latest:data?.[0]?.updated_at??null}
@@ -179,6 +180,7 @@ export async function GET(req: Request, context: RouteContext) {
     }
 
     const shareAccess = extractProjectShareAccessConfig(projectRow.visual_settings)
+    if (publishedOnly && shareAccess.paused) return Response.json({ success: false, paused: true }, { status: 403 })
     const requiresProjectPassword = publishedOnly && shareAccess.enabled === true && Boolean(shareAccess.password_hash)
     const projectUnlocked = !requiresProjectPassword || isProjectShareAccessGranted(req, id, shareAccess.password_hash!)
 
@@ -196,6 +198,33 @@ export async function GET(req: Request, context: RouteContext) {
           },
         },
       })
+    }
+
+    const checking=publishedOnly&&url.searchParams.get("liveCheck")==="1"
+    if(checking){
+      const token=req.headers.get("x-gallery-viewer")
+      if(token&&/^[a-f0-9-]{36}$/i.test(token)){
+        const viewer_hash=createHash("sha256").update(id+token).digest("hex")
+        await supabase.from("live_viewers").upsert({project_id:id,viewer_hash,last_seen:new Date().toISOString()},{onConflict:"project_id,viewer_hash"})
+      }
+    }
+
+    if(checking){
+      const query=supabase.from("photos").select("global_photo_id,folder_id,pending:metadata->pending_upload->>status")
+        .eq("project_id",id).eq("is_published",true).is("metadata->>bin_id",null).order("global_photo_id")
+      const [photos,folders]=await Promise.all([
+        pages((a,b)=>query.range(a,b)),
+        supabase.from("project_folders").select("id,access_mode,password_hash").eq("project_id",id)
+      ])
+      if(photos.error||folders.error)return Response.json({}, {status:503})
+      const accessById=new Map(folders.data.map(f=>[f.id,extractFolderShareAccessConfig(f)]))
+      const ids=photos.data.filter(row=>{
+        if(row.pending&&row.pending!=="failed")return false
+        const access=row.folder_id?accessById.get(row.folder_id):null
+        if(!access||access.access_mode==="public")return true
+        return access.access_mode!=="hidden"&&(!access.password_hash||isFolderShareAccessGranted(req,id,row.folder_id,access.password_hash))
+      }).map(row=>row.global_photo_id)
+      return Response.json({ids},{headers:{"Cache-Control":"private, no-store"}})
     }
 
     // Shared albums must always evaluate current publication and folder
@@ -235,15 +264,17 @@ export async function GET(req: Request, context: RouteContext) {
       return isFolderShareAccessGranted(req, id, row.folder_id, access.password_hash)
     })
 
+
+
     const hasPendingPlaceholder = photoRows.some((row) => {
       const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
         ? row.metadata as Record<string, unknown>
         : null
       const pendingUpload = metadata?.pending_upload
-      return Boolean(pendingUpload && typeof pendingUpload === 'object' && (pendingUpload as Record<string,unknown>).status === 'uploaded')
+      return Boolean(pendingUpload && typeof pendingUpload === 'object')
     })
 
-    if (hasPendingPlaceholder) {
+    if (hasPendingPlaceholder && !publishedOnly && !subset.length && photoRows.some(row=>row.metadata?.pending_upload?.status==="uploaded")) {
       void runDirectUploadProcessingBatch(3,id).catch((error) => {
         console.error('[projects/:id] placeholder batch trigger failed:', error)
       })
@@ -284,22 +315,25 @@ export async function GET(req: Request, context: RouteContext) {
     const clientMarkedPhotoIds = new Set<string>()
 
     if (photoIds.length > 0) {
-      const [tagsAndMarks, viewerMarksResult] = await Promise.all([
-        library
-          ? Promise.resolve({ adminTags: library.adminTags, clientMarks: library.clientMarks })
-          : readAdminTagsAndMarks(id, photoIds),
-        viewerSessionId
-          ? supabase
-              .from('photo_client_marks')
-              .select('photo_id')
-              .eq('project_id', id)
-              .eq('viewer_session_id', viewerSessionId)
-              .in('photo_id', photoIds)
-          : Promise.resolve({ data: [], error: null }),
-      ])
+      const tagsAndMarks = library
+        ? { adminTags: library.adminTags, clientMarks: library.clientMarks }
+        : await readAdminTagsAndMarks(id, photoIds)
 
-      if (viewerMarksResult.error) {
-        return Response.json({ success: false, error: viewerMarksResult.error.message }, { status: 500 })
+      if (viewerSessionId) {
+        for (let i = 0; i < photoIds.length; i += 150) {
+          const viewerMarksResult = await supabase
+            .from('photo_client_marks')
+            .select('photo_id')
+            .eq('project_id', id)
+            .eq('viewer_session_id', viewerSessionId)
+            .in('photo_id', photoIds.slice(i, i + 150))
+          if (viewerMarksResult.error) {
+            return Response.json({ success: false, error: viewerMarksResult.error.message }, { status: 500 })
+          }
+          for (const row of viewerMarksResult.data ?? []) {
+            clientMarkedPhotoIds.add(row.photo_id)
+          }
+        }
       }
 
       for (const row of tagsAndMarks.adminTags) {
@@ -320,10 +354,6 @@ export async function GET(req: Request, context: RouteContext) {
         })
         clientMarkDetailsByPhotoId.set(row.photo_id, list)
       }
-
-      for (const row of viewerMarksResult.data ?? []) {
-        clientMarkedPhotoIds.add(row.photo_id)
-      }
     }
 
     const photos = (photoRows ?? []).map((row) => {
@@ -332,22 +362,27 @@ export async function GET(req: Request, context: RouteContext) {
       const firstVersion = getFirstVersionFiles(fileRows)
       const versionCount = groupPhotoFilesByVersion(fileRows).length
 
-      return mapRowToPhoto({
+      const mapped = mapRowToPhoto({
         ...(row as Record<string, unknown>),
-        admin_color_tags: adminColorTagsByPhotoId.get(row.global_photo_id) ?? [],
+        star_rating: publishedOnly ? 0 : row.star_rating,
+        color_label: publishedOnly ? null : row.color_label,
+        metadata: publishedOnly ? null : row.metadata,
+        admin_color_tags: publishedOnly ? [] : adminColorTagsByPhotoId.get(row.global_photo_id) ?? [],
         client_mark_count: clientMarkCounts.get(row.global_photo_id) ?? 0,
-        client_mark_details: clientMarkDetailsByPhotoId.get(row.global_photo_id) ?? [],
+        client_mark_details: publishedOnly ? [] : clientMarkDetailsByPhotoId.get(row.global_photo_id) ?? [],
         client_marked: clientMarkedPhotoIds.has(row.global_photo_id),
         latest_original_file: latestVersion?.byBranch.original ?? null,
         latest_thumb_file: latestVersion?.byBranch.thumb ?? null,
         latest_display_file: latestVersion?.byBranch.display ?? null,
         latest_client_preview_file: latestVersion?.byBranch.client_preview ?? null,
-        first_original_file: firstVersion?.byBranch.original ?? null,
+        first_original_file: firstVersion?.byBranch.original ?? firstVersion?.byBranch.raw ?? null,
         project_watermark_signature: watermarkVersionSignature,
         version_count: versionCount,
         latest_version_no: getLatestVersionNo(fileRows),
         first_version_no: getFirstVersionNo(fileRows),
       })
+      const original=firstVersion?.byBranch.original??firstVersion?.byBranch.raw
+      return publishedOnly?mapped:{...mapped,capture:original?.exif?.capture}
     })
     project.photoCount = photos.length
 
@@ -444,6 +479,7 @@ export async function PATCH(req: Request, context: RouteContext) {
       const nextPasswordRaw = typeof incomingShareAccess?.password === 'string' ? incomingShareAccess.password.trim() : ''
       const nextShareAccess = incomingShareAccess
         ? {
+            paused: incomingShareAccess.paused ?? existingShareAccess.paused,
             enabled: shareAccessEnabled,
             password_hash: shareAccessEnabled
               ? (nextPasswordRaw
@@ -468,6 +504,13 @@ export async function PATCH(req: Request, context: RouteContext) {
       return Response.json({ success: false, error: 'No fields to update' }, { status: 400 })
     }
 
+    updates.visual_settings = {
+      ...(updates.visual_settings ?? existingProjectRow?.visual_settings ?? {}) as Record<string, unknown>,
+      last_edited_at: new Date().toISOString(),
+    }
+    const settings=updates.visual_settings as Record<string,unknown>
+    if(settings.live_state==="paused"&&typeof body.visual_settings?.auto_publish!=="boolean")settings.auto_publish=false
+    delete settings.live_state
     const { data, error } = await supabase
       .from('projects')
       .update(updates)
@@ -484,6 +527,7 @@ export async function PATCH(req: Request, context: RouteContext) {
     }
 
     invalidateProjectReadCaches(id)
+    await supabase.from("project_events").insert({project_id:id,actor:auth.username,action:body.visual_settings?.watermark?"watermark":"settings"})
     return Response.json({ success: true, data })
   } catch {
     return Response.json({ success: false, error: 'Server error' }, { status: 500 })

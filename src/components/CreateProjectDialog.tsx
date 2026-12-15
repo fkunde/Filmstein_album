@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useState, useRef, useEffect } from "react";
 import { X, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,6 +12,7 @@ interface CreateProjectDialogProps {
 }
 
 export default function CreateProjectDialog({ open, onClose, onSuccess }: CreateProjectDialogProps) {
+  const tr = useTranslator();
   const [name, setName] = useState("");
   const [clientName, setClientName] = useState("");
   const [type, setType] = useState<"Wedding" | "Event" | "Campaign">("Campaign");
@@ -67,7 +69,7 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
       onSuccess();
       onClose();
     } catch {
-      setError("Network error. Please try again.");
+      setError(tr("Network error. Please try again."));
     } finally {
       setSubmitting(false);
     }
@@ -83,7 +85,7 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
       <div className="w-full max-w-md rounded-xl border border-border bg-card shadow-xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-border px-6 py-4">
-          <h2 className="text-base font-semibold text-foreground">Create New Project</h2>
+          <h2 className="text-base font-semibold text-foreground">{tr("Create New Project")}</h2>
           <button
             type="button"
             onClick={onClose}
@@ -98,8 +100,7 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           {/* name */}
           <div className="space-y-1.5">
-            <label htmlFor="proj-name" className="text-sm font-medium text-foreground">
-              Project Name <span className="text-destructive">*</span>
+            <label htmlFor="proj-name" className="text-sm font-medium text-foreground">{tr("Project Name")} <span className="text-destructive">*</span>
             </label>
             <input
               ref={nameRef}
@@ -107,7 +108,7 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Summer Campaign 2026"
+              placeholder={tr("e.g. Summer Campaign 2026")}
               required
               disabled={submitting}
               className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
@@ -116,9 +117,7 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
 
           {/* type */}
           <div className="space-y-1.5">
-            <label htmlFor="proj-type" className="text-sm font-medium text-foreground">
-              Type
-            </label>
+            <label htmlFor="proj-type" className="text-sm font-medium text-foreground">{tr("Type")}</label>
             <select
               id="proj-type"
               value={type}
@@ -126,23 +125,21 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
               disabled={submitting}
               className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <option value="Campaign">Campaign</option>
-              <option value="Wedding">Wedding</option>
-              <option value="Event">Event</option>
+              <option value="Campaign">{tr("Campaign")}</option>
+              <option value="Wedding">{tr("Wedding")}</option>
+              <option value="Event">{tr("Event")}</option>
             </select>
           </div>
 
           {/* clientName */}
           <div className="space-y-1.5">
-            <label htmlFor="proj-client" className="text-sm font-medium text-foreground">
-              Client Name
-            </label>
+            <label htmlFor="proj-client" className="text-sm font-medium text-foreground">{tr("Client Name")}</label>
             <input
               id="proj-client"
               type="text"
               value={clientName}
               onChange={(e) => setClientName(e.target.value)}
-              placeholder="e.g. Acme Co."
+              placeholder={tr("e.g. Acme Co.")}
               disabled={submitting}
               className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             />
@@ -154,17 +151,13 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
 
           {/* Actions */}
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
-              Cancel
-            </Button>
+            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>{tr("Cancel")}</Button>
             <Button type="submit" disabled={submitting || !name.trim()}>
               {submitting ? (
                 <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Creating…
-                </>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />{tr("Creating…")}</>
               ) : (
-                "Create Project"
+                tr("Create Project")
               )}
             </Button>
           </div>

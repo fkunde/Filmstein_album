@@ -1,0 +1,128 @@
+import { supabase } from "@/lib/supabase/server";
+import { requireAdminApiAuth } from "@/lib/auth/session";
+import { getProjectPermissionContext } from "@/lib/auth/projectPermissions";
+
+export async function photoAction(
+  req: Request,
+  id?: string,
+  restoreProject?: string,
+) {
+  const auth = await requireAdminApiAuth();
+  if (auth instanceof Response) return auth;
+  const invalid = () =>
+    Response.json(
+      { success: false, error: "Invalid operation" },
+      { status: 400 },
+    );
+  const body =
+    id && req.method === "DELETE"
+      ? Object.fromEntries(new URL(req.url).searchParams)
+      : await req.json().catch(() => null);
+  if (!body) return invalid();
+  // Each bin entry addresses one removal, including separate versions of the same photo.
+  const entries = restoreProject ? body.entries : undefined;
+  if (
+    entries !== undefined &&
+    (!Array.isArray(entries) ||
+      entries.length > 30 ||
+      entries.some((row) => typeof row?.event !== "string" || !row.event) ||
+      new Set(entries.map((row) => row.event)).size !== entries.length)
+  )
+    return invalid();
+  const ids: string[] = entries
+    ? entries.map((row: { photo: string }) => row.photo)
+    : id
+      ? [id]
+      : body.photoIds;
+  if (
+    !Array.isArray(ids) ||
+    !ids.length ||
+    ids.length > 10000 ||
+    (!entries && new Set(ids).size !== ids.length) ||
+    ids.some((i) => typeof i !== "string" || !i)
+  )
+    return invalid();
+  const { data, error } = await supabase
+    .from("photos")
+    .select("project_id")
+    .eq("global_photo_id", ids[0])
+    .maybeSingle();
+  if (
+    error ||
+    !data ||
+    (restoreProject && restoreProject !== data.project_id) ||
+    !(await getProjectPermissionContext(auth, data.project_id)).canManageProject
+  )
+    return Response.json({ success: false }, { status: 403 });
+  const action = restoreProject
+    ? "restore"
+    : req.method === "DELETE"
+      ? "trash"
+      : typeof body.isPublished === "boolean"
+        ? body.isPublished
+          ? "publish"
+          : "unpublish"
+        : "move";
+  if (action === "move" && body.folderId === undefined) return invalid();
+  if (
+    action === "trash" &&
+    !["current-version", "all-versions"].includes(body.mode)
+  )
+    return invalid();
+  const items = ids.map((photo, index) => ({
+    photo,
+    event: restoreProject ? (entries?.[index].event ?? body.event) : undefined,
+    version:
+      action === "trash" && body.mode === "current-version"
+        ? Number(id ? body.versionNo : body.versionNoByPhotoId?.[photo])
+        : null,
+  }));
+  if (
+    items.some(
+      (i) =>
+        i.version !== null &&
+        (!Number.isSafeInteger(i.version) || i.version < 1),
+    )
+  )
+    return invalid();
+  const result = await supabase.rpc("project_photo_action", {
+    p_project: data.project_id,
+    p_actor: auth.username,
+    p_action: action,
+    p_items: items,
+    p_folder:
+      action === "move" && body.folderId !== "null" ? body.folderId : null,
+  });
+  // Older databases can still publish/move, but must never fall back to hard deletion.
+  if (result.error?.code === "PGRST202" && req.method === "PATCH") {
+    const folder = body.folderId === "null" ? null : body.folderId;
+    if (action === "move" && folder !== null) {
+      const check = await supabase
+        .from("project_folders")
+        .select("id")
+        .eq("id", folder)
+        .eq("project_id", data.project_id)
+        .maybeSingle();
+      if (!check.data) return invalid();
+    }
+    const fields =
+      action === "move"
+        ? { folder_id: folder }
+        : { is_published: body.isPublished };
+    const changed = await supabase
+      .from("photos")
+      .update({ ...fields, updated_at: new Date().toISOString() })
+      .eq("project_id", data.project_id)
+      .is("metadata->>bin_id", null)
+      .in("global_photo_id", ids)
+      .select("global_photo_id");
+    if (changed.data?.length === ids.length)
+      return Response.json({ success: true });
+  }
+  if (result.error)
+    return Response.json(
+      { success: false, error: "Operation unavailable" },
+      { status: 409 },
+    );
+  return Response.json({ success: true });
+}

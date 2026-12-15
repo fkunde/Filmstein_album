@@ -35,6 +35,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
     }
 
     const projectShareAccess = extractProjectShareAccessConfig(projectRow.visual_settings)
+    if (projectShareAccess.paused) return Response.json({ error: 'Sharing paused' }, { status: 403 })
     if (projectShareAccess.enabled === true && projectShareAccess.password_hash && !isProjectShareAccessGranted(request, projectId, projectShareAccess.password_hash)) {
       return Response.json({ success: false, error: 'Project password is required first' }, { status: 403 })
     }

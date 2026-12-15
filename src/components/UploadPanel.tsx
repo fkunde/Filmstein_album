@@ -1,7 +1,12 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, Clock, Folder, Plus } from "lucide-react";
+import {embeddedXmp,parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
+import { planUploads, type NameDecision } from "@/lib/uploadPolicy";
+import AlbumCreator, { albumPath, type AlbumOption } from "./AlbumCreator";
+import type { ProjectType } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 
 const ANALYZE_CONCURRENCY = 3;
@@ -49,13 +54,10 @@ interface UploadFile {
   normalizedBaseName?: string;
   reason?: string;
   uploadDecision?: "skip" | "overwrite" | null;
+  nameDecision?: NameDecision;
   sessionId?: string;
+  bridge?: BridgeMark;
   _raw?: File;
-}
-
-interface FolderItem {
-  id: string;
-  name: string;
 }
 
 interface UploadAnalysisData {
@@ -70,19 +72,24 @@ interface UploadAnalysisData {
 }
 
 interface UploadPanelProps {
+  delivery?:import("@/lib/clientSelections").Submission|null;
   open: boolean;
   onClose: () => void;
-  projectId?: string;
+  projectId: string;
+  projectType?: ProjectType;
+  projectName?: string;
+  autoPublish?: boolean;
+  mobilePicker?: () => Promise<File[]>;
   initialFolderId?: string;
-  folders?: FolderItem[];
-  onUploadDone?: (completedCount: number) => void;
+  folders?: AlbumOption[];
+  onUploadDone?: (completedCount: number, folderId: string) => void;
   onFolderCreated?: () => void;
 }
 
 const sha256Hex = async (file: File) => {
   const buffer = await file.arrayBuffer();
   const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return Array.from(new Uint8Array(digest)).map((value) => value.toString(16).padStart(2, "0")).join("");
+  return {checksumSha256:Array.from(new Uint8Array(digest)).map((value) => value.toString(16).padStart(2, "0")).join(""),bridge:embeddedXmp(new Uint8Array(buffer))};
 };
 
 const formatSpeed = (bytesPerSecond: number): string => {
@@ -90,18 +97,6 @@ const formatSpeed = (bytesPerSecond: number): string => {
   if (bytesPerSecond < 1024) return `${bytesPerSecond.toFixed(0)} B/s`;
   if (bytesPerSecond < 1024 * 1024) return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
   return `${(bytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s`;
-};
-
-const formatDuration = (ms: number): string => {
-  if (!Number.isFinite(ms) || ms <= 0) return "<1s";
-  const totalSeconds = Math.ceil(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  if (minutes <= 0) return `${seconds}s`;
-  if (minutes < 60) return `${minutes}m ${seconds}s`;
-  const hours = Math.floor(minutes / 60);
-  const remMinutes = minutes % 60;
-  return `${hours}h ${remMinutes}m`;
 };
 
 const putFileToSignedUrl = (url: string, file: File, contentType: string, onProgress: (progress: number, loadedBytes: number, totalBytes: number) => void) =>
@@ -126,27 +121,56 @@ const putFileToSignedUrl = (url: string, file: File, contentType: string, onProg
     xhr.send(file);
   });
 
-const UploadPanelContent = ({
+const UploadPanelContent = ({delivery,
   onClose,
   projectId,
+  projectName, projectType, autoPublish, mobilePicker,
   initialFolderId,
   folders = [],
   onUploadDone,
   onFolderCreated,
 }: Omit<UploadPanelProps, "open">) => {
+  const tr = useTranslator();
   const [files, setFiles] = useState<UploadFile[]>([]);
   const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000">("4000");
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFolderId, setSelectedFolderId] = useState<string>(initialFolderId ?? "");
   const [showNewFolder, setShowNewFolder] = useState(false);
-  const [newFolderName, setNewFolderName] = useState("");
-  const [mixedBatchActionOpen, setMixedBatchActionOpen] = useState(false);
+  const [mode,setMode]=useState<"new"|"version">(delivery?"version":"new");
+  const [publish,setPublish]=useState(autoPublish===true);
+  const [busy,setBusy]=useState(false);
+  const [minimized,setMinimized]=useState(false);
+  const [search,setSearch]=useState("");
+  const [limit,setLimit]=useState(8);
+  const [created,setCreated]=useState<AlbumOption[]>([]);
+  const [sidecars,setSidecars]=useState<Record<string,BridgeMark>>({});
+  const [reading,setReading]=useState(0);
+  const [ignored,setIgnored]=useState(0);
+  const folderInput=useRef<HTMLInputElement>(null);
+  const stop=useRef(false);
+  useEffect(()=>()=>{stop.current=true;analyzeQueueRef.current=[]},[]);
+  const dialog=useRef<HTMLDialogElement>(null);
+  const options=[...folders,...created.filter(f=>!folders.some(x=>x.id===f.id))];
+  const destination=options.find(f=>f.id===selectedFolderId);
+  useEffect(()=>{
+    const el=dialog.current;
+    if(minimized) el?.close();
+    else if(el && !el.open) el.showModal();
+  },[minimized]);
+  useEffect(()=>{
+    if(!busy) return;
+    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=true};
+    window.addEventListener("beforeunload",warn);
+    return ()=>window.removeEventListener("beforeunload",warn);
+  },[busy]);
+
   const analyzeQueueRef = useRef<UploadFile[]>([]);
   const activeAnalyzeCountRef = useRef(0);
   const runAnalyzeQueueRef = useRef<() => void>(() => undefined);
   const inputRef = useRef<HTMLInputElement>(null);
   const uploadProgressRef = useRef<Record<string, { lastLoaded: number; lastAt: number }>>({});
-  const queueSpeedSamplesRef = useRef<Array<{ at: number; uploadedBytes: number }>>([]);
+
+
 
   const applyAnalysisResult = useCallback((id: string, data?: UploadAnalysisData) => {
     setFiles((prev) => prev.map((file) => {
@@ -165,6 +189,7 @@ const UploadPanelContent = ({
         ...file,
         status: "Pending",
         classification: data.classification,
+        uploadDecision: data.reason==="exact checksum duplicate" ? "skip" : null,
         analysisType: data.classification === "duplicate_original"
           ? "duplicate"
           : data.classification === "retouch_upload"
@@ -193,7 +218,8 @@ const UploadPanelContent = ({
       setFiles((prev) => prev.map((file) => file.id === nextFile.id ? { ...file, status: "Analyzing", reason: "Computing checksum and checking duplicates…" } : file));
 
       sha256Hex(nextFile._raw)
-        .then(async (checksumSha256) => {
+        .then(async ({checksumSha256,bridge}) => {
+          setFiles(old=>old.map(f=>f.id===nextFile.id?{...f,bridge}:f));
           const res = await fetch("/api/upload/analyze", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -237,7 +263,22 @@ const UploadPanelContent = ({
   }, [runAnalyzeQueue]);
 
   const addFiles = useCallback((rawFiles: FileList | File[]) => {
-    const pendingFiles: UploadFile[] = Array.from(rawFiles).map((f) => ({
+    const images=Array.from(rawFiles).filter(f=>f.size>0 && (f.type.startsWith("image/")||/\.(jpe?g|png|tiff?|dng|cr[23]|arw|nef|raw|heic|webp)$/i.test(f.name)));
+    const packets=Array.from(rawFiles).filter(f=>/\.xmp$/i.test(f.name) && f.size>0 && f.size<=2097152);
+    setIgnored(n=>n+rawFiles.length-images.length-packets.length);
+    if(packets.length){
+      setReading(n=>n+1);
+      void (async()=>{
+        const incoming:Record<string,BridgeMark>={};
+        for(const packet of packets){
+          const value=parseXmp(await packet.text().catch(()=>""));
+          if(Object.keys(value).length) incoming[sidecarKey(packet.webkitRelativePath||packet.name)]=value;
+          else setIgnored(n=>n+1);
+        }
+        setSidecars(old=>({...old,...incoming}));
+      })().finally(()=>setReading(n=>n-1));
+    }
+    const pendingFiles: UploadFile[] = images.map((f) => ({
       id: crypto.randomUUID(),
       fileName: f.name,
       size: formatFileSize(f.size),
@@ -269,6 +310,7 @@ const UploadPanelContent = ({
   };
 
   const handleRemove = (id: string) => {
+    analyzeQueueRef.current=analyzeQueueRef.current.filter(f=>f.id!==id);
     setFiles((prev) => prev.filter((f) => f.id !== id));
   };
 
@@ -276,36 +318,6 @@ const UploadPanelContent = ({
     setFiles((prev) =>
       prev.map((f) => (f.id === id ? { ...f, status, progress, reason: reason ?? f.reason, ...patch } : f)),
     );
-  };
-
-  const setUploadDecision = (id: string, uploadDecision: UploadFile["uploadDecision"]) => {
-    setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, uploadDecision } : f)));
-  };
-
-  const handleNewFolder = async () => {
-    const name = newFolderName.trim();
-    if (!name || !projectId) {
-      setShowNewFolder(false);
-      setNewFolderName("");
-      return;
-    }
-
-    try {
-      const res = await fetch(`/api/projects/${projectId}/folders`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name }),
-      });
-      const body = await res.json();
-      if (body.success && body.data) {
-        setSelectedFolderId(body.data.id);
-        onFolderCreated?.();
-      }
-    } catch {
-      // ignore
-    }
-    setNewFolderName("");
-    setShowNewFolder(false);
   };
 
   const uploadOne = async (file: UploadFile): Promise<boolean> => {
@@ -318,32 +330,31 @@ const UploadPanelContent = ({
     setStatus(file.id, "Analyzing", 0, "Requesting direct upload session…");
 
     try {
+      const newPhoto=file.nameDecision!=="version" && file.classification!=="retouch_upload";
       const initRes = await fetch("/api/upload/direct/init", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId,
-          folderId: selectedFolderId || null,
+          folderId: newPhoto ? selectedFolderId || null : null,
           fileName: file._raw.name,
           mimeType: file._raw.type || "application/octet-stream",
           fileSizeBytes: file._raw.size,
           checksumSha256: file.checksumSha256,
           displayPreset,
           uploadDecision: file.uploadDecision ?? null,
-          analysis: {
-            fileName: file.fileName,
-            classification: file.classification,
-            matchedPhotoId: file.matchedPhotoId,
-            matchedVersionNo: file.matchedVersionNo,
-            nextVersionNo: file.nextVersionNo,
-            checksumSha256: file.checksumSha256,
-            normalizedBaseName: file.normalizedBaseName,
-            reason: file.reason,
-          },
+          nameDecision:file.nameDecision,
+          expectedPhotoId:file.matchedPhotoId,
+          bridge: newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
+          publishAfterProcessing:newPhoto && publish,
         }),
       });
 
       const initBody = await initRes.json().catch(() => null);
+      if(initRes.status===409 && initBody?.code==="EXACT_DUPLICATE"){
+        setStatus(file.id,"Skipped",0,"exact checksum duplicate",{uploadDecision:"skip"});
+        return false;
+      }
       if (!initRes.ok || !initBody?.success || !initBody?.data) {
         setStatus(file.id, "Failed", 0, initBody?.error || `Init failed (${initRes.status})`);
         return false;
@@ -354,7 +365,6 @@ const UploadPanelContent = ({
 
       const uploadStartedAt = Date.now();
       uploadProgressRef.current[file.id] = { lastLoaded: 0, lastAt: uploadStartedAt };
-      queueSpeedSamplesRef.current.push({ at: uploadStartedAt, uploadedBytes: uploadedQueueBytes });
       setStatus(file.id, "Uploading", 0, "Uploading original to R2…", { uploadStartedAt, uploadedBytes: 0, uploadSpeedBps: 0 });
       await putFileToSignedUrl(
         String(initBody.data.uploadUrl),
@@ -367,14 +377,6 @@ const UploadPanelContent = ({
           const deltaMs = Math.max(1, now - prev.lastAt);
           const instantBps = (deltaBytes / deltaMs) * 1000;
           uploadProgressRef.current[file.id] = { lastLoaded: loadedBytes, lastAt: now };
-          const otherUploadedBytes = files
-            .filter((candidate) => candidate.id !== file.id)
-            .reduce((sum, candidate) => {
-              if (candidate.status === "Completed" || candidate.status === "Uploaded" || candidate.status === "Processing") return sum + (candidate.sizeBytes || 0);
-              if (candidate.status === "Uploading") return sum + Math.min(candidate.uploadedBytes || 0, candidate.sizeBytes || 0);
-              return sum;
-            }, 0);
-          queueSpeedSamplesRef.current.push({ at: now, uploadedBytes: otherUploadedBytes + loadedBytes });
           setStatus(file.id, "Uploading", progress, "Uploading original to R2…", {
             uploadedBytes: loadedBytes,
             uploadSpeedBps: instantBps,
@@ -387,7 +389,6 @@ const UploadPanelContent = ({
         uploadedBytes: file._raw.size,
         uploadSpeedBps: 0,
       });
-      queueSpeedSamplesRef.current.push({ at: Date.now(), uploadedBytes: uploadedQueueBytes - (file.uploadedBytes || 0) + file._raw.size });
       const completeRes = await fetch("/api/upload/direct/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -416,332 +417,203 @@ const UploadPanelContent = ({
     }
   };
 
-  const handleUploadSubset = async (subset: UploadFile[]) => {
-    if (!subset.length || !projectId) return;
-
-    let completed = 0;
-    for (const file of subset) {
-      if (file.classification === "duplicate_original" || file.analysisType === "duplicate") {
-        if (file.uploadDecision === "skip") {
-          setStatus(file.id, "Skipped", 0, "Skipped by user");
-          continue;
-        }
-        if (file.classification === "duplicate_original" && file.uploadDecision !== "overwrite") {
-          continue;
-        }
+  const deliveryIds=useMemo(()=>delivery?new Set(delivery.items.map(i=>i.id)):null,[delivery]);
+  const counts=useMemo(()=>{
+    const plan=planUploads(files,mode);
+    if(!deliveryIds)return plan;
+    const valid=(f:UploadFile)=>!!f.matchedPhotoId&&deliveryIds.has(f.matchedPhotoId)&&f.nameDecision!=="separate";
+    const ready=plan.ready.filter(valid);
+    const problems=[...plan.problems,...plan.ready.filter(f=>!valid(f))];
+    return {...plan,ready,problems};
+  },[files,mode,deliveryIds]);
+  const excluded=(f:UploadFile)=>counts.duplicates.has(f.id)||counts.skipped.has(f.id);
+  const decide=(decision:NameDecision|undefined,id?:string)=>{
+    setFiles(old=>old.map(f=>{
+      if(decision==="version"&&deliveryIds&&!deliveryIds.has(f.matchedPhotoId||""))return f;
+      if(!counts.conflicts.has(f.id)||(id&&f.id!==id)||(decision==="version"&&!f.matchedPhotoId))return f;
+      return {...f,nameDecision:decision};
+    }));
+  };
+  const versions=counts.ready.filter(f=>f.nameDecision==="version"||f.classification==="retouch_upload").length;
+  const analyzing=reading>0 || files.some(f=>f.status==="Analyzing");
+  const done=files.filter(f=>f.status==="Completed").length;
+  const bytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.sizeBytes||0),0);
+  const uploadedQueueBytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.uploadedBytes||0),0);
+  const progress=bytes?Math.round(uploadedQueueBytes/bytes*100):0;
+  const run=async()=>{
+    if(busy||analyzing||counts.unresolved||!counts.ready.length) return;
+    stop.current=false;
+    setBusy(true);
+    let completed=0;
+    try {
+      for(const file of counts.ready){
+        if(stop.current) break;
+        if(await uploadOne(file)) completed++;
       }
-      const ok = await uploadOne(file);
-      if (ok) completed += 1;
+    } finally {
+      setBusy(false);
+      if(completed) onUploadDone?.(completed,mode==="new"?selectedFolderId:initialFolderId||"");
     }
-    if (completed) onUploadDone?.(completed);
   };
-
-  const handleUpload = async () => {
-    const pending = files.filter((f) => f.status === "Pending");
-    if (!pending.length || !projectId) return;
-
-    const actionable = pending.filter((f) => !(f.classification === "duplicate_original" && fileNeedsDecision(f)));
-    const hasRetouch = actionable.some((f) => f.classification === "retouch_upload");
-    const hasNormal = actionable.some((f) => f.classification === "new_original" || f.classification === "unknown");
-
-    if (hasRetouch && hasNormal) {
-      setMixedBatchActionOpen(true);
-      return;
-    }
-
-    await handleUploadSubset(actionable);
+  const clear=()=>{
+    analyzeQueueRef.current=[]; uploadProgressRef.current={};
+    setSidecars({});setFiles([]);setIgnored(0);setLimit(8);
   };
-
-  const fileNeedsDecision = (file: UploadFile) => file.classification === "duplicate_original" && !file.uploadDecision;
-
-  const totalQueueBytes = useMemo(() => files.reduce((sum, file) => sum + (file.sizeBytes || 0), 0), [files]);
-  const uploadedQueueBytes = useMemo(() => files.reduce((sum, file) => {
-    if (file.status === "Completed" || file.status === "Processing" || file.status === "Uploaded") return sum + (file.sizeBytes || 0);
-    if (file.status === "Uploading") return sum + Math.min(file.uploadedBytes || 0, file.sizeBytes || 0);
-    return sum;
-  }, 0), [files]);
-  const overallQueueProgress = totalQueueBytes > 0 ? Math.min(100, Math.round((uploadedQueueBytes / totalQueueBytes) * 100)) : 0;
-  const remainingQueueBytes = Math.max(0, totalQueueBytes - uploadedQueueBytes);
-
-  const averagedQueueSpeedBps = useMemo(() => {
-    const now = Date.now();
-    const samples = queueSpeedSamplesRef.current
-      .filter((sample) => now - sample.at <= 15000)
-      .sort((a, b) => a.at - b.at);
-    queueSpeedSamplesRef.current = samples;
-    if (samples.length < 2) return 0;
-    const first = samples[0];
-    const last = samples[samples.length - 1];
-    const deltaBytes = Math.max(0, last.uploadedBytes - first.uploadedBytes);
-    const deltaMs = Math.max(1, last.at - first.at);
-    return (deltaBytes / deltaMs) * 1000;
-  }, [uploadedQueueBytes]);
-
-  const estimatedQueueMs = averagedQueueSpeedBps > 0 ? (remainingQueueBytes / averagedQueueSpeedBps) * 1000 : NaN;
-
-  const pendingCount = files.filter((f) => f.status === "Pending").length;
-  const analyzingCount = files.filter((f) => f.status === "Analyzing").length;
-  const uploadedCount = files.filter((f) => f.status === "Uploaded").length;
-  const processingCount = files.filter((f) => f.status === "Processing").length;
-  const uploadingCount = files.filter((f) => f.status === "Uploading").length;
-  const allDone = pendingCount === 0 && analyzingCount === 0 && uploadingCount === 0 && files.length > 0;
-  const pendingFiles = files.filter((f) => f.status === "Pending");
-  const actionablePendingFiles = pendingFiles.filter((f) => f.classification !== "duplicate_original");
-  const pendingRetouchCount = actionablePendingFiles.filter((f) => f.classification === "retouch_upload").length;
-  const pendingNormalCount = actionablePendingFiles.filter((f) => f.classification === "new_original" || f.classification === "unknown").length;
-  const pendingDuplicateCount = pendingFiles.filter((f) => f.classification === "duplicate_original").length;
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-      <div className="flex max-h-[calc(100vh-2rem)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl">
-        <div className="flex items-center justify-between border-b border-border px-6 py-4">
-          <h2 className="text-base font-semibold text-foreground">Upload Photos</h2>
-          <button type="button" onClick={onClose} className="text-muted-foreground hover:text-foreground transition-colors">
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="space-y-5 overflow-y-auto p-6">
-          <input
-            ref={inputRef}
-            type="file"
-            multiple
-            accept="image/*"
-            className="hidden"
-            onChange={handleFileInput}
-          />
-
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 flex-1">
-              <Folder className="h-4 w-4 text-muted-foreground" />
-              <select
-                value={selectedFolderId}
-                onChange={(e) => setSelectedFolderId(e.target.value)}
-                className="flex-1 h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-              >
-                <option value="">No folder</option>
-                {folders.map((f) => (
-                  <option key={f.id} value={f.id}>{f.name}</option>
-                ))}
-              </select>
-            </div>
-            {showNewFolder ? (
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  placeholder="Folder name"
-                  className="h-9 w-32 rounded-md border border-input bg-background px-3 py-1 text-sm"
-                  onKeyDown={(e) => { if (e.key === "Enter") handleNewFolder(); if (e.key === "Escape") { setShowNewFolder(false); setNewFolderName(""); } }}
-                  autoFocus
-                />
-                <Button size="sm" type="button" onClick={handleNewFolder}>Add</Button>
-                <Button size="sm" variant="ghost" type="button" onClick={() => { setShowNewFolder(false); setNewFolderName(""); }}>Cancel</Button>
-              </div>
-            ) : (
-              <Button size="sm" variant="outline" type="button" onClick={() => setShowNewFolder(true)}>
-                <Plus className="h-4 w-4 mr-1" />
-                New Folder
-              </Button>
-            )}
+  const close=()=>{
+    if(busy){setMinimized(true);return}
+    analyzeQueueRef.current=[];
+    onClose();
+  };
+  const title=versions>0&&versions===counts.ready.length?"Upload retouched versions":versions?"Upload selected files":mode==="version"?"Upload retouched versions":publish?"Upload and publish":"Upload photos";
+  const problemSet=new Set(counts.problems);
+  const sorted=[...counts.problems,...files.filter(f=>!problemSet.has(f)&&counts.conflicts.has(f.id)),...files.filter(f=>!problemSet.has(f)&&!counts.conflicts.has(f.id))];
+  if(minimized) return <button id="resume-upload" className="fixed bottom-5 right-5 z-40 w-64 rounded-xl border bg-card p-4 text-left text-sm shadow-lg" onClick={()=>setMinimized(false)}>
+    <span className="block truncate font-semibold">{projectName}</span>
+    {busy?tr("Uploading"):tr("View upload results")} · {done}/{files.length-counts.duplicates.size-counts.skipped.size}
+    <progress className="mt-2 block h-1 w-full" value={progress} max={100}/>
+  </button>;
+  return <dialog ref={dialog} onCancel={e=>{e.preventDefault();close()}} aria-label={tr("Upload photos")}
+    className="fixed inset-y-0 left-auto right-0 m-0 h-dvh max-h-dvh w-[520px] max-w-full bg-card text-foreground shadow-2xl backdrop:bg-black/35">
+    <div className="flex h-full flex-col">
+      <header className="flex items-center justify-between gap-3 border-b px-6 py-5">
+        <div className="min-w-0"><h2 className="text-xl font-semibold">{tr("Upload photos")}</h2><p className="mt-1 truncate text-sm text-muted-foreground">{projectName}</p></div>
+        <button onClick={close} aria-label={tr(busy?"Minimize":"Close")} className="rounded-full p-2 hover:bg-muted"><X size={20}/></button>
+      </header>
+      <div className="flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
+        {delivery?<p className="rounded-lg bg-muted p-3 text-sm">{tr("Client selections")} · {delivery.client_name} · {delivery.items.length}</p>:<div className="flex rounded-lg bg-muted p-1">
+          {(["new","version"] as const).map(m=><button key={m} disabled={busy} aria-pressed={mode===m} onClick={()=>{setMode(m);setShowNewFolder(false)}}
+            className="flex-1 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-sm">{tr(m==="new"?"New photos":"Retouched versions")}</button>)}
+        </div>}
+        {mode==="new"?<section className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="upload-album" className="text-sm font-semibold">{tr("Upload to")}</label>
+            <button disabled={busy} className="flex items-center gap-1 text-sm font-medium text-primary" onClick={()=>setShowNewFolder(!showNewFolder)}><Plus size={16}/>{tr("New album")}</button>
           </div>
-
-          <div className="space-y-2">
-            <label className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-              Display version
-            </label>
-            <select
-              value={displayPreset}
-              onChange={(e) => setDisplayPreset(e.target.value as "original" | "6000" | "4000")}
-              className="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
-            >
-              <option value="original">Original</option>
-              <option value="6000">Max edge 6000px</option>
-              <option value="4000">Max edge 4000px</option>
+          {options.length>5 && <input className="w-full rounded-lg border px-3 py-2 text-sm" disabled={busy} placeholder={tr("Search albums")} value={search} onChange={e=>setSearch(e.target.value)}/>}
+          <div className="flex items-center gap-2 rounded-lg border px-3 py-2"><Folder size={17} className="shrink-0 text-muted-foreground"/>
+            <select id="upload-album" className="min-w-0 flex-1 bg-card text-sm" value={selectedFolderId} disabled={busy} onChange={e=>{setSelectedFolderId(e.target.value);setSearch("")}}>
+              <option value="">{tr("No album")}</option>
+              {options.filter(f=>f===destination||albumPath(f,options).toLowerCase().includes(search.trim().toLowerCase())).map(f=><option key={f.id} value={f.id}>{albumPath(f,options)}</option>)}
             </select>
-            <p className="text-xs text-muted-foreground">
-              Original files go straight to R2. After transfer finishes, background processing continues on the server and you can close this dialog.
-            </p>
           </div>
-
-          <div
-            role="button"
-            tabIndex={0}
-            onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={handleDrop}
-            onClick={() => inputRef.current?.click()}
-            onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") inputRef.current?.click(); }}
-            className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed bg-surface py-10 transition-colors cursor-pointer ${
-              isDragging ? "border-primary bg-primary/5" : "border-border hover:border-primary/40"
-            }`}
-          >
-            <Upload className="mb-3 h-8 w-8 text-muted-foreground" />
-            <p className="text-sm font-medium text-foreground">Drag & drop photos here</p>
-            <p className="mt-1 text-xs text-muted-foreground">or click to browse files · JPG, PNG, RAW up to 50 MB</p>
-            <Button variant="outline" size="sm" className="mt-4" type="button">
-              Select Files
-            </Button>
+          {showNewFolder && projectType && <AlbumCreator type={projectType} projectId={projectId} folders={options} parentId={selectedFolderId}
+            onCancel={()=>setShowNewFolder(false)} onCreated={album=>{setCreated(old=>[...old,album]);setSelectedFolderId(album.id);setShowNewFolder(false);setSearch("");onFolderCreated?.()}}/>}
+        </section>:<p className="text-sm text-muted-foreground">{tr("Use the original photo ID or filename. Versions keep the original album and visibility.")}</p>}
+        <input ref={inputRef} type="file" multiple accept="image/*,.xmp,.dng,.cr2,.cr3,.nef,.arw,.raw" className="hidden" onChange={handleFileInput}/>
+        <input ref={folderInput} type="file" multiple {...{webkitdirectory:""}} className="hidden" onChange={handleFileInput}/>
+        {!busy && <div onDragOver={e=>{e.preventDefault();setIsDragging(true)}} onDragLeave={()=>setIsDragging(false)} onDrop={handleDrop}
+          className={`rounded-xl border border-dashed px-3 text-center ${files.length?"py-3":"py-8"} ${isDragging?"border-primary bg-blue-50":"border-slate-300 bg-slate-50"}`}>
+          {!files.length && <><Upload className="mx-auto mb-3 text-primary" size={27}/><p className="mb-4 text-sm font-medium">{tr("Drag & drop photos here")}</p></>}
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button size="sm" onClick={async()=>mobilePicker?addFiles(await mobilePicker()):inputRef.current?.click()}>{tr(files.length?"Add photos":"Choose photos")}</Button>
+            {!mobilePicker && <Button variant="outline" size="sm" onClick={()=>folderInput.current?.click()}>{tr("Choose folder")}</Button>}
           </div>
-
-          {files.length > 0 && (
-            <div className="space-y-2">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-                  Files ({files.length})
-                  {allDone && <span className="ml-1.5 text-green-600 normal-case font-normal tracking-normal">— Upload transfer done</span>}
-                </p>
-                {pendingCount > 0 && (
-                  <Button size="sm" variant="outline" type="button" onClick={handleUpload}>
-                    Upload All ({pendingCount})
-                  </Button>
-                )}
-                {analyzingCount > 0 && (
-                  <span className="text-xs text-muted-foreground">Analyzing {analyzingCount}…</span>
-                )}
-                {uploadedCount > 0 && (
-                  <span className="text-xs text-muted-foreground">{uploadedCount} queued for background processing</span>
-                )}
-                {processingCount > 0 && (
-                  <span className="text-xs text-muted-foreground">Processing {processingCount}…</span>
-                )}
-                {pendingDuplicateCount > 0 && (
-                  <span className="text-xs text-amber-700">{pendingDuplicateCount} duplicate file(s) need decision</span>
-                )}
-                </div>
-                {!allDone && (
-                  <div className="rounded-lg border border-border bg-muted/30 px-3 py-2">
-                    <div className="flex items-center justify-between gap-3 text-xs">
-                      <span className="text-muted-foreground">Queue progress</span>
-                      <span className="font-medium text-foreground">{overallQueueProgress}%</span>
-                    </div>
-                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-muted">
-                      <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${overallQueueProgress}%` }} />
-                    </div>
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
-                      <span>{formatFileSize(uploadedQueueBytes)} / {formatFileSize(totalQueueBytes)}</span>
-                      <span>Average speed: {formatSpeed(averagedQueueSpeedBps)}</span>
-                      <span>ETA: {Number.isFinite(estimatedQueueMs) ? formatDuration(estimatedQueueMs) : "—"}</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-              <ul className="max-h-80 space-y-2 overflow-y-auto pr-1">
-                {files.map((file) => (
-                  <li key={file.id} className="flex items-center gap-3 rounded-lg bg-surface px-3 py-2.5">
-                    {statusIcon(file.status)}
-                    <div className="flex-1 min-w-0">
-                      <p className="truncate text-sm text-foreground">{file.fileName}</p>
-                      <p className="text-xs text-muted-foreground">{file.size}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {file.classification === "new_original" && `New original${file.normalizedBaseName ? ` · ${file.normalizedBaseName}` : ""}`}
-                        {file.classification === "retouch_upload" && `Retouch upload${file.matchedPhotoId ? ` · ${file.matchedPhotoId}` : ""}${file.nextVersionNo ? ` · v${file.nextVersionNo}` : ""}`}
-                        {file.classification === "duplicate_original" && `Duplicate original${file.matchedPhotoId ? ` · ${file.matchedPhotoId}` : ""}`}
-                        {file.classification === "invalid_retouch_reference" && `Invalid retouch reference${file.reason ? ` · ${file.reason}` : ""}`}
-                        {file.classification === "unknown" && `Unknown${file.reason ? ` · ${file.reason}` : ""}`}
-                        {!file.classification && (file.status === "Analyzing" ? "Analyzing…" : "Waiting for analyze…")}
-                      </p>
-                      {file.reason && ["Uploading", "Uploaded", "Processing", "Failed", "Skipped"].includes(file.status) && (
-                        <p className="text-[11px] text-muted-foreground">{file.reason}</p>
-                      )}
-                      {(file.status === "Uploading" || (file.status === "Processing" && (file.uploadedBytes || 0) > 0)) && (
-                        <p className="text-[11px] text-muted-foreground">
-                          {formatFileSize(file.uploadedBytes || 0)} / {formatFileSize(file.sizeBytes || 0)}
-                          {file.status === "Uploading" ? ` · ${formatSpeed(file.uploadSpeedBps || 0)}` : ""}
-                        </p>
-                      )}
-                    </div>
-                    {(file.status === "Uploading" || file.status === "Processing") && (
-                      <div className="w-24">
-                        <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-primary transition-all"
-                            style={{ width: `${file.progress}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                    <span className="text-xs text-muted-foreground whitespace-nowrap">{file.status}</span>
-                    {file.classification === "duplicate_original" && file.status === "Pending" && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button size="sm" variant={file.uploadDecision === "skip" ? "secondary" : "outline"} type="button" onClick={() => setUploadDecision(file.id, "skip")}>
-                          Skip
-                        </Button>
-                        <Button size="sm" variant={file.uploadDecision === "overwrite" ? "secondary" : "outline"} type="button" onClick={() => setUploadDecision(file.id, "overwrite")}>
-                          Overwrite
-                        </Button>
-                      </div>
-                    )}
-                    {(file.status === "Pending" || file.status === "Analyzing") && (
-                      <button
-                        type="button"
-                        onClick={() => handleRemove(file.id)}
-                        className="text-muted-foreground hover:text-destructive transition-colors"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    )}
-                    {file.status === "Failed" && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFiles((prev) =>
-                            prev.map((f) =>
-                              f.id === file.id ? { ...f, status: "Pending", progress: 0 } : f,
-                            ),
-                          );
-                        }}
-                        className="text-xs text-primary hover:underline"
-                      >
-                        Retry
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
+          <p className="mt-3 text-xs text-muted-foreground">{tr("Local folders will not create albums.")}</p>
+        </div>}
+        {mode==="new" && <p className="text-xs text-muted-foreground">{tr("Include matching .xmp files to import ratings and labels.")} {Object.keys(sidecars).length>0 && <>XMP · {Object.keys(sidecars).length}</>}</p>}
+        {ignored>0 && <p className="text-xs text-muted-foreground">{tr("Unsupported or empty files")} · {ignored}</p>}
+        {files.length>0 && <section className="space-y-3">
+          <div className="flex justify-between gap-2 text-sm"><strong>{files.length} {tr("photos")} · {formatFileSize(bytes)}</strong>
+            <button disabled={busy||reading>0} className="text-muted-foreground" onClick={clear}>{tr("Clear")}</button>
+          </div>
+          <div className="grid grid-cols-4 gap-2">{sorted.slice(0,8).map(f=><LocalPreview key={f.id} file={f} remove={!busy?()=>handleRemove(f.id):undefined}/>)}</div>
+          <div aria-live="polite" className="space-y-2 text-xs">
+            <p className="font-medium">{tr("Checked")} {files.filter(f=>f.status!=="Analyzing").length} / {files.length}</p>
+            <div className="flex flex-wrap gap-2">
+              <span className="rounded-md bg-emerald-50 px-2 py-1 text-emerald-800">{tr("New photos")} {counts.ready.length-versions}</span>
+              {!!versions&&<span className="rounded-md bg-sky-50 px-2 py-1 text-sky-800">{tr("New versions")} {versions}</span>}
+              <span className="rounded-md bg-muted px-2 py-1">{tr("Duplicates skipped")} {counts.duplicates.size}</span>
+              {!!counts.skipped.size&&<span className="rounded-md bg-muted px-2 py-1">{tr("Manually skipped")} {counts.skipped.size}</span>}
+              {!!counts.problems.length&&<span className="rounded-md bg-amber-50 px-2 py-1 text-amber-900">{tr("Review needed")} {counts.problems.length}</span>}
             </div>
-          )}
-          {mixedBatchActionOpen && (
-            <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
-              <p className="font-medium">Mixed batch detected</p>
-              <p className="mt-1">This batch contains {pendingNormalCount} standard photos and {pendingRetouchCount} retouched versions. These two types follow different processing rules.</p>
-              {pendingDuplicateCount > 0 && (
-                <p className="mt-1 text-xs">There are also {pendingDuplicateCount} duplicate photos in this batch. They will not be uploaded.</p>
-              )}
-              <ul className="mt-2 list-disc pl-5 text-xs">
-                <li>Standard photos generate a compressed display image</li>
-                <li>Retouched versions use the original file directly as the display image</li>
-              </ul>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" type="button" onClick={async () => {
-                  setMixedBatchActionOpen(false);
-                  await handleUploadSubset(actionablePendingFiles.filter((f) => f.classification === "new_original" || f.classification === "unknown"));
-                }}>
-                  Upload Standard Photos Only
-                </Button>
-                <Button size="sm" variant="outline" type="button" onClick={async () => {
-                  setMixedBatchActionOpen(false);
-                  await handleUploadSubset(actionablePendingFiles.filter((f) => f.classification === "retouch_upload"));
-                }}>
-                  Upload Retouched Versions Only
-                </Button>
-                <Button size="sm" variant="ghost" type="button" onClick={() => setMixedBatchActionOpen(false)}>
-                  Cancel
-                </Button>
-              </div>
+          </div>
+          {!busy&&!analyzing&&counts.conflicts.size>0&&<div className="space-y-2 rounded-lg border p-3 text-xs">
+            <strong>{tr("Same name, different content")} · {counts.conflicts.size}</strong>
+            <p className="text-muted-foreground">{tr("Versions keep their album and visibility. Only unique matches can be updated.")}</p>
+            {counts.conflicts.size>1&&<div className="flex flex-wrap gap-2">
+              {(["separate","version","skip"] as const).filter(d=>!delivery||d!=="separate").map(d=><button type="button" className="rounded-md border px-2 py-1.5 hover:bg-muted disabled:opacity-40" key={d}
+                disabled={d==="version"&&!files.some(f=>counts.conflicts.has(f.id)&&f.matchedPhotoId)}
+                onClick={()=>decide(d)}>{tr(d==="separate"?"Keep all separately":d==="version"?"Update unique matches":"Skip all conflicts")}</button>)}
+            </div>}
+          </div>}
+          {(busy||done>0) && <div className="space-y-1 text-xs">
+            <progress className="h-1.5 w-full" max="100" value={progress}/>
+            {tr("Transferred")} {done} · {progress}% {busy && formatSpeed(files.find(f=>f.status==="Uploading")?.uploadSpeedBps||0)}
+            {done>0 && <p>{tr("Previews are processed in the background.")}</p>}
+          </div>}
+          <details open={counts.problems.length>0||counts.conflicts.size>0||busy} className="text-xs">
+            <summary className="cursor-pointer font-medium">{tr("File details")} ({files.length})</summary>
+            <div className="max-h-60 divide-y overflow-auto">
+            {sorted.slice(0,limit).map(f=><div key={f.id} className="flex flex-wrap items-center gap-2 py-2">
+              {statusIcon(f.status)}
+              <span className="min-w-0 flex-1 truncate" title={f.fileName}>{f.fileName}</span>
+              <span>{tr(counts.duplicates.has(f.id)?"Duplicate":counts.skipped.has(f.id)?"Skipped":f.status)}</span>
+              {!busy && <button aria-label={tr("Remove")} onClick={()=>handleRemove(f.id)}><X size={14}/></button>}
+              {counts.conflicts.has(f.id) && <div className="w-full space-y-1">
+                <p>{tr("Same name, different content")} · {f.matchedPhotoId||tr("No unique original")}</p>
+                <select aria-label={f.fileName} disabled={busy||analyzing} className="w-full rounded border bg-card p-1.5" value={f.nameDecision || ""} onChange={e=>decide((e.target.value||undefined) as NameDecision|undefined,f.id)}>
+                  <option value="">{tr("Choose how to handle this file")}</option>
+                  <option value="skip">{tr("Skip this photo")}</option>
+                  {!delivery&&<option value="separate">{tr("Keep as a separate photo")}</option>}
+                  {f.matchedPhotoId && (!deliveryIds||deliveryIds.has(f.matchedPhotoId)) && <option value="version">{tr("Add as a new version")}</option>}
+                </select>
+              </div>}
+              {deliveryIds && f.status==="Pending" && !excluded(f) && !deliveryIds.has(f.matchedPhotoId||"")&& <p className="w-full text-amber-700">{tr("No match in this selection")}</p>}
+              {counts.problems.includes(f) && !delivery && !counts.conflicts.has(f.id) && f.status==="Pending" && <p className="w-full text-amber-700">{tr(f.classification==="invalid_retouch_reference"?"Original not found":f.classification==="unknown"?"Analysis failed":f.classification==="duplicate_original"&&!f.nameDecision?"Choose how to handle this file":mode==="new"?"Switch to retouched versions":"Switch to new photos")}</p>}
+              {f.status==="Failed" && <p className="w-full break-words text-destructive">{f.reason}</p>}
+              {!busy && (f.status==="Failed"||f.classification==="unknown") && <button className="text-primary" onClick={()=>{
+                if(!f._raw)return;
+                handleRemove(f.id);addFiles([f._raw]);
+              }}>{tr("Retry")}</button>}
+            </div>)}
+            {limit<files.length && <button className="py-2 text-primary" onClick={()=>setLimit(n=>n+40)}>{tr("Show more")}</button>}
             </div>
-          )}
-        </div>
+          </details>
+        </section>}
+        {mode==="new" && <fieldset className="space-y-2" disabled={busy}>
+          <legend className="mb-2 text-sm font-semibold">{tr("Publishing")}</legend>
+          {[false,true].map(value=><label key={String(value)} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${publish===value?"border-blue-500 bg-blue-50/50":""}`}>
+            <input type="radio" name="publish" checked={publish===value} onChange={()=>setPublish(value)} className="mt-1 accent-blue-600"/>
+            <span className="text-sm font-medium">{tr(value?"Publish immediately":"Publish manually")}<span className="mt-1 block text-xs font-normal text-muted-foreground">{tr(value?"Publish each new photo after processing. Album access rules still apply.":"Only your team can see these photos until you publish them.")}</span></span>
+          </label>)}
+          <details className="pt-2 text-sm"><summary className="cursor-pointer">{tr("More settings")}</summary>
+            <label className="mt-3 flex items-center justify-between gap-2">{tr("Display version")}
+              <select className="rounded-md border p-2" value={displayPreset} onChange={e=>setDisplayPreset(e.target.value as typeof displayPreset)}>
+                <option value="original">{tr("Original")}</option><option value="6000">{tr("Max edge 6000px")}</option><option value="4000">{tr("Max edge 4000px")}</option>
+              </select>
+            </label>
+          </details>
+        </fieldset>}
       </div>
+      <footer className="flex flex-wrap items-center justify-end gap-2 border-t p-4">
+        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true}}>{tr("Stop after current file")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
+          <Button variant="ghost" onClick={close}>{tr(done?"View photos":"Cancel")}</Button>
+          <Button onClick={run} disabled={analyzing||counts.unresolved>0||showNewFolder||!counts.ready.length||!!(selectedFolderId&&!destination)}>
+            {analyzing?tr("Analyzing"):counts.unresolved?tr("Resolve conflicts first"):tr(title)}{!analyzing && !counts.unresolved && counts.ready.length>0?" · "+counts.ready.length:""}
+          </Button>
+        </>}
+      </footer>
     </div>
-  );
+  </dialog>
 };
 
-const UploadPanel = ({ open, ...props }: UploadPanelProps) => {
-  if (!open) return null;
-  return <UploadPanelContent {...props} />;
-};
-
-export default UploadPanel;
+function LocalPreview({file,remove}:{file:UploadFile;remove?:()=>void}){
+  const tr=useTranslator();
+  const ref=useRef<HTMLImageElement>(null);
+  useEffect(()=>{
+    const img=ref.current;
+    if(!file._raw||!img) return;
+    const url=URL.createObjectURL(file._raw);
+    img.hidden=false;
+    img.src=url;
+    return ()=>URL.revokeObjectURL(url);
+  },[file._raw]);
+  return <div className="relative grid aspect-square place-items-center overflow-hidden rounded-lg bg-muted" title={file.fileName}>
+    {statusIcon(file.status)}
+    {file._raw && <img ref={ref} alt="" className="absolute inset-0 size-full object-cover" onError={e=>{e.currentTarget.hidden=true}}/>}
+    {remove && <button className="absolute right-1 top-1 rounded-full bg-black/60 p-1 text-white" aria-label={tr("Remove")+" "+file.fileName} onClick={remove}><X size={12}/></button>}
+  </div>
+}
+export default function UploadPanel({open,...props}:UploadPanelProps){
+  return open?<UploadPanelContent {...props}/>:null;
+}

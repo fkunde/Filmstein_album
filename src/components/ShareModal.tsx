@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useState, useEffect } from "react";
 import QRCode from "qrcode";
 import { X, Copy, ExternalLink, Check, Download, Loader2, MessageCircle } from "lucide-react";
@@ -42,6 +43,7 @@ export default function ShareModal({
   shareCardSubtitle,
   onSaved,
 }: ShareModalProps) {
+  const tr = useTranslator();
   const [copied, setCopied] = useState(false);
   const [shareUrl, setShareUrl] = useState(`/share/${projectId}`);
   const [qrCodeUrl, setQrCodeUrl] = useState("");
@@ -172,7 +174,7 @@ export default function ShareModal({
     }
 
     await handleCopy();
-    alert("Link copied. Open WeChat and paste it to forward the share card.");
+    alert(tr("Link copied. Open WeChat and paste it to forward the share card."));
   };
 
   const handleSaveShareCard = async () => {
@@ -222,7 +224,7 @@ export default function ShareModal({
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-border px-6 py-4">
           <div>
-            <h2 className="text-base font-semibold text-foreground">Share Album</h2>
+            <h2 className="text-base font-semibold text-foreground">{tr("Share Album")}</h2>
             <p className="mt-0.5 text-xs text-muted-foreground truncate max-w-[240px]">
               {projectName}
             </p>
@@ -239,9 +241,7 @@ export default function ShareModal({
         {/* Body */}
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain p-6">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-              Public Link
-            </label>
+            <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{tr("Public Link")}</label>
             <div className="flex items-stretch gap-2">
               <div className="flex min-w-0 flex-1 items-center rounded-md border border-border bg-muted px-3 py-2">
                 <span className="truncate text-sm text-foreground">{shareUrl}</span>
@@ -252,16 +252,14 @@ export default function ShareModal({
                 ) : (
                   <Copy className="mr-1.5 h-3.5 w-3.5" />
                 )}
-                {copied ? "Copied!" : "Copy Link"}
+                {copied ? tr("Copied!") : tr("Copy Link")}
               </Button>
             </div>
           </div>
 
           <div className="space-y-4 rounded-2xl border border-border bg-muted/20 p-4">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider" htmlFor="share-card-title">
-                Card Title
-              </label>
+              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider" htmlFor="share-card-title">{tr("Card Title")}</label>
               <Input
                 id="share-card-title"
                 value={cardTitleInput}
@@ -271,9 +269,7 @@ export default function ShareModal({
               />
             </div>
             <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider" htmlFor="share-card-subtitle">
-                Card Subtitle
-              </label>
+              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider" htmlFor="share-card-subtitle">{tr("Card Subtitle")}</label>
               <textarea
                 id="share-card-subtitle"
                 value={cardSubtitleInput}
@@ -284,13 +280,9 @@ export default function ShareModal({
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs outline-none transition-[color,box-shadow] placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
               />
             </div>
-            <p className="text-xs leading-5 text-muted-foreground">
-              Leave either field empty to fall back to the project name, project description, or default Snapflare copy.
-            </p>
+            <p className="text-xs leading-5 text-muted-foreground">{tr("Leave either field empty to fall back to the project name, project description, or default Snapflare copy.")}</p>
             <div className="space-y-2">
-              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-                Share Card Preview
-              </label>
+              <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{tr("Share Card Preview")}</label>
               <div className="rounded-2xl border border-border bg-white p-3 shadow-sm">
                 <div className="flex items-stretch gap-3">
                   <div className="min-w-0 flex-1">
@@ -314,22 +306,18 @@ export default function ShareModal({
                   </div>
                 </div>
               </div>
-              <p className="text-xs leading-5 text-muted-foreground">
-                This preview only shows the content you control: cover image, title, and subtitle.
-              </p>
+              <p className="text-xs leading-5 text-muted-foreground">{tr("This preview only shows the content you control: cover image, title, and subtitle.")}</p>
             </div>
             <div className="flex flex-wrap justify-end gap-2 pt-1">
               <Button type="button" onClick={() => void handleSaveShareCard()} disabled={saving}>
                 {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
-                {saving ? "Saving…" : "Save Card Content"}
+                {saving ? tr("Saving…") : tr("Save Card Content")}
               </Button>
             </div>
           </div>
 
           <div className="space-y-2">
-            <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-              QR Code
-            </label>
+            <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{tr("QR Code")}</label>
             <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-muted/40 p-4">
               <div className="flex h-52 w-52 items-center justify-center rounded-lg bg-white p-3 shadow-sm">
                 {qrCodeUrl ? (
@@ -341,14 +329,10 @@ export default function ShareModal({
                 ) : qrLoading ? (
                   <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                 ) : (
-                  <span className="px-4 text-center text-sm text-muted-foreground">
-                    QR code unavailable
-                  </span>
+                  <span className="px-4 text-center text-sm text-muted-foreground">{tr("QR code unavailable")}</span>
                 )}
               </div>
-              <p className="text-center text-xs leading-5 text-muted-foreground">
-                Scan to open this share page directly, or save the PNG and forward it in WeChat.
-              </p>
+              <p className="text-center text-xs leading-5 text-muted-foreground">{tr("Scan to open this share page directly, or save the PNG and forward it in WeChat.")}</p>
             </div>
           </div>
 
@@ -362,17 +346,11 @@ export default function ShareModal({
         {/* Footer */}
         <div className="grid shrink-0 grid-cols-1 gap-2 border-t border-border bg-card px-6 py-4 sm:flex sm:flex-wrap sm:justify-end">
           <Button variant="outline" type="button" onClick={() => void handleWechatShare()} disabled={sharingWechat} className="w-full sm:w-auto">
-            {sharingWechat ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <MessageCircle className="mr-1.5 h-3.5 w-3.5" />}
-            Share to WeChat
-          </Button>
+            {sharingWechat ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <MessageCircle className="mr-1.5 h-3.5 w-3.5" />}{tr("Share to WeChat")}</Button>
           <Button variant="outline" type="button" onClick={handleSaveQrCode} disabled={!qrCodeUrl} className="w-full sm:w-auto">
-            <Download className="mr-1.5 h-3.5 w-3.5" />
-            Save QR Code
-          </Button>
+            <Download className="mr-1.5 h-3.5 w-3.5" />{tr("Save QR Code")}</Button>
           <Button variant="outline" type="button" onClick={handleOpenAlbum} className="w-full sm:w-auto">
-            <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-            Open Album
-          </Button>
+            <ExternalLink className="mr-1.5 h-3.5 w-3.5" />{tr("Open Album")}</Button>
         </div>
       </div>
     </div>

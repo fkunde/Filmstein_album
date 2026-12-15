@@ -84,6 +84,7 @@ async function resolveDownload(
       const { data: photoRow, error: photoError } = await supabase
         .from('photos')
         .select('global_photo_id, is_published, project_id, folder_id, projects:project_id(visual_settings), project_folders:folder_id(access_mode, password_hash)')
+        .is("metadata->>bin_id",null)
         .eq('global_photo_id', id)
         .maybeSingle()
 
@@ -97,6 +98,7 @@ async function resolveDownload(
 
       const projectRow = Array.isArray(photoRow.projects) ? photoRow.projects[0] : photoRow.projects
       const shareAccess = extractProjectShareAccessConfig(projectRow?.visual_settings)
+      if (shareAccess.paused) return Response.json({ error: 'Sharing paused' }, { status: 403 })
       if (shareAccess.enabled === true && shareAccess.password_hash && !isProjectShareAccessGranted(request, photoRow.project_id, shareAccess.password_hash)) {
         return Response.json({ error: 'Project password is required before downloading this photo' }, { status: 403 })
       }
@@ -114,6 +116,7 @@ async function resolveDownload(
     const { data: fileRows, error } = await supabase
       .from("photo_files")
       .select("id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at, file_size_bytes, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)")
+      .is("processing_meta->>bin_id",null)
       .eq("photo_id", id)
       .order('version_no', { ascending: false })
       .order('created_at', { ascending: false })
@@ -185,6 +188,7 @@ async function resolveDownload(
     const { data: renderablePhoto, error: renderablePhotoError } = await fallbackSupabase
       .from('photos')
       .select('global_photo_id, is_published')
+      .is("metadata->>bin_id",null)
       .eq('global_photo_id', id)
       .maybeSingle()
 

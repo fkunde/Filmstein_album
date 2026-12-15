@@ -1,3 +1,5 @@
+import Link from "next/link";
+import { getTranslator } from "@/i18n/server";
 import ClientGallery from "@/components/ClientGallery";
 import { requireAdminPageAuth } from "@/lib/auth/session";
 
@@ -10,5 +12,6 @@ type PageProps = {
 export default async function ProjectPreviewPage({ params }: PageProps) {
   const { id } = await params;
   await requireAdminPageAuth(`/projects/${id}/preview`);
-  return <ClientGallery presentation="preview" />;
+  const tr = await getTranslator();
+  return <><Link className="block bg-black px-5 py-3 text-sm text-white" href={`/projects/${id}`}>← {tr("Back to project")}</Link><ClientGallery presentation="preview" isPreview /></>;
 }

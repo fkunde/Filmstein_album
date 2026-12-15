@@ -1,3 +1,4 @@
+import {normalizeMark} from "@/lib/bridge"
 import { PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
@@ -6,8 +7,6 @@ import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { supabase } from '@/lib/supabase/server'
 import { r2 } from '@/lib/r2/client'
 import { analyzeUploadMetadata, buildR2PublicUrl, buildUploadTempKey, createPlaceholderPhoto } from '@/lib/uploadDirect'
-import type { UploadAnalysisResult } from '@/lib/uploadAnalysis'
-import { resolveUploadFolderByPrefix } from '@/lib/folderSettings'
 
 export async function POST(req: Request) {
   const auth = await requireAdminApiAuth()
@@ -25,7 +24,6 @@ export async function POST(req: Request) {
       ? body.displayPreset
       : '4000'
     const uploadDecision = body?.uploadDecision === 'overwrite' || body?.uploadDecision === 'skip' ? body.uploadDecision : null
-    const analysis = body?.analysis as UploadAnalysisResult | undefined
 
     if (!projectId || !fileName || !Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0 || !checksumSha256) {
       return Response.json({ success: false, error: 'Missing required upload init fields' }, { status: 400 })
@@ -39,17 +37,30 @@ export async function POST(req: Request) {
       return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
     }
 
-    const resolvedFolder = await resolveUploadFolderByPrefix({
-      projectId,
-      explicitFolderId: folderId,
-      fileName,
-      source: 'admin',
-    })
-
-    const normalizedAnalysis = analysis && analysis.fileName === fileName && analysis.checksumSha256 === checksumSha256
-      ? analysis
-      : await analyzeUploadMetadata({ projectId, fileName, checksumSha256 })
-
+    if (folderId) {
+      const {data: folder,error} = await supabase.from('project_folders').select('id').eq('id',folderId).eq('project_id',projectId).maybeSingle()
+      if (error || !folder) return Response.json({success:false,error:'Album unavailable'},{status:400})
+    }
+    const normalizedAnalysis = await analyzeUploadMetadata({projectId,fileName,checksumSha256})
+    if (normalizedAnalysis.reason === 'exact checksum duplicate') {
+      return Response.json({success:false,code:'EXACT_DUPLICATE'}, {status:409})
+    }
+    if (body.nameDecision === 'version' && (!body.expectedPhotoId || normalizedAnalysis.matchedPhotoId !== body.expectedPhotoId)) {
+      return Response.json({success:false,error:'Review the matching original before uploading.'},{status:409})
+    }
+    if (normalizedAnalysis.reason === 'matched existing original filename' && body.nameDecision === 'separate') {
+      normalizedAnalysis.classification = 'new_original'
+      normalizedAnalysis.matchedPhotoId = null
+      normalizedAnalysis.matchedVersionNo = null
+    } else if (normalizedAnalysis.reason === 'matched existing original filename' && body.nameDecision === 'version' && normalizedAnalysis.matchedPhotoId && normalizedAnalysis.matchedPhotoId === body.expectedPhotoId) {
+      normalizedAnalysis.classification = 'retouch_upload'
+    }
+    if (normalizedAnalysis.classification === 'retouch_upload' && normalizedAnalysis.matchedPhotoId !== body.expectedPhotoId) {
+      return Response.json({success:false,error:'Review the matching original before uploading.'},{status:409})
+    }
+    if (uploadDecision && (uploadDecision !== 'overwrite' || normalizedAnalysis.classification !== 'duplicate_original' || !normalizedAnalysis.matchedPhotoId || normalizedAnalysis.matchedPhotoId !== body.expectedPhotoId)) {
+      return Response.json({success:false,error:'Please check duplicate photos again.'},{status:409})
+    }
     if (normalizedAnalysis.classification === 'invalid_retouch_reference') {
       return Response.json({ success: false, error: normalizedAnalysis.reason || 'Invalid retouch reference', data: normalizedAnalysis }, { status: 409 })
     }
@@ -78,14 +89,14 @@ export async function POST(req: Request) {
       .from('upload_sessions')
       .insert([{
         project_id: projectId,
-        folder_id: resolvedFolder.folderId,
+        folder_id: folderId,
         target_photo_id: uploadDecision === 'overwrite' ? normalizedAnalysis.matchedPhotoId : normalizedAnalysis.classification === 'retouch_upload' ? normalizedAnalysis.matchedPhotoId : null,
         file_name: fileName,
         mime_type: mimeType,
         file_size_bytes: fileSizeBytes,
         checksum_sha256: checksumSha256,
         display_preset: displayPreset,
-        upload_category: uploadCategory,
+        upload_category: shouldCreatePlaceholderPhoto && body.publishAfterProcessing === true ? "publish-new" : uploadCategory,
         upload_decision: uploadDecision,
         classification: normalizedAnalysis.classification,
         upload_source: 'admin',
@@ -116,12 +127,13 @@ export async function POST(req: Request) {
       try {
         targetPhotoId = await createPlaceholderPhoto({
           projectId,
-          folderId: resolvedFolder.folderId,
+          folderId: folderId,
           fileName,
           sessionId: insertedSession.id,
           uploadSource: 'admin',
           customerPublicConsent: null,
           isPublished: false,
+          bridge:normalizeMark(body.bridge),
         })
       } catch (error) {
         await supabase.from('upload_sessions').delete().eq('id', insertedSession.id)
@@ -174,8 +186,8 @@ export async function POST(req: Request) {
           'Content-Type': mimeType,
         },
         analysis: normalizedAnalysis,
-        resolvedFolderId: resolvedFolder.folderId,
-        matchedByPrefix: resolvedFolder.matchedByPrefix,
+        resolvedFolderId: folderId,
+        matchedByPrefix: false,
       },
     })
   } catch (error) {

@@ -4,7 +4,45 @@ export type PhotoStatus = "original" | "edited";
 export type UserRole = "photographer" | "editor" | "client";
 export type ColorLabel = "red" | "green" | "blue" | "yellow" | "purple" | "none";
 
+export interface ProjectAiRetouchConfig {
+  enabled: boolean;
+  auto_on_upload: boolean;
+  cull_on_upload: boolean;
+  preset: string;
+  intensity: number;
+  enable_crop_2a: boolean;
+  enable_screen_moire: boolean;
+  skin_smooth_strength: number;
+}
+
+export interface PhotoAiRetouchMeta {
+  engineVersion: string;
+  preset?: string;
+  intensity?: number;
+  route?: string;
+  isGroupPhoto?: boolean;
+  cropApplied?: boolean;
+  cropDeg?: number;
+  moireApplied?: boolean;
+  qcPassed?: boolean;
+  timingMs?: number;
+  versionNo?: number;
+  appliedAt?: string;
+}
+
+export interface PhotoAiCullMeta {
+  status: string; // SELECTED_BEST | SELECTED_BEST_FALLBACK | CULLED_BLINK | CULLED_BLUR | CULLED_DUPLICATE | RESTORED_MANUAL
+  reason?: string;
+  burstId?: number;
+  burstScore?: number;
+  eyeOpenScore?: number | null;
+  faceSharpness?: number | null;
+  blinkState?: string | null;
+  updatedAt?: string;
+}
+
 export interface Project {
+  clientSelectionEnabled?: boolean;
   id: string;
   name: string;
   createdByAdminUserId?: string;
@@ -22,6 +60,8 @@ export interface Project {
   date: string;
   created_at?: string;
   cover_url: string;
+  publishedCount?: number;
+  lastEdited?: number;
   photoCount: number;
   storage_used_bytes?: number;
   status: ProjectStatus;
@@ -42,6 +82,7 @@ export interface Project {
     watermark_logo?: { url?: string; file_name?: string; mime_type?: string; file_size_bytes?: number; version_token?: string };
   };
   visual_settings?: {
+    auto_publish?: boolean;
     watermark?: {
       enabled?: boolean;
       position?: string;
@@ -55,9 +96,11 @@ export interface Project {
       subtitle?: string;
     };
     share_access?: {
+      paused?: boolean;
       enabled?: boolean;
       has_password?: boolean;
     };
+    ai_retouch?: Partial<ProjectAiRetouchConfig>;
   };
 }
 
@@ -95,6 +138,7 @@ export interface AdminUserIdentity {
 export interface Photo {
   revision?: string;
   projectId?: string;
+  submissionCount?:number;
   id: string;
   url: string;
   file_url: string;
@@ -103,6 +147,8 @@ export interface Photo {
   selected: boolean;
   photoStatus: PhotoStatus;
   colorLabel: ColorLabel;
+  capturedAt?:string;
+  capture?:import("../lib/captureMatch").Capture;
   uploadedAt: string;
   albumId?: string;
   folder?: string;
@@ -131,11 +177,16 @@ export interface Photo {
   clientMarkCount?: number;
   hasClientMarks?: boolean;
   clientMarkDetails?: PhotoClientMarkDetail[];
+  rating?:number;
+  xmpLabel?:string;
+  sourceName?:string;
   adminColorTags?: ColorLabel[];
   isPlaceholder?: boolean;
   processingState?: "uploading" | "uploaded" | "processing" | "failed";
   processingMessage?: string;
   uploadSessionId?: string;
+  aiRetouch?: PhotoAiRetouchMeta;
+  aiCull?: PhotoAiCullMeta;
 }
 
 export interface UploadFile {

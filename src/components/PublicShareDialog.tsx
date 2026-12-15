@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { Check, Copy, Download, Loader2, MessageCircle, QrCode, Share2, X } from "lucide-react";
@@ -18,6 +19,7 @@ export default function PublicShareDialog({
   shareUrl,
   title,
 }: PublicShareDialogProps) {
+  const tr = useTranslator();
   const [qrCodeUrl, setQrCodeUrl] = useState("");
   const [qrLoading, setQrLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -109,7 +111,7 @@ export default function PublicShareDialog({
     }
 
     await handleCopy();
-    alert("Link copied. Open WeChat and paste it to forward the share card.");
+    alert(tr("Link copied. Open WeChat and paste it to forward the share card."));
   };
 
   if (!open) return null;
@@ -124,14 +126,14 @@ export default function PublicShareDialog({
       <div className="w-full max-w-sm rounded-2xl border border-border bg-card shadow-xl">
         <div className="flex items-start justify-between border-b border-border px-5 py-4">
           <div className="space-y-1">
-            <h2 className="text-base font-semibold text-foreground">Share</h2>
+            <h2 className="text-base font-semibold text-foreground">{tr("Share")}</h2>
             <p className="max-w-[240px] truncate text-xs text-muted-foreground">{title}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
             className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            aria-label="Close share dialog"
+            aria-label={tr("Close share dialog")}
           >
             <X className="h-5 w-5" />
           </button>
@@ -140,25 +142,21 @@ export default function PublicShareDialog({
         <div className="space-y-5 px-5 py-5">
           <section className="space-y-2">
             <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
-              <Share2 className="h-3.5 w-3.5" />
-              Share Link
-            </div>
+              <Share2 className="h-3.5 w-3.5" />{tr("Share Link")}</div>
             <div className="flex items-center gap-2 rounded-xl border border-border bg-muted/40 p-2">
               <div className="min-w-0 flex-1 rounded-lg bg-background px-3 py-2 text-sm text-foreground">
                 <span className="block truncate">{shareUrl}</span>
               </div>
               <Button type="button" size="sm" onClick={() => void handleCopy()} className="shrink-0">
                 {copied ? <Check className="mr-1.5 h-3.5 w-3.5" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}
-                {copied ? "Copied" : "Copy"}
+                {copied ? tr("Copied") : tr("Copy")}
               </Button>
             </div>
           </section>
 
           <section className="space-y-2">
             <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
-              <QrCode className="h-3.5 w-3.5" />
-              QR Code
-            </div>
+              <QrCode className="h-3.5 w-3.5" />{tr("QR Code")}</div>
             <div className="flex flex-col items-center gap-3 rounded-2xl border border-border bg-muted/40 p-4">
               <div className="flex h-52 w-52 items-center justify-center rounded-xl bg-white p-3 shadow-sm">
                 {qrCodeUrl ? (
@@ -166,12 +164,10 @@ export default function PublicShareDialog({
                 ) : qrLoading ? (
                   <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                 ) : (
-                  <span className="px-4 text-center text-sm text-muted-foreground">QR code unavailable</span>
+                  <span className="px-4 text-center text-sm text-muted-foreground">{tr("QR code unavailable")}</span>
                 )}
               </div>
-              <p className="text-center text-xs leading-5 text-muted-foreground">
-                Scan to open this gallery directly, or save the PNG and forward it in WeChat.
-              </p>
+              <p className="text-center text-xs leading-5 text-muted-foreground">{tr("Scan to open this gallery directly, or save the PNG and forward it in WeChat.")}</p>
             </div>
           </section>
         </div>
@@ -184,9 +180,7 @@ export default function PublicShareDialog({
             disabled={sharingWechat}
             className="w-full"
           >
-            {sharingWechat ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <MessageCircle className="mr-1.5 h-3.5 w-3.5" />}
-            Share to WeChat
-          </Button>
+            {sharingWechat ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <MessageCircle className="mr-1.5 h-3.5 w-3.5" />}{tr("Share to WeChat")}</Button>
           <Button
             variant="outline"
             type="button"
@@ -194,9 +188,7 @@ export default function PublicShareDialog({
             disabled={!qrCodeUrl}
             className="w-full"
           >
-            <Download className="mr-1.5 h-3.5 w-3.5" />
-            Save QR Code
-          </Button>
+            <Download className="mr-1.5 h-3.5 w-3.5" />{tr("Save QR Code")}</Button>
         </div>
       </div>
     </div>

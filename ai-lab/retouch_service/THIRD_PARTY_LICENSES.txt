@@ -1,0 +1,27 @@
+THIRD-PARTY SOFTWARE LICENSES — SNAPFLARE AI RETOUCH ENGINE (V4.4)
+==================================================================
+
+All runtime dependencies and model weights used by `retouch_v3` and `retouch_service`
+are commercially permissible open-source components (zero GPL, zero AGPL, zero CC-BY-NC).
+
+1. NumPy
+   - License: BSD-3-Clause (https://numpy.org/doc/stable/license.html)
+   - Copyright (c) 2005-2025, NumPy Developers.
+
+2. OpenCV (`opencv-python-headless`)
+   - License: Apache License 2.0 (https://opencv.org/license/)
+   - Copyright (c) 2000-2025, Intel Corporation, Willow Garage Inc., Itseez Inc., OpenCV Team.
+   - Note: Production builds use `opencv-python-headless` (main Apache-2.0 modules only, zero non-free
+     `xfeatures2d` modules; SIFT patent expired March 2020 and was moved to OpenCV main Apache-2.0 module).
+
+3. Pillow (PIL Fork)
+   - License: MIT-CMU (https://github.com/python-pillow/Pillow/blob/main/LICENSE)
+   - Copyright (c) 1997-2011 by Secret Labs AB; Copyright (c) 1995-2011 by Fredrik Lundh;
+     Copyright (c) 2010-2025 by Jeffrey A. Clark and contributors.
+
+4. YuNet Face Detection Model (`yunet.onnx` / OpenCV Zoo `face_detection_yunet`)
+   - SHA256: 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4 (232,589 bytes)
+   - License: MIT License (https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
+   - Copyright (c) 2020 Shiqi Yu (libfacedetection / OpenCV Zoo).
+   - Note: Used strictly for optical bounding-box & 5-point landmark localization during exposure
+     metering and eye/lip retouch exclusion; performs zero facial recognition or identity search.

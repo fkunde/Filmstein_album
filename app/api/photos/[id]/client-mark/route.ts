@@ -40,6 +40,7 @@ export async function POST(req: Request, context: RouteContext) {
     const { data: photoRow, error: photoError } = await supabase
       .from('photos')
       .select('global_photo_id, project_id')
+      .is("metadata->>bin_id",null)
       .eq('global_photo_id', photoId)
       .eq('project_id', projectId)
       .maybeSingle()

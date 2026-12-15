@@ -1,0 +1,34 @@
+.article {background:#0b0b0b;color:#fafafa;line-height:1.75;overflow-wrap:anywhere;font-family:Arial,"PingFang SC",sans-serif}
+.article header {background:#070707;border-bottom:1px solid #292929}
+.article header>div,.article article {width:min(90%,1120px);margin:auto}
+.article header>div,.article nav,.cta,.article summary,.article figure span {display:flex;align-items:center}
+.article header>div {justify-content:space-between;height:74px}
+.article nav {gap:clamp(12px,3vw,36px);font-size:14px}
+.logo {display:block;width:clamp(122px,18vw,208px);aspect-ratio:5.2;overflow:hidden}
+.logo img {width:100%;transform:translateY(-49%)}
+.article :is(a,summary):focus-visible {outline:2px solid #fff;outline-offset:4px}
+.lead,.contact {text-align:center;padding:clamp(48px,7vw,100px) 0}
+.article h1,.article h2 {text-wrap:balance;font-weight:600;line-height:1.2;letter-spacing:-.03em}
+.article h1 {font-size:clamp(36px,5.2vw,72px);margin:18px auto}
+.article p {color:#bcbcbc;max-width:740px;font-size:clamp(16px,1.36vw,19px);line-height:1.95}
+.lead p,.contact p {margin:auto}
+.lead p:first-child,.source {font-size:14px;color:#dedede}
+.cta {margin:30px auto 0;background:#fff;color:#111;padding:12px 25px;border-radius:32px;width:fit-content;font-weight:600}
+.cta:hover {background:#ddd}
+.article figure a {position:relative;display:block;border:1px solid #303030;border-radius:14px;overflow:hidden}
+.article figure img {width:100%;height:auto}
+.article figure span {position:absolute;bottom:8px;right:9px;gap:6px;border-radius:24px;padding:4px 11px;background:#111e;font-size:12px;opacity:0}
+.article figure a:is(:hover,:focus-visible) span {opacity:1}
+.article section {max-width:790px;margin:auto;padding-block:clamp(45px,6vw,88px)}
+.article section + section {border-top:1px solid #343434}
+.article h2 {font-size:clamp(27px,3vw,42px);margin-bottom:20px}
+.article details {border-bottom:1px solid #393939}
+.article details:first-of-type {margin-top:24px}
+.article summary {cursor:pointer;gap:18px;padding:18px 0;font-weight:500;font-size:18px}
+.article summary::-webkit-details-marker {display:none}
+.article summary small {color:#aaa;font-variant-numeric:tabular-nums}
+.article summary svg {margin-left:auto;flex:none}
+.article details[open] svg {transform:rotate(45deg)}
+.article details p {padding:0 0 24px;font-size:16px}
+.source {display:inline-block;margin-top:24px;text-decoration:underline;text-underline-offset:5px}
+@media(max-width:530px){.article nav a:nth-child(2){display:none}.article header>div {height:60px}.article figure a {border-radius:8px}}

@@ -1,5 +1,8 @@
+import DesignNotes from "@/components/DesignNotes";
 import type { Metadata } from "next";
 import "./globals.css";
+import { LanguageProvider, LanguagePicker } from "@/i18n/client";
+import { getLanguage, getMessages } from "@/i18n/server";
 
 const SNAPFLARE_VERSION = "v1.0.5";
 const DEPLOY_COMMIT_SHA =
@@ -20,21 +23,26 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const settings = await getLanguage();
+  const messages = await getMessages();
   return (
     <html
-      lang="en"
+      lang={settings.locale === "zh" ? "zh-CN" : settings.locale}
       className="h-full antialiased"
     >
       <body className="min-h-full flex flex-col">
+        <LanguageProvider {...settings} messages={messages}>
         <div className="flex-1">{children}</div>
         <footer className="border-t border-border bg-background/90 px-4 py-3 text-center text-xs text-muted-foreground backdrop-blur">
-          Snapflare by filmstein.com · © 2026 · {SNAPFLARE_VERSION} · #{GIT_SHORT_HASH}
+          <LanguagePicker /> · Snapflare by filmstein.com · © 2026 · {SNAPFLARE_VERSION} · #{GIT_SHORT_HASH}
         </footer>
+        </LanguageProvider>
+        {process.env.NODE_ENV==="development" && <DesignNotes/>}
       </body>
     </html>
   );

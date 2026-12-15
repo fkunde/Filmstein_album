@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { useCallback, useEffect, useState } from 'react'
 import { Loader2, Upload, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -54,6 +55,7 @@ export default function ProjectStorageManagementPanel({
   projectId: string
   projectName?: string
 }) {
+  const tr = useTranslator();
   const [storageSummary, setStorageSummary] = useState<ProjectStorageSummary | null>(null)
   const [storageSummaryLoading, setStorageSummaryLoading] = useState(false)
   const [storageSummaryError, setStorageSummaryError] = useState<string | null>(null)
@@ -218,7 +220,7 @@ export default function ProjectStorageManagementPanel({
   const renderLocationBreakdown = (counts: Record<'r2' | 'local_backup_server' | 'other_remote_storage' | 'app_local_storage', number>) => {
     const visibleEntries = Object.entries(counts).filter(([, value]) => value > 0) as Array<[keyof typeof counts, number]>
     if (visibleEntries.length === 0) {
-      return <p className="text-xs text-muted-foreground">None detected</p>
+      return <p className="text-xs text-muted-foreground">{tr("None detected")}</p>
     }
 
     return (
@@ -236,46 +238,46 @@ export default function ProjectStorageManagementPanel({
     <div key={branch.branchType} className="rounded-md border border-border bg-background p-4 space-y-3">
       <div>
         <p className="text-sm font-semibold text-foreground capitalize">{STORAGE_BRANCH_LABELS[branch.branchType]}</p>
-        <p className="text-xs text-muted-foreground">{branch.totalFiles} files in this project</p>
+        <p className="text-xs text-muted-foreground">{branch.totalFiles} {tr("files in this project")}</p>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-2">
-          <p className="text-xs font-medium text-foreground">Primary read source</p>
+          <p className="text-xs font-medium text-foreground">{tr("Primary read source")}</p>
           {renderLocationBreakdown(branch.primaryReadSource)}
         </div>
         <div className="space-y-2">
-          <p className="text-xs font-medium text-foreground">Copy distribution</p>
+          <p className="text-xs font-medium text-foreground">{tr("Copy distribution")}</p>
           {renderLocationBreakdown(branch.copyDistribution.byLocation)}
         </div>
       </div>
 
       <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">Readable</p>
+          <p className="text-muted-foreground">{tr("Readable")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.readableFiles}</p>
         </div>
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">Verified</p>
+          <p className="text-muted-foreground">{tr("Verified")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.verifiedFiles}</p>
         </div>
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">Failed / abnormal</p>
+          <p className="text-muted-foreground">{tr("Failed / abnormal")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.failedFiles} / {branch.abnormalFiles}</p>
         </div>
         <div className="rounded border border-border/70 px-2 py-2">
-          <p className="text-muted-foreground">No primary / no readable</p>
+          <p className="text-muted-foreground">{tr("No primary / no readable")}</p>
           <p className="mt-1 font-medium text-foreground">{branch.noPrimaryFiles} / {branch.noReadableFiles}</p>
         </div>
       </div>
 
       <div className="rounded border border-border/70 px-3 py-3 text-xs text-muted-foreground">
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-          <span>Total copies: {branch.copyDistribution.totalCopies}</span>
-          <span>Available: {branch.copyDistribution.availableCopies}</span>
-          <span>Queued: {branch.copyDistribution.queuedCopies}</span>
-          <span>Copying: {branch.copyDistribution.copyingCopies}</span>
-          <span>Verifying: {branch.copyDistribution.verifyingCopies}</span>
+          <span>{tr("Total copies:")} {branch.copyDistribution.totalCopies}</span>
+          <span>{tr("Available:")} {branch.copyDistribution.availableCopies}</span>
+          <span>{tr("Queued:")} {branch.copyDistribution.queuedCopies}</span>
+          <span>{tr("Copying:")} {branch.copyDistribution.copyingCopies}</span>
+          <span>{tr("Verifying:")} {branch.copyDistribution.verifyingCopies}</span>
         </div>
       </div>
     </div>
@@ -294,7 +296,7 @@ export default function ProjectStorageManagementPanel({
       <div key={operation.id} className={`rounded-md border border-border bg-background p-4 ${compact ? 'space-y-2' : 'space-y-3'}`}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <p className="text-sm font-semibold text-foreground">{operation.operation_type === 'return_to_r2' ? 'Return to R2' : 'Pull to current node'}</p>
+            <p className="text-sm font-semibold text-foreground">{operation.operation_type === 'return_to_r2' ? tr("Return to R2") : tr("Pull to current node")}</p>
             <p className="text-[11px] text-muted-foreground">{operation.requested_branch_types.join(', ')} · {operation.status}{operation.current_phase ? ` · phase ${operation.current_phase}` : ''}</p>
           </div>
           <p className="text-[11px] text-muted-foreground">{operation.created_at ? new Date(operation.created_at).toLocaleString() : ''}</p>
@@ -302,8 +304,8 @@ export default function ProjectStorageManagementPanel({
 
         <div className="space-y-1">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>Progress</span>
-            <span>{operation.done_files} / {operation.total_files} files</span>
+            <span>{tr("Progress")}</span>
+            <span>{operation.done_files} / {operation.total_files} {tr("files")}</span>
           </div>
           <div className="h-2 overflow-hidden rounded-full bg-muted">
             <div className="h-full bg-foreground/80 transition-all" style={{ width: `${progress}%` }} />
@@ -312,25 +314,25 @@ export default function ProjectStorageManagementPanel({
 
         <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">Failed files</p>
+            <p className="text-muted-foreground">{tr("Failed files")}</p>
             <p className="mt-1 font-medium text-foreground">{operation.failed_files}</p>
           </div>
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">Transferred</p>
+            <p className="text-muted-foreground">{tr("Transferred")}</p>
             <p className="mt-1 font-medium text-foreground">{formatBytes(operation.transferred_bytes)} / {formatBytes(operation.total_bytes)}</p>
           </div>
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">Node</p>
+            <p className="text-muted-foreground">{tr("Node")}</p>
             <p className="mt-1 font-medium text-foreground">{operation.node_name || operation.node_key || '—'}</p>
           </div>
           <div className="rounded border border-border/70 px-2 py-2">
-            <p className="text-muted-foreground">State switch</p>
+            <p className="text-muted-foreground">{tr("State switch")}</p>
             <p className="mt-1 font-medium text-foreground">{projectStorageState?.transitionState || 'idle'}</p>
           </div>
         </div>
 
         {operation.error_message ? (
-          <p className="text-xs text-destructive">Last error: {operation.error_message}</p>
+          <p className="text-xs text-destructive">{tr("Last error:")} {operation.error_message}</p>
         ) : null}
       </div>
     )
@@ -339,78 +341,78 @@ export default function ProjectStorageManagementPanel({
   return (
     <div className="space-y-4 rounded-lg border border-border bg-muted/30 p-4">
       <div>
-        <h3 className="text-sm font-semibold text-foreground">Storage Management</h3>
-        <p className="text-xs text-muted-foreground">{projectName ? `${projectName} · ` : ''}Show current holder state, current node readiness, and prepare pull-to-current-node without the old fixed backup target model.</p>
+        <h3 className="text-sm font-semibold text-foreground">{tr("Storage Management")}</h3>
+        <p className="text-xs text-muted-foreground">{projectName ? `${projectName} · ` : ''}{tr("Show current holder state, current node readiness, and prepare pull-to-current-node without the old fixed backup target model.")}</p>
       </div>
 
       <div className="rounded-md border border-border bg-background p-4 space-y-4">
         <div>
-          <p className="text-sm font-medium text-foreground">Current storage state</p>
+          <p className="text-sm font-medium text-foreground">{tr("Current storage state")}</p>
           <p className="text-xs text-muted-foreground">
             {projectStorageState?.locationMode === 'node_local'
               ? `This project is currently held by ${projectStorageState.holderNodeName || 'another node'}.`
-              : 'This project currently reads from R2.'}
+              : tr("This project currently reads from R2.")}
           </p>
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Current node</p>
+            <p className="text-muted-foreground">{tr("Current node")}</p>
             <p className="mt-1 font-medium text-foreground">{currentStorageNode?.name || 'Unknown node'}</p>
             <p className="mt-1 text-muted-foreground">{currentStorageNode?.nodeKey || 'No node key configured'}</p>
           </div>
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Read source</p>
+            <p className="text-muted-foreground">{tr("Read source")}</p>
             <p className="mt-1 font-medium text-foreground">{formatNodeModeLabel(projectStorageState?.locationMode)}</p>
-            <p className="mt-1 text-muted-foreground">{projectStorageState?.locationMode === 'node_local' ? (projectStorageState?.holderNodeName || 'Unknown holder') : 'No holder node'}</p>
+            <p className="mt-1 text-muted-foreground">{projectStorageState?.locationMode === 'node_local' ? (projectStorageState?.holderNodeName || 'Unknown holder') : tr("No holder node")}</p>
           </div>
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Current node free space</p>
+            <p className="text-muted-foreground">{tr("Current node free space")}</p>
             <p className="mt-1 font-medium text-foreground">{currentStorageNode ? formatBytes(currentStorageNode.diskAvailableBytes || 0) : '—'}</p>
-            <p className="mt-1 text-muted-foreground">Total {currentStorageNode ? formatBytes(currentStorageNode.diskTotalBytes || 0) : '—'} · Used {currentStorageNode ? formatBytes(currentStorageNode.diskUsedBytes || 0) : '—'}</p>
+            <p className="mt-1 text-muted-foreground">{tr("Total")} {currentStorageNode ? formatBytes(currentStorageNode.diskTotalBytes || 0) : '—'} {tr("· Used")} {currentStorageNode ? formatBytes(currentStorageNode.diskUsedBytes || 0) : '—'}</p>
           </div>
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Estimated project size</p>
+            <p className="text-muted-foreground">{tr("Estimated project size")}</p>
             <p className="mt-1 font-medium text-foreground">{currentStorageNode?.projectEstimatedBytes != null ? formatBytes(currentStorageNode.projectEstimatedBytes) : '—'}</p>
-            <p className="mt-1 text-muted-foreground">{currentStorageNode?.hasEnoughSpaceForProject == null ? 'Space check unavailable' : currentStorageNode.hasEnoughSpaceForProject ? 'Enough space to pull to this node' : 'Not enough space on this node'}</p>
+            <p className="mt-1 text-muted-foreground">{currentStorageNode?.hasEnoughSpaceForProject == null ? tr("Space check unavailable") : currentStorageNode.hasEnoughSpaceForProject ? tr("Enough space to pull to this node") : tr("Not enough space on this node")}</p>
           </div>
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Transition state</p>
+            <p className="text-muted-foreground">{tr("Transition state")}</p>
             <p className="mt-1 font-medium text-foreground">{projectStorageState?.transitionState || 'idle'}</p>
             <p className="mt-1 text-muted-foreground">{projectStorageState?.activeOperationKind || 'No active operation'}</p>
           </div>
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Holder node</p>
+            <p className="text-muted-foreground">{tr("Holder node")}</p>
             <p className="mt-1 font-medium text-foreground">{projectStorageState?.holderNodeName || 'None'}</p>
             <p className="mt-1 text-muted-foreground">{projectStorageState?.holderNodeKey || 'No holder key'}</p>
           </div>
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Holder public URL</p>
+            <p className="text-muted-foreground">{tr("Holder public URL")}</p>
             <p className="mt-1 break-all font-medium text-foreground">{projectStorageState?.holderNodePublicBaseUrl || 'No holder URL'}</p>
           </div>
           <div className="rounded border border-border px-3 py-3 text-xs">
-            <p className="text-muted-foreground">Current node relation</p>
-            <p className="mt-1 font-medium text-foreground">{storagePermissions?.isCurrentNodeHolder ? 'Current node is holder' : 'Current node is not holder'}</p>
+            <p className="text-muted-foreground">{tr("Current node relation")}</p>
+            <p className="mt-1 font-medium text-foreground">{storagePermissions?.isCurrentNodeHolder ? tr("Current node is holder") : tr("Current node is not holder")}</p>
             <p className="mt-1 text-muted-foreground">{storagePermissions?.blockingReason || (storagePermissions?.canPullToCurrentNode ? 'Current node can pull this project' : storagePermissions?.canReturnToR2 ? 'Current node can return this project to R2' : 'No action available')}</p>
           </div>
         </div>
 
         <div className="rounded border border-border px-3 py-3 text-xs space-y-2">
-          <p className="font-medium text-foreground">Current node public base URL</p>
+          <p className="font-medium text-foreground">{tr("Current node public base URL")}</p>
           <p className="break-all text-foreground">{currentStorageNode?.publicBaseUrl || 'No public base URL configured'}</p>
-          <p className="text-muted-foreground">{currentStorageNode?.publicBaseUrl ? 'Other nodes can later use this URL to resolve assets when this node becomes the holder.' : 'Configure STORAGE_NODE_PUBLIC_BASE_URL, or make sure the current request origin is the node URL you want to use for validation.'}</p>
+          <p className="text-muted-foreground">{currentStorageNode?.publicBaseUrl ? tr("Other nodes can later use this URL to resolve assets when this node becomes the holder.") : tr("Configure STORAGE_NODE_PUBLIC_BASE_URL, or make sure the current request origin is the node URL you want to use for validation.")}</p>
         </div>
 
         <div>
-          <p className="text-sm font-medium text-foreground">Storage migration actions</p>
-          <p className="text-xs text-muted-foreground">Current project-level storage state only stays consistent when thumb, display, and original move together. Select all three managed branches before starting a migration.</p>
+          <p className="text-sm font-medium text-foreground">{tr("Storage migration actions")}</p>
+          <p className="text-xs text-muted-foreground">{tr("Current project-level storage state only stays consistent when thumb, display, and original move together. Select all three managed branches before starting a migration.")}</p>
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-2">
-            <p className="text-xs font-medium text-foreground">Branch types</p>
+            <p className="text-xs font-medium text-foreground">{tr("Branch types")}</p>
             <div className="flex flex-wrap gap-2">
               {(['thumb', 'display', 'original'] as const).map((branchType) => (
                 <label key={branchType} className="flex items-center gap-2 rounded border border-border px-3 py-2 text-xs text-foreground">
@@ -421,20 +423,16 @@ export default function ProjectStorageManagementPanel({
             </div>
           </div>
           <div className="space-y-2">
-            <p className="text-xs font-medium text-foreground">This node</p>
+            <p className="text-xs font-medium text-foreground">{tr("This node")}</p>
             <div className="rounded border border-border px-3 py-2 text-xs text-foreground">{currentStorageNode?.name || 'Current node'}</div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => handleStartStorageMigration('pull_to_current_node')} disabled={storageMigrationSubmitting || selectedStorageMigrationBranchCount === 0 || Boolean(activeStorageMigration) || storagePermissions?.canPullToCurrentNode === false}>
-            {storageMigrationSubmitting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1.5 h-3.5 w-3.5" />}
-            Pull to current node
-          </Button>
+            {storageMigrationSubmitting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1.5 h-3.5 w-3.5" />}{tr("Pull to current node")}</Button>
           <Button type="button" variant="outline" size="sm" onClick={() => handleStartStorageMigration('return_to_r2')} disabled={storageMigrationSubmitting || selectedStorageMigrationBranchCount === 0 || Boolean(activeStorageMigration) || storagePermissions?.canReturnToR2 === false}>
-            {storageMigrationSubmitting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1.5 h-3.5 w-3.5" />}
-            Return selected branches to R2
-          </Button>
-          <p className="text-xs text-muted-foreground">{activeStorageMigration ? 'Wait for the active operation to finish before starting another one.' : selectedStorageMigrationBranchCount === 0 ? 'Select thumb, display, and original.' : selectedStorageMigrationBranchCount < 3 ? 'Select all three managed branches together.' : storagePermissions?.canReturnToR2 ? 'All three managed branches selected · return to R2 is available' : storagePermissions?.canPullToCurrentNode ? 'All three managed branches selected · pull to current node is available' : (storagePermissions?.blockingReason || 'No migration action is available on this node')}</p>
+            {storageMigrationSubmitting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Upload className="mr-1.5 h-3.5 w-3.5" />}{tr("Return selected branches to R2")}</Button>
+          <p className="text-xs text-muted-foreground">{activeStorageMigration ? tr("Wait for the active operation to finish before starting another one.") : selectedStorageMigrationBranchCount === 0 ? tr("Select thumb, display, and original.") : selectedStorageMigrationBranchCount < 3 ? tr("Select all three managed branches together.") : storagePermissions?.canReturnToR2 ? tr("All three managed branches selected · return to R2 is available") : storagePermissions?.canPullToCurrentNode ? tr("All three managed branches selected · pull to current node is available") : (storagePermissions?.blockingReason || 'No migration action is available on this node')}</p>
         </div>
         {currentStorageNode?.notes?.length ? (
           <div className="space-y-1">
@@ -446,17 +444,13 @@ export default function ProjectStorageManagementPanel({
 
       {storageMigrationLoading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          Loading migration status…
-        </div>
+          <Loader2 className="h-4 w-4 animate-spin" />{tr("Loading migration status…")}</div>
       ) : activeStorageMigration ? (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-medium text-foreground">Active operation</p>
+            <p className="text-xs font-medium text-foreground">{tr("Active operation")}</p>
             <Button type="button" variant="outline" size="sm" onClick={handleCancelActiveMigration} disabled={storageMigrationCancelling}>
-              {storageMigrationCancelling ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <X className="mr-1.5 h-3.5 w-3.5" />}
-              Cancel stuck task
-            </Button>
+              {storageMigrationCancelling ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <X className="mr-1.5 h-3.5 w-3.5" />}{tr("Cancel stuck task")}</Button>
           </div>
           {renderStorageMigrationCard(activeStorageMigration)}
         </div>
@@ -464,23 +458,21 @@ export default function ProjectStorageManagementPanel({
 
       {storageSummaryLoading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          Loading storage summary…
-        </div>
+          <Loader2 className="h-4 w-4 animate-spin" />{tr("Loading storage summary…")}</div>
       ) : storageSummaryError ? (
         <p className="text-sm text-destructive">{storageSummaryError}</p>
       ) : storageSummary ? (
         <div className="space-y-3">
-          <p className="text-[11px] text-muted-foreground">Updated {new Date(storageSummary.generatedAt).toLocaleString()}</p>
+          <p className="text-[11px] text-muted-foreground">{tr("Updated")} {new Date(storageSummary.generatedAt).toLocaleString()}</p>
           {(['thumb', 'display', 'original'] as const).map((branchType) => renderStorageBranchCard(storageSummary.branches[branchType]))}
         </div>
       ) : (
-        <p className="text-sm text-muted-foreground">No storage summary available yet.</p>
+        <p className="text-sm text-muted-foreground">{tr("No storage summary available yet.")}</p>
       )}
 
       {storageMigrationStatus?.migrations?.length ? (
         <div className="space-y-2">
-          <p className="text-xs font-medium text-foreground">Recent operations</p>
+          <p className="text-xs font-medium text-foreground">{tr("Recent operations")}</p>
           <div className="space-y-2">
             {storageMigrationStatus.migrations.slice(0, 5).map((migration) => renderStorageMigrationCard(migration, true))}
           </div>

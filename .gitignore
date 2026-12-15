@@ -47,3 +47,10 @@ next-env.d.ts
 /validation-artifacts/
 /highres_*.jpg
 /preview_fallback_*.jpg
+
+/ai-lab/.venv/
+**/__pycache__/
+*.pyc
+/ai-lab/private/
+/Preset_Collaction/
+/supabase/.temp/

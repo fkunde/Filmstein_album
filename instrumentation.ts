@@ -5,5 +5,7 @@ export async function register() {
   ) {
     const { startBlink } = await import("./src/lib/automaticBlink");
     startBlink();
+    const { startPhotoQueue } = await import("./src/lib/automaticRetouch");
+    startPhotoQueue();
   }
 }

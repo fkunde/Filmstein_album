@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslator, LanguagePicker } from "@/i18n/client";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -17,6 +18,7 @@ type CurrentAdminUser = {
 };
 
 const Navbar = ({ breadcrumb, actions }: { breadcrumb?: ReactNode; actions?: ReactNode }) => {
+  const tr = useTranslator();
   const router = useRouter();
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -83,19 +85,19 @@ const Navbar = ({ breadcrumb, actions }: { breadcrumb?: ReactNode; actions?: Rea
 
   return (
     <header className="border-b border-border bg-card">
-      <div className="container grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-4 py-3 sm:flex sm:h-16 sm:items-center sm:justify-between sm:py-0">
+      <div className={`mx-auto max-w-[1680px] px-4 lg:px-9 grid items-center gap-x-2 gap-y-2 py-2 md:flex md:h-16 md:justify-between md:gap-x-3 md:py-0 ${breadcrumb&&actions?"grid-cols-[minmax(0,1fr)_auto_auto]":"grid-cols-[minmax(0,1fr)_auto]"}`}>
         <div className="min-w-0 flex items-center gap-3 sm:gap-4 sm:flex-1">
-          <Link href="/" className="flex shrink-0 items-center">
+          <Link href={breadcrumb ? "/dashboard" : "/"} className={breadcrumb ? "hidden shrink-0 items-center md:flex" : "flex shrink-0 items-center"}>
             <SnapflareLogo compact markClassName="w-[8.75rem]" />
           </Link>
           {breadcrumb && <div className="min-w-0 flex-1">{breadcrumb}</div>}
         </div>
-        <div className="relative shrink-0 sm:order-3" ref={menuRef}>
+        <div className="relative shrink-0 order-3" ref={menuRef}>
           <button
             type="button"
             onClick={() => setMenuOpen((open) => !open)}
             className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-left text-xs font-medium text-primary-foreground transition hover:opacity-90"
-            aria-label="Open account menu"
+            aria-label={tr("Open account menu")}
           >
             {initials}
           </button>
@@ -104,28 +106,27 @@ const Navbar = ({ breadcrumb, actions }: { breadcrumb?: ReactNode; actions?: Rea
             <div className="absolute right-0 top-full z-50 mt-2 w-[min(18rem,calc(100vw-2rem))] rounded-xl border border-border bg-card p-3 shadow-xl">
               <div className="space-y-1 border-b border-border pb-3">
                 <p className="text-sm font-medium text-foreground">{currentUser?.username || "Admin"}</p>
-                <p className="text-xs text-muted-foreground">{currentUser?.role === "super_admin" ? "Super admin" : "Admin"}</p>
+                <p className="text-xs text-muted-foreground">{currentUser?.role === "super_admin" ? tr("Super admin") : tr("Admin")}</p>
               </div>
 
               <div className="space-y-2 py-3">
+                <LanguagePicker />
                 {currentUser?.role === "super_admin" ? (
                   <Button asChild variant="ghost" size="sm" className="w-full justify-start">
                     <Link href="/admin/users" onClick={() => setMenuOpen(false)}>
-                      <Users className="h-4 w-4" />
-                      User management
-                    </Link>
+                      <Users className="h-4 w-4" />{tr("User management")}</Link>
                   </Button>
                 ) : null}
 
                 <div className="rounded-lg border border-border bg-muted/30 p-3">
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <p className="text-xs font-medium text-foreground">Your short ID</p>
+                      <p className="text-xs font-medium text-foreground">{tr("Your short ID")}</p>
                       <p className="mt-1 break-all text-xs text-muted-foreground">{currentUser?.shortId || "Loading…"}</p>
                     </div>
                     <Button type="button" variant="outline" size="sm" onClick={() => void handleCopyUuid()} disabled={!currentUser?.id}>
                       {copyState === "copied" ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                      {copyState === "copied" ? "Copied" : copyState === "failed" ? "Retry" : "Copy"}
+                      {copyState === "copied" ? tr("Copied") : copyState === "failed" ? tr("Retry") : tr("Copy")}
                     </Button>
                   </div>
                 </div>
@@ -139,13 +140,11 @@ const Navbar = ({ breadcrumb, actions }: { breadcrumb?: ReactNode; actions?: Rea
               </Button>
 
               <Button type="button" variant="ghost" size="sm" className="w-full justify-start" onClick={handleLogout}>
-                <LogOut className="h-4 w-4" />
-                Logout
-              </Button>
+                <LogOut className="h-4 w-4" />{tr("Logout")}</Button>
             </div>
           ) : null}
         </div>
-        {actions ? <div className="col-span-2 sm:order-2 sm:col-span-1 sm:ml-auto">{actions}</div> : null}
+        {actions ? <div className="order-2 md:ml-auto">{actions}</div> : null}
       </div>
     </header>
   );

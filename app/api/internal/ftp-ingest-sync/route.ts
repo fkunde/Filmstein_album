@@ -1,7 +1,7 @@
 import { supabase } from '@/lib/supabase/server'
 import { runProjectFtpIngest } from '@/lib/ftpIngest'
 
-export async function runFtpIngestSyncForEnabledProjects(origin: string) {
+async function runFtpIngestSyncForEnabledProjects(origin: string) {
   const { data: projects, error } = await supabase
     .from('projects')
     .select('id, ftp_ingest')

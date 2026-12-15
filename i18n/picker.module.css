@@ -1,0 +1,16 @@
+.picker {display:inline-flex;vertical-align:middle;flex-shrink:0}
+.picker .trigger {display:flex;align-items:center;justify-content:center;gap:7px;min-height:44px;padding:0 10px;border-radius:12px;white-space:nowrap;font-size:14px;font-weight:500;line-height:1}
+.picker .trigger svg,.picker .panel svg {display:block}
+.trigger:hover,.picker:has(:popover-open) .trigger {background:color-mix(in srgb,currentColor 10%, transparent)}
+.picker:has(:popover-open) .trigger svg:last-child {transform:rotate(180deg)}
+.panel {position:fixed;inset:auto;margin:0;padding:6px;width:min(224px,calc(100vw - 20px));max-height:calc(100dvh - 16px);overflow:auto;background:#19191b;color:#fafafa;border:1px solid #ffffff24;border-radius:15px;box-shadow:0 14px 36px #0005,0 2px 6px #0003;color-scheme:dark;overscroll-behavior:contain}
+.panel button {display:grid;align-items:center;grid-template-columns:26px 1fr 18px;gap:10px;width:100%;padding:0 12px;min-height:44px;text-align:left;line-height:1.35;font-size:14px;font-weight:500;border-radius:9px;color:#eee}
+.panel button:first-child {margin-bottom:11px;position:relative}
+.panel button:first-child::after {content:"";position:absolute;bottom:-6px;left:10px;right:10px;height:1px;background:#ffffff21}
+.panel small,.panel button>svg:first-child {font-size:11px;letter-spacing:.03em;font-weight:600;justify-self:center;color:#acacb4}
+.panel button[aria-pressed=true] {background:#28334b;color:#fff}
+.panel button[aria-pressed=true] :is(svg,small) {color:#99bdff}
+.panel button:hover {background:#ffffff1a}
+.picker button:focus-visible {outline:2px solid #85b4ff;outline-offset:-2px}
+@media (max-width:530px){.picker .trigger {font-size:13px;gap:4px;padding:0 3px}}
+@media (prefers-reduced-motion:no-preference){.trigger svg:last-child {transition:transform 150ms ease-out}.panel button,.trigger {transition:background-color 140ms ease-out}}

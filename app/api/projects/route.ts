@@ -80,43 +80,35 @@ export async function GET() {
     const projectsWithStats = await Promise.all((data ?? []).map(async (row) => {
       const projectId = String(row.id ?? '')
 
-      const { count: photoCount, error: photoError } = await supabase
-        .from('photos')
-        .select('global_photo_id', { count: 'exact', head: true })
-        .eq('project_id', projectId)
-
-      if (photoError) throw new Error(photoError.message)
-
-      const { data: photoRowsForFiles, error: photoRowsError } = await supabase
-        .from('photos')
-        .select('global_photo_id')
-        .eq('project_id', projectId)
-
-      if (photoRowsError) throw new Error(photoRowsError.message)
-
-      const photoIds = (photoRowsForFiles ?? [])
-        .map((photo) => String(photo.global_photo_id ?? ''))
-        .filter(Boolean)
-
-      let fileRows: Array<{ file_size_bytes?: unknown }> = []
-      if (photoIds.length > 0) {
-        const fileRes = await supabase
-          .from('photo_files')
-          .select('file_size_bytes')
-          .in('photo_id', photoIds)
-
-        if (fileRes.error) {
-          fileRows = []
-        } else {
-          fileRows = (fileRes.data ?? []) as Array<{ file_size_bytes?: unknown }>
+      let photoCount = 0
+      let publishedCount = 0
+      let storageBytes = 0
+      let lastEdited = Date.parse(row.visual_settings?.last_edited_at ?? '') || 0
+      const pageSize = 500
+      while (true) {
+        const { data: photos, error } = await supabase.from('photos')
+          .select('global_photo_id,is_published,updated_at,files:photo_files!photo_id(file_size_bytes)')
+          .is("metadata->>bin_id",null)
+          .eq('project_id', projectId)
+          .order('global_photo_id')
+          .range(photoCount, photoCount + pageSize - 1)
+        if (error) throw new Error(error.message)
+        for (const photo of photos) {
+          photoCount++
+          if (photo.is_published) publishedCount++
+          lastEdited = Math.max(lastEdited, Date.parse(photo.updated_at) || 0)
+          storageBytes += sumProjectStorageUsedBytes(photo.files ?? [])
         }
+        if (photos.length < pageSize) break
       }
 
       const isOwner = typeof row.created_by_admin_user_id === 'string' && row.created_by_admin_user_id === auth.id
       return mapRowToProject({
         ...(row as Record<string, unknown>),
-        photo_count: photoCount ?? 0,
-        storage_used_bytes: sumProjectStorageUsedBytes(fileRows),
+        photo_count: photoCount,
+        published_count: publishedCount,
+        last_edited: lastEdited,
+        storage_used_bytes: storageBytes,
         permissions: {
           canDelete: auth.role === 'super_admin' || isOwner,
           canManageAssignments: auth.role === 'super_admin' || isOwner,

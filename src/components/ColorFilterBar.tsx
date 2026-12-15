@@ -1,17 +1,20 @@
 "use client";
 
+import { useTranslator } from "@/i18n/client";
 import { colorLabelMap, type ColorLabel } from "@/data/mockData";
 
-const allColors: ColorLabel[] = ["red", "green", "blue", "yellow", "purple"];
+const allColors: ColorLabel[] = ["red", "yellow", "green", "blue", "purple"];
 
 interface ColorFilterBarProps {
+  names?:string[];
   active: ColorLabel | "all";
   onChange: (c: ColorLabel | "all") => void;
   selectedColors?: ColorLabel[];
   onToggleColor?: (color: ColorLabel) => void;
 }
 
-const ColorFilterBar = ({ active, onChange, selectedColors, onToggleColor }: ColorFilterBarProps) => {
+const ColorFilterBar = ({ names,active, onChange, selectedColors, onToggleColor }: ColorFilterBarProps) => {
+  const tr = useTranslator();
   const isMulti = Array.isArray(selectedColors) && typeof onToggleColor === 'function'
 
   return (
@@ -25,9 +28,7 @@ const ColorFilterBar = ({ active, onChange, selectedColors, onToggleColor }: Col
             ? (selectedColors.length === 0 ? "bg-foreground text-background" : "bg-muted text-muted-foreground hover:text-foreground")
             : (active === "all" ? "bg-foreground text-background" : "bg-muted text-muted-foreground hover:text-foreground")
         }`}
-      >
-        All
-      </button>
+      >{tr("All")}</button>
         {allColors.map((c) => {
           const info = colorLabelMap[c];
           const activeState = isMulti ? selectedColors.includes(c) : active === c
@@ -43,7 +44,7 @@ const ColorFilterBar = ({ active, onChange, selectedColors, onToggleColor }: Col
               }`}
             >
               <span className={`inline-block h-2.5 w-2.5 rounded-full ${info.bg}`} />
-              {info.label}
+              {names?.[allColors.indexOf(c)] ? tr(names[allColors.indexOf(c)]) : tr(info.label)}
             </button>
           );
         })}

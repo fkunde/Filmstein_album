@@ -1,5 +1,7 @@
 "use client";
 
+import { liveCadence, sessionGroups } from "@/lib/liveCadence";
+import { useTranslator } from "@/i18n/client";
 import { useEffect, useMemo, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
@@ -69,6 +71,7 @@ const formatEta = (seconds: number | null) => {
 };
 
 export default function PublicUploadPage() {
+  const tr = useTranslator();
   const params = useParams<{ token: string }>();
   const router = useRouter();
   const token = typeof params?.token === "string" ? params.token : "";
@@ -140,93 +143,50 @@ export default function PublicUploadPage() {
     return () => window.clearInterval(tick);
   }, [completionNotice, config?.albumUrl, router]);
 
-  const pendingSessionKey = useMemo(
-    () =>
-      uploadItems
-        .filter((item) => item.sessionId && (item.status === "uploaded" || item.status === "processing"))
-        .map((item) => `${item.id}:${item.sessionId}`)
-        .join(","),
-    [uploadItems],
-  );
-
+  const pendingIds = uploadItems.flatMap(item =>
+    item.sessionId && (item.status === "uploaded" || item.status === "processing") ? [item.sessionId] : []
+  ).join(",");
   useEffect(() => {
-    if (!token || !pendingSessionKey) return;
-    const targets = pendingSessionKey.split(",").map((entry) => {
-      const idx = entry.indexOf(":");
-      return { id: entry.slice(0, idx), sessionId: entry.slice(idx + 1) };
-    });
-
-    let disposed = false;
-    let timer: number | undefined;
-    let attempt = 0;
-    let failures = 0;
-    const startedAt = Date.now();
-    const MAX_POLL_MS = 10 * 60_000;
+    if (!token || !pendingIds) return;
+    const groups = sessionGroups(pendingIds.split(","));
     const controller = new AbortController();
-
-    const schedule = () => {
-      window.clearTimeout(timer);
-      if (disposed || document.hidden || failures >= 4 || Date.now() - startedAt >= MAX_POLL_MS) return;
-      const delay = Math.min(15_000, 2000 * 2 ** Math.min(3, Math.floor(attempt / 3) + failures));
-      timer = window.setTimeout(() => void check(), delay);
-    };
-
-    const check = async () => {
-      if (disposed || document.hidden) return;
+    const next = liveCadence(2500, 30000);
+    let timer: number, running = false;
+    async function read() {
+      if (running || controller.signal.aborted || document.hidden) return;
+      running = true;
+      let signature: string | undefined;
       try {
-        let progressed = false;
-        await Promise.all(targets.map(async (item) => {
-          const res = await fetch(`/api/public-upload/${token}/sessions/${item.sessionId}`, {
-            cache: "no-store",
-            signal: controller.signal,
+        const statuses = new Map<string, UploadSessionStatus>();
+        for (const ids of groups) {
+          const query = new URLSearchParams(ids.map(id => ["id", id]));
+          const res = await fetch(`/api/public-upload/${token}/sessions?${query}`, {
+            cache: "no-store", signal: AbortSignal.any([controller.signal,AbortSignal.timeout(12000)])
           });
-          const body = await res.json().catch(() => ({}));
-          if (!res.ok || body.success !== true || !body.data) return;
-
-          const status = body.data.status as UploadSessionStatus;
-          if (status === "completed" || status === "failed") progressed = true;
-          const message = status === "completed"
-            ? "Upload complete."
-            : status === "processing"
-              ? "Upload received. Processing…"
-              : status === "uploaded"
-                ? "Upload successful."
-                : status === "failed"
-                  ? (body.data.processing_error || "Upload failed")
-                  : "Preparing upload…";
-
-          setUploadItems((prev) => prev.map((entry) =>
-            entry.id === item.id && (entry.status !== status || entry.message !== message)
-              ? { ...entry, status, message }
-              : entry,
-          ));
+          if (!res.ok) throw Error();
+          for (const row of (await res.json()).data) statuses.set(row.id, row.status);
+        }
+        if (controller.signal.aborted) return;
+        signature = JSON.stringify([...statuses]);
+        setUploadItems(prev => prev.map(item => {
+          const status = item.sessionId && statuses.get(item.sessionId);
+          if (!status || status === item.status || status === "initiated") return item;
+          const message = status === "completed" ? "Upload complete." : status === "failed" ?
+            "Upload failed" : status === "uploaded" ? "Upload successful." : "Upload received. Processing…";
+          return {...item, status, message};
         }));
-        failures = 0;
-        attempt = progressed ? 0 : attempt + 1;
       } catch {
-        if (!controller.signal.aborted) failures += 1;
+        // A temporary outage does not mean the upload failed.
+      } finally {
+        running = false;
+        if (!controller.signal.aborted && !document.hidden) timer = window.setTimeout(read, next(signature));
       }
-      schedule();
-    };
-
-    const onVisibility = () => {
-      if (document.hidden) {
-        window.clearTimeout(timer);
-      } else {
-        void check();
-      }
-    };
-
-    document.addEventListener("visibilitychange", onVisibility);
-    schedule();
-
-    return () => {
-      disposed = true;
-      controller.abort();
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [token, pendingSessionKey]);
+    }
+    function resume() { clearTimeout(timer); if (!document.hidden) void read(); }
+    document.addEventListener("visibilitychange", resume);
+    timer = window.setTimeout(read, 2500);
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", resume); };
+  }, [token, pendingIds]);
 
   const summary = useMemo(() => {
     if (!config) return "";
@@ -357,7 +317,7 @@ export default function PublicUploadPage() {
   };
 
   if (loading) {
-    return <main className="mx-auto flex min-h-screen max-w-2xl items-center justify-center px-6 text-sm text-muted-foreground">Loading upload link…</main>;
+    return <main className="mx-auto flex min-h-screen max-w-2xl items-center justify-center px-6 text-sm text-muted-foreground">{tr("Loading upload link…")}</main>;
   }
 
   if (error && !config) {
@@ -367,16 +327,14 @@ export default function PublicUploadPage() {
   return (
     <main className="mx-auto flex min-h-screen max-w-2xl flex-col gap-6 px-6 py-12">
       <div className="space-y-2">
-        <h1 className="text-2xl font-semibold text-foreground">Photo Upload</h1>
+        <h1 className="text-2xl font-semibold text-foreground">{tr("Photo Upload")}</h1>
         <p className="text-sm text-muted-foreground">{config?.folderName}</p>
         <p className="text-sm text-muted-foreground">{summary}</p>
         <button
           type="button"
           onClick={handleBackToAlbum}
           className="inline-flex text-sm font-medium text-foreground underline-offset-4 hover:underline"
-        >
-          Back to album
-        </button>
+        >{tr("Back to album")}</button>
       </div>
 
       {config?.requirePublicChoice ? (
@@ -385,9 +343,7 @@ export default function PublicUploadPage() {
             type="checkbox"
             checked={customerPublicConsent}
             onChange={(e) => setCustomerPublicConsent(e.target.checked)}
-          />
-          I agree that these photos can appear in the public gallery
-        </label>
+          />{tr("I agree that these photos can appear in the public gallery")}</label>
       ) : null}
 
       <div className="space-y-3 rounded-xl border border-border bg-card p-4">
@@ -403,16 +359,16 @@ export default function PublicUploadPage() {
           disabled={busy || files.length === 0}
           className="inline-flex h-10 items-center justify-center rounded-md bg-foreground px-4 text-sm font-medium text-background disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {busy ? "Uploading…" : "Start upload"}
+          {busy ? tr("Uploading…") : tr("Start upload")}
         </button>
-        <p className="text-xs text-muted-foreground">{files.length > 0 ? `${files.length} file(s) selected` : "Choose one or more images to upload."}</p>
+        <p className="text-xs text-muted-foreground">{files.length > 0 ? `${files.length} file(s) selected` : tr("Choose one or more images to upload.")}</p>
         {busy && totalBytes > 0 ? (
           <div className="space-y-2 pt-2">
             <div className="h-2 overflow-hidden rounded-full bg-muted">
               <div className="h-full rounded-full bg-foreground transition-[width]" style={{ width: `${overallProgressPct}%` }} />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>{currentFileName ? `Uploading ${currentFileName}` : "Uploading…"}</span>
+              <span>{currentFileName ? `Uploading ${currentFileName}` : tr("Uploading…")}</span>
               <span>{overallProgressPct}%</span>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -459,9 +415,7 @@ export default function PublicUploadPage() {
         <div className="rounded-xl border border-border bg-card p-4">
           <p className="text-sm font-medium text-foreground">{completionNotice}</p>
           {redirectCountdown !== null ? (
-            <p className="mt-1 text-xs text-muted-foreground">
-              Returning to the album in {redirectCountdown}s.
-            </p>
+            <p className="mt-1 text-xs text-muted-foreground">{tr("Returning to the album in")} {redirectCountdown}{tr("s.")}</p>
           ) : null}
         </div>
       ) : null}

@@ -63,6 +63,7 @@ async function loadProjectShareState(request: Request, projectId: string) {
   if (!projectRow) return { notFound: true as const }
 
   const shareAccess = extractProjectShareAccessConfig(projectRow.visual_settings)
+  if (shareAccess.paused) return { projectRow, unlocked: false, requiresPassword: false }
   const unlocked = shareAccess.enabled !== true || !shareAccess.password_hash
     ? true
     : isProjectShareAccessGranted(request, projectId, shareAccess.password_hash)
@@ -124,6 +125,7 @@ export async function GET(req: Request, context: RouteContext) {
       supabase
         .from('photos')
         .select('folder_id')
+        .is("metadata->>bin_id",null)
         .eq('project_id', id)
         .eq('is_published', true)
         .not('folder_id', 'is', null),

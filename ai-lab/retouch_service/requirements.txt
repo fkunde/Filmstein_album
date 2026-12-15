@@ -1,0 +1,6 @@
+# Snapflare AI Retouch & Burst Culling Service — Commercial-Safe CPU Runtime
+# Zero PyTorch / zero GPU / zero GPL or Non-Commercial dependencies.
+numpy>=2.0.0,<3.0.0
+opencv-python-headless>=4.10.0
+pillow>=11.0.0
+mediapipe>=0.10.20

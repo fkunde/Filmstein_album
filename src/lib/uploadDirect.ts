@@ -1,6 +1,12 @@
+import {readCapture} from "@/lib/captureMatch"
+import {cameraDate} from "@/lib/cameraDate"
+import {markFields,markMeta,type BridgeMark} from "./bridge"
+import { publishNewUpload } from "./uploadPolicy"
 import path from 'node:path'
 import crypto from 'node:crypto'
 import {enqueueBlink} from '@/lib/enqueueBlink'
+import {enqueuePhoto} from '@/lib/automaticRetouch'
+import {eligibleNewUpload} from '@/lib/aiRetouchConfig'
 import sharp from 'sharp'
 import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 
@@ -97,6 +103,7 @@ export async function createPlaceholderPhoto(params: {
   sessionId: string
   uploadSource?: UploadSource
   customerPublicConsent?: boolean | null
+  bridge?: BridgeMark
   isPublished?: boolean
 }) {
   const photoId = buildGlobalPhotoId()
@@ -106,25 +113,33 @@ export async function createPlaceholderPhoto(params: {
     global_photo_id: photoId,
     project_id: params.projectId,
     folder_id: params.folderId || null,
-    star_rating: 0,
+    ...markFields(params.bridge??{}),
     status: 1,
     is_published: params.isPublished === true,
     upload_source: params.uploadSource || 'admin',
     customer_public_consent: params.customerPublicConsent ?? null,
     print_code: printCode,
     print_count: 0,
-    metadata: buildPendingUploadMetadata({
+    metadata: {...markMeta(params.bridge??{}),...buildPendingUploadMetadata({
       sessionId: params.sessionId,
       fileName: params.fileName,
       status: 'uploading',
       message: 'Upload in progress…',
       createdAt: now,
-    }),
+    })},
     updated_at: now,
   }])
 
   if (error) throw error
   return photoId
+}
+
+async function nonPendingMetadata(photoId:string){
+  const {data,error}=await supabase.from("photos").select("metadata").eq("global_photo_id",photoId).single()
+  if(error) throw error
+  const metadata={...data.metadata}
+  delete metadata.pending_upload
+  return metadata
 }
 
 export async function setPhotoPendingUploadState(params: {
@@ -137,12 +152,12 @@ export async function setPhotoPendingUploadState(params: {
   const { error } = await supabase
     .from('photos')
     .update({
-      metadata: buildPendingUploadMetadata({
+      metadata: {...await nonPendingMetadata(params.photoId),...buildPendingUploadMetadata({
         sessionId: params.sessionId,
         fileName: params.fileName,
         status: params.status,
         message: params.message,
-      }),
+      })},
       updated_at: new Date().toISOString(),
     })
     .eq('global_photo_id', params.photoId)
@@ -153,7 +168,7 @@ export async function setPhotoPendingUploadState(params: {
 export async function clearPhotoPendingUploadState(photoId: string) {
   const { error } = await supabase
     .from('photos')
-    .update({ metadata: {}, updated_at: new Date().toISOString() })
+    .update({ metadata: await nonPendingMetadata(photoId), updated_at: new Date().toISOString() })
     .eq('global_photo_id', photoId)
 
   if (error) throw error
@@ -211,19 +226,6 @@ export function buildUploadTempKey(params: { projectId: string; sessionId: strin
   return `uploads/${params.projectId}/${params.sessionId}/${sanitizeFileName(params.fileName)}`
 }
 
-async function getProjectPhotoIds(projectId: string) {
-  const { data, error } = await supabase
-    .from('photos')
-    .select('global_photo_id')
-    .eq('project_id', projectId)
-
-  if (error) throw error
-
-  return (data ?? [])
-    .map((row) => String(row.global_photo_id ?? ''))
-    .filter(Boolean)
-}
-
 export async function analyzeUploadMetadata(params: {
   projectId?: string | null
   fileName: string
@@ -231,7 +233,6 @@ export async function analyzeUploadMetadata(params: {
 }): Promise<UploadAnalysisResult> {
   const embeddedPhotoId = extractPhotoIdFromFileName(params.fileName)
   const embeddedVersionNo = extractVersionNoFromFileName(params.fileName)
-  const hasSystemPhotoIdPrefix = Boolean(embeddedPhotoId)
   const normalizedBaseName = normalizeBaseName(params.fileName)
 
   let matchedPhotoId: string | null = null
@@ -241,7 +242,21 @@ export async function analyzeUploadMetadata(params: {
   let reason = 'no matching rule'
   let targetProjectId = params.projectId?.trim() || null
 
-  if (embeddedPhotoId) {
+  const { data: duplicateFileRows, error: duplicateError } = await supabase
+    .from('photo_files')
+    .select('photo_id, version_no, photos!photo_id!inner(project_id)')
+    .is("processing_meta->>bin_id",null)
+    .eq('photos.project_id', targetProjectId)
+    .eq('checksum_sha256', params.checksumSha256)
+    .limit(1)
+  if (duplicateError) throw duplicateError
+
+  if (duplicateFileRows && duplicateFileRows.length > 0) {
+    matchedPhotoId = String(duplicateFileRows[0].photo_id)
+    matchedVersionNo = Number(duplicateFileRows[0].version_no) || null
+    classification = 'duplicate_original'
+    reason = 'exact checksum duplicate'
+  } else if (embeddedPhotoId) {
     const { data: matchedPhoto, error: matchedPhotoError } = await supabase
       .from('photos')
       .select('global_photo_id, project_id')
@@ -250,13 +265,11 @@ export async function analyzeUploadMetadata(params: {
 
     if (matchedPhotoError) throw matchedPhotoError
 
-    if (matchedPhoto) {
+    if (matchedPhoto && (!targetProjectId || matchedPhoto.project_id === targetProjectId)) {
       matchedPhotoId = String(matchedPhoto.global_photo_id)
       targetProjectId = String(matchedPhoto.project_id ?? targetProjectId ?? '')
     }
-  }
 
-  if (hasSystemPhotoIdPrefix) {
     if (matchedPhotoId) {
       const { data: existingVersions, error: existingVersionsError } = await supabase
         .from('photo_files')
@@ -274,48 +287,29 @@ export async function analyzeUploadMetadata(params: {
       reason = 'system photoId prefix found but target photo not found'
     }
   } else {
-    const scopedPhotoIds = targetProjectId ? await getProjectPhotoIds(targetProjectId) : []
-    const duplicateFileRows = scopedPhotoIds.length > 0
-      ? (await supabase
-          .from('photo_files')
-          .select('photo_id, version_no, checksum_sha256')
-          .eq('checksum_sha256', params.checksumSha256)
-          .in('photo_id', scopedPhotoIds)
-          .limit(5)).data
-      : []
+    const candidateOriginalNames = Array.from(new Set([
+      params.fileName,
+      `${normalizedBaseName}${params.fileName.match(/\.[^.]+$/)?.[0] ?? ''}`,
+    ]))
+    const { data: duplicateNameRows, error: nameError } = await supabase
+      .from('photo_files')
+      .select('photo_id, version_no, photos!photo_id!inner(project_id)')
+      .is("processing_meta->>bin_id",null)
+      .eq('photos.project_id', targetProjectId)
+      .in('original_file_name', candidateOriginalNames)
+      .in('branch_type', ['original','raw'])
+      .limit(100)
+    if (nameError) throw nameError
 
-    if (duplicateFileRows && duplicateFileRows.length > 0) {
-      matchedPhotoId = String(duplicateFileRows[0].photo_id)
-      matchedVersionNo = Number(duplicateFileRows[0].version_no) || null
+    if (duplicateNameRows && duplicateNameRows.length > 0) {
+      matchedPhotoId = String(duplicateNameRows[0].photo_id)
+      matchedVersionNo = Number(duplicateNameRows[0].version_no) || null
       classification = 'duplicate_original'
-      reason = 'exact checksum duplicate'
+      reason = 'matched existing original filename'
+      if (duplicateNameRows.length===100 || new Set(duplicateNameRows.map(row=>row.photo_id)).size>1) matchedPhotoId=null
     } else {
-      const candidateOriginalNames = Array.from(new Set([
-        params.fileName,
-        `${normalizedBaseName}${params.fileName.match(/\.[^.]+$/)?.[0] ?? ''}`,
-      ]))
-      const duplicateNameRows = scopedPhotoIds.length > 0
-        ? (await supabase
-            .from('photo_files')
-            .select('photo_id, version_no, original_file_name')
-            .in('original_file_name', candidateOriginalNames)
-            .eq('branch_type', 'original')
-            .in('photo_id', scopedPhotoIds)
-            .limit(5)).data
-        : []
-
-      if (duplicateNameRows && duplicateNameRows.length > 0) {
-        matchedPhotoId = String(duplicateNameRows[0].photo_id)
-        matchedVersionNo = Number(duplicateNameRows[0].version_no) || null
-        classification = 'duplicate_original'
-        reason = 'matched existing original filename'
-      } else if (looksLikeRetouchFile(params.fileName) && matchedPhotoId) {
-        classification = 'retouch_upload'
-        reason = 'retouch hint matched existing photo'
-      } else {
-        classification = 'new_original'
-        reason = 'no system prefix and no duplicate match'
-      }
+      classification = 'new_original'
+      reason = 'no system prefix and no duplicate match'
     }
   }
 
@@ -334,6 +328,7 @@ export async function analyzeUploadMetadata(params: {
 async function getImageMetadata(buffer: Buffer) {
   const metadata = await sharp(buffer).metadata()
   const exifPayload: Record<string, unknown> = {
+    captured_at: cameraDate(buffer),
     format: metadata.format ?? null,
     space: metadata.space ?? null,
     channels: metadata.channels ?? null,
@@ -745,21 +740,19 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     const overwriteOriginal = session.upload_decision === 'overwrite' || session.upload_category === 'overwrite-original'
     const originalBranchType = uploadKind === 'raw' ? BRANCH_TYPE_RAW : BRANCH_TYPE_ORIGINAL
 
-    const scopedPhotoIds = await getProjectPhotoIds(targetProjectId)
-    const duplicateCheckResult = scopedPhotoIds.length > 0
-      ? await supabase
-          .from('photo_files')
-          .select('id, photo_id, version_no, checksum_sha256')
-          .eq('checksum_sha256', checksum)
-          .in('photo_id', scopedPhotoIds)
-          .limit(5)
-      : { data: [], error: null }
+    const duplicateCheckResult = await supabase
+      .from('photo_files')
+      .select('id, photo_id, version_no, checksum_sha256, photos!photo_id!inner(project_id)')
+      .is("processing_meta->>bin_id",null)
+      .eq('photos.project_id', targetProjectId)
+      .eq('checksum_sha256', checksum)
+      .limit(5)
 
     const duplicateFileRows = duplicateCheckResult.data ?? []
     const duplicateCheckError = duplicateCheckResult.error
     if (duplicateCheckError) return rollback(duplicateCheckError.message)
 
-    if (!hasSystemPhotoIdPrefix && duplicateFileRows.length > 0) {
+    if (duplicateFileRows.length > 0) {
       if (overwriteOriginal) {
         targetPhotoId = session.matched_photo_id?.trim() || String(duplicateFileRows[0].photo_id)
       } else {
@@ -772,11 +765,14 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     if (targetPhotoId) {
       const { data: existingVersions, error: existingVersionsError } = await supabase
         .from('photo_files')
-        .select('id, version_no, storage_provider, bucket_name, object_key')
+        .select('id, version_no, storage_provider, bucket_name, object_key, processing_meta')
         .eq('photo_id', targetPhotoId)
 
       if (existingVersionsError) return rollback(existingVersionsError.message)
 
+      if(existingVersions?.some(row=>row.processing_meta?.bin_id) && (overwriteOriginal || existingVersions.every(row=>row.processing_meta?.bin_id))){
+        return rollback("Restore deleted versions before overwriting")
+      }
       const versionNos = Array.from(new Set((existingVersions ?? []).map((row) => Number(row.version_no) || 0).filter(Boolean))).sort((a, b) => a - b)
 
       if (overwriteOriginal && versionNos.length > 0) {
@@ -830,7 +826,7 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
       const originalMeta = await getImageMetadata(originalBuffer)
       originalWidth = originalMeta.width
       originalHeight = originalMeta.height
-      originalExif = originalMeta.exif
+      originalExif = {...originalMeta.exif,capture:await readCapture(originalBuffer)}
     }
 
     const { data: originalFileRow, error: originalFileError } = await supabase
@@ -959,8 +955,9 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
 
     const photoUpdates: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
-      folder_id: session.folder_id || null,
     }
+    // Existing versions retain their album and visibility.
+    if (publishNewUpload(session,targetPhotoId)) photoUpdates.is_published=true
     if (session.upload_source === 'customer_qr') {
       photoUpdates.upload_source = 'customer_qr'
       photoUpdates.customer_public_consent = session.customer_public_consent ?? false
@@ -1001,6 +998,24 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     })
 
     if(session.upload_source!=='customer_qr')enqueueBlink(targetProjectId,createdFileIds.display)
+    if (eligibleNewUpload({
+      source: session.upload_source ?? 'admin',
+      created: createdNewPhoto,
+      placeholder: shouldUsePlaceholderState,
+      version: nextVersionNo,
+      category: session.upload_category,
+    })) {
+      await enqueuePhoto({
+        projectId: targetProjectId,
+        photoId: targetPhotoId,
+        folderId: session.folder_id,
+        originalId: createdFileIds.original,
+        displayId: createdFileIds.display,
+      }).catch(error => {
+        console.error('[photo queue] enqueue failed', error)
+        warnings.push('Could not queue automatic processing')
+      })
+    }
     if (createdNewPhoto) {
       await maybeAutoQueuePhoto({
         projectId: targetProjectId,
