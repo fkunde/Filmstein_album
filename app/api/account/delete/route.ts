@@ -1,4 +1,4 @@
-import { authenticateAdminUser } from '@/lib/auth/adminStore'
+import { authenticateAdminUser, invalidateAdminUserCache } from '@/lib/auth/adminStore'
 import { verifyPassword } from '@/lib/auth/password'
 import { clearAdminSession, getAuthenticatedAdminUser } from '@/lib/auth/session'
 import { getAccountServiceClient } from '@/lib/account/accountAdminClient'
@@ -57,6 +57,11 @@ export async function POST(req: Request) {
   if (!outcome.ok) {
     return Response.json({ success: false, error: outcome.error }, { status: outcome.status })
   }
+
+  // Drop the short-lived admin-user cache entry so existing cookies/Bearer
+  // tokens for the deleted account are rejected immediately (401), not after
+  // the cache TTL.
+  invalidateAdminUserCache(actor.id)
 
   try {
     await clearAdminSession()
