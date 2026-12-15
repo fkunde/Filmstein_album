@@ -1,6 +1,6 @@
--- Local SQL regression for two-phase account deletion request (20261215190000 hardened).
+-- Local SQL regression for two-phase account deletion request (20261215220000 launch).
 -- Run inside a transaction that is rolled back; synthetic rows only.
---   psql "$DB" -v ON_ERROR_STOP=1 -f supabase/tests/20261215190000_account_deletion_request.sql
+--   psql "$DB" -v ON_ERROR_STOP=1 -f supabase/tests/20261215220000_account_deletion_request.sql
 
 begin;
 
@@ -15,6 +15,7 @@ declare
   v_super_remaining integer;
   v_locked timestamptz;
   v_key text;
+  v_result text;
 begin
   -- Synthetic accounts (unique ids/usernames).
   insert into public.admin_users (id, username, password, short_id, role, is_active)
@@ -234,6 +235,37 @@ begin
      or to_regprocedure('public.get_admin_account_deletion_impact(uuid)') is not null then
     raise exception 'old account deletion functions still exist';
   end if;
+
+  -- 12. This deletion migration must NEVER revive the legacy public hash auth RPC
+  --     or expand the public by-id read; the hash-free login RPC must remain callable.
+  if has_function_privilege('anon', 'public.authenticate_admin_user(text, text)', 'execute') then
+    raise exception 'deletion SQL revived anon execute on legacy authenticate_admin_user';
+  end if;
+  if has_function_privilege('authenticated', 'public.authenticate_admin_user(text, text)', 'execute') then
+    raise exception 'deletion SQL revived authenticated execute on legacy authenticate_admin_user';
+  end if;
+  if has_function_privilege('service_role', 'public.authenticate_admin_user(text, text)', 'execute') is not true then
+    raise exception 'service_role execute on legacy authenticate_admin_user was lost';
+  end if;
+  if has_function_privilege('anon', 'public.authenticate_admin_public_profile(text, text)', 'execute') is not true then
+    raise exception 'hash-free authenticate_admin_public_profile is not executable by anon';
+  end if;
+  if has_function_privilege('authenticated', 'public.authenticate_admin_public_profile(text, text)', 'execute') is not false then
+    raise exception 'authenticated can execute authenticate_admin_public_profile directly';
+  end if;
+  v_result := pg_get_function_result(to_regprocedure('public.get_admin_user_by_id(uuid)'));
+  if v_result ilike '%display_name%' or v_result ilike '%password%' then
+    raise exception 'get_admin_user_by_id was expanded: %', v_result;
+  end if;
+
+  -- 13. Display-name guard remains effective once deletion is requested.
+  v_raised := false;
+  begin
+    update public.admin_users set display_name = 'Blocked Display Name' where id = 'bbbbbbbb-0000-4000-8000-000000000003';
+  exception when others then
+    if sqlerrm = 'ACCOUNT_DELETION_REQUESTED' then v_raised := true; else raise; end if;
+  end;
+  if not v_raised then raise exception 'expected ACCOUNT_DELETION_REQUESTED when changing display_name after request'; end if;
 
   raise notice 'account deletion request SQL tests passed (rolled back)';
 end;
