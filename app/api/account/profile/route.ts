@@ -1,5 +1,10 @@
 import { invalidateAdminUserCache } from '@/lib/auth/adminStore'
-import { getAuthenticatedAdminUser } from '@/lib/auth/session'
+import {
+  buildAdminAccessToken,
+  createAdminSession,
+  getAppAccessTokenTtlSeconds,
+  getAuthenticatedAdminUser,
+} from '@/lib/auth/session'
 import { parseAccountProfileUpdate } from '@/lib/account/accountProfile'
 import { supabase } from '@/lib/supabase/server'
 
@@ -68,18 +73,40 @@ export async function PATCH(req: Request) {
       return Response.json({ success: false, error: 'Display name must be between 1 and 80 characters' }, { status: 400 })
     }
 
+    const updatedUser = {
+      id: String(row.id ?? auth.id),
+      shortId: String(row.short_id ?? auth.shortId),
+      username: String(row.username ?? auth.username),
+      displayName: typeof row.display_name === 'string' && row.display_name.trim() ? row.display_name : null,
+      role: row.role === 'super_admin' ? 'super_admin' as const : 'admin' as const,
+    }
     invalidateAdminUserCache(auth.id)
+
+    // Session responses read display_name from the signed session-token snapshot (no
+    // public by-ID profile read), so refresh the token/cookie with the new name.
+    const ttlSeconds = getAppAccessTokenTtlSeconds()
+    const token = buildAdminAccessToken(updatedUser, ttlSeconds)
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString()
+    try {
+      await createAdminSession(updatedUser)
+    } catch {
+      // Bearer-token clients (iOS) use the returned token; no cookie is needed.
+    }
 
     return Response.json({
       success: true,
       data: {
         user: {
-          id: String(row.id ?? auth.id),
-          shortId: String(row.short_id ?? auth.shortId),
-          username: String(row.username ?? auth.username),
-          display_name: typeof row.display_name === 'string' && row.display_name.trim() ? row.display_name : null,
-          role: row.role === 'super_admin' ? 'super_admin' : 'admin',
+          id: updatedUser.id,
+          shortId: updatedUser.shortId,
+          username: updatedUser.username,
+          display_name: updatedUser.displayName,
+          role: updatedUser.role,
         },
+        token,
+        tokenType: 'Bearer',
+        expiresAt,
+        ttlSeconds,
       },
     })
   } catch (error) {

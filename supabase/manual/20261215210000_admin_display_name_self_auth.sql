@@ -1,11 +1,19 @@
--- Standalone independent display name for Snapflare admin accounts.
--- IMPORTANT: This file is display-name ONLY. It does not create, recreate, grant or
--- enable any account-deletion request RPC/table/column, and it does not modify or
--- delete any existing account rows. It can be executed without the deletion-request SQL.
+-- Standalone independent display name for Snapflare admin accounts (self-auth only).
+-- IMPORTANT: display-name ONLY. Does not create/grant/enable any account-deletion
+-- request RPC/table/column, and does not modify or delete existing account rows.
+-- It also does NOT redefine or expand authenticate_admin_user or get_admin_user_by_id.
 --
--- Column is nullable; clients fall back to username when display_name is null.
--- Password verification + failed-attempt throttling happen in the database; no new
--- key or service_role is required. Only the signed-in account's own display_name is updated.
+-- Changes:
+-- 1. admin_users.display_name (nullable, trim/1-80 constraint)
+-- 2. Private rate-limit table/helper for display-name password re-verification
+-- 3. New hash-free credential login RPC authenticate_admin_public_profile(username,password)
+--    returning only public fields (id, short_id, username, display_name, is_active, role)
+-- 4. Narrow existing authenticate_admin_user: revoke anon/authenticated execute so the
+--    password hash is no longer returned to API clients (service_role grant preserved;
+--    the new app login uses authenticate_admin_public_profile).
+-- 5. Secure update_own_admin_display_name(username,password,display_name): DB verifies
+--    the account's own current password with throttling; updates ONLY display_name.
+-- No new keys; no service_role requirement.
 
 alter table public.admin_users
   add column if not exists display_name text;
@@ -30,8 +38,6 @@ begin
 end;
 $$;
 
--- Private failed-attempt bookkeeping for display-name password re-verification.
--- Table is not readable/writable by anon/authenticated; keys are hashed usernames.
 create table if not exists public.admin_display_name_auth_attempts (
   username_key text primary key,
   failed_count integer not null default 0,
@@ -94,17 +100,19 @@ $fn$;
 
 revoke all on function public.record_admin_display_name_auth_failure(text, timestamptz) from public, anon, authenticated;
 
--- Re-expose authentication / lookup RPCs with display_name. Drop first because the
--- return table shape changes (CREATE OR REPLACE cannot alter return type).
-drop function if exists public.authenticate_admin_user(text, text);
-
-create function public.authenticate_admin_user(input_username text, input_password text)
+-- Hash-free login credential check for the web/app login routes. It only returns the
+-- account's public profile after verifying the current password; it never returns
+-- password/password_hash and never accepts a caller-supplied user id.
+drop function if exists public.authenticate_admin_public_profile(text, text);
+create function public.authenticate_admin_public_profile(
+  input_username text,
+  input_password text
+)
 returns table (
   id uuid,
   short_id text,
   username text,
   display_name text,
-  password text,
   is_active boolean,
   role text
 )
@@ -117,7 +125,6 @@ as $$
     au.short_id,
     au.username,
     au.display_name,
-    au.password,
     au.is_active,
     au.role
   from public.admin_users au
@@ -127,42 +134,13 @@ as $$
   limit 1;
 $$;
 
-revoke all on function public.authenticate_admin_user(text, text) from public;
-grant execute on function public.authenticate_admin_user(text, text) to anon, authenticated, service_role;
+revoke all on function public.authenticate_admin_public_profile(text, text) from public, anon, authenticated;
+grant execute on function public.authenticate_admin_public_profile(text, text) to anon, service_role;
 
-drop function if exists public.get_admin_user_by_id(uuid);
+-- Stop exposing the password hash through the legacy auth RPC. Do not redefine it;
+-- only remove client-role execute. service_role grant is preserved for server-only use.
+revoke all on function public.authenticate_admin_user(text, text) from public, anon, authenticated;
 
-create function public.get_admin_user_by_id(input_id uuid)
-returns table (
-  id uuid,
-  short_id text,
-  username text,
-  display_name text,
-  is_active boolean,
-  role text
-)
-language sql
-security definer
-set search_path = public
-as $$
-  select
-    au.id,
-    au.short_id,
-    au.username,
-    au.display_name,
-    au.is_active,
-    au.role
-  from public.admin_users au
-  where au.id = input_id
-  limit 1;
-$$;
-
-revoke all on function public.get_admin_user_by_id(uuid) from public;
-grant execute on function public.get_admin_user_by_id(uuid) to anon, authenticated, service_role;
-
--- Drop any earlier caller-ID-trusting variant; create the owner-verified version.
--- It requires the account's own username + current password, verified in the database,
--- with DB-side throttling (8 failures / 15 min -> 15 min lock). It updates ONLY display_name.
 drop function if exists public.update_own_admin_display_name(uuid, text);
 drop function if exists public.update_own_admin_display_name(text, text, text);
 
@@ -231,8 +209,6 @@ begin
     limit 1
     for update;
 
-  -- Unknown username, wrong password, inactive/banned/deactivated account all get the
-  -- same generic outcome and increment the failure counter.
   if v_user.id is null
      or v_user.password is null
      or v_user.password <> md5(input_password)
@@ -267,3 +243,8 @@ $fn$;
 
 revoke all on function public.update_own_admin_display_name(text, text, text) from public, anon, authenticated;
 grant execute on function public.update_own_admin_display_name(text, text, text) to anon, service_role;
+
+-- Align migration history after manual execution (optional, run in SQL editor).
+insert into supabase_migrations.schema_migrations (version, name, statements)
+values ('20261215210000', 'admin_display_name_self_auth', array[]::text[])
+on conflict (version) do update set name = excluded.name;

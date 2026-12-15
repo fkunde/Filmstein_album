@@ -48,7 +48,9 @@ export async function POST(req: Request) {
     }
 
     const adminUser = await authenticateAdminUser(username, password)
-    const passwordMatches = adminUser?.password ? await verifyPassword(password, adminUser.password) : false
+    // New hash-free RPC only returns a row after verifying the password in the DB;
+    // legacy fallback still returns a hash we verify here.
+    const passwordMatches = adminUser?.password ? await verifyPassword(password, adminUser.password) : true
 
     if (!adminUser || adminUser.is_active !== true || !passwordMatches) {
       return Response.json({ success: false, error: 'Invalid username or password' }, { status: 401 })

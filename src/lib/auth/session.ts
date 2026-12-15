@@ -50,6 +50,7 @@ export function buildAdminAccessToken(user: AuthenticatedAdminUser, ttlSeconds =
     sub: user.id,
     usr: user.username,
     exp: Math.floor(Date.now() / 1000) + Math.max(60, Math.floor(ttlSeconds)),
+    dn: user.displayName ?? null,
   }
 
   return createSessionToken(payload, getSessionSecret())
@@ -106,11 +107,12 @@ async function resolveAdminUser(payload: SessionTokenPayload): Promise<Authentic
     return null
   }
 
+  const tokenDisplayName = typeof payload.dn === 'string' && payload.dn.trim() ? payload.dn : null
   return {
     id: adminUser.id,
     shortId: adminUser.short_id,
     username: typeof adminUser.username === 'string' ? adminUser.username : payload.usr,
-    displayName: adminUser.display_name,
+    displayName: tokenDisplayName,
     role: adminUser.role,
   }
 }

@@ -4,6 +4,9 @@ export type SessionTokenPayload = {
   sub: string
   usr: string
   exp: number
+  // Optional display-name snapshot signed into the session token. It is not an
+  // authorization claim; it lets session responses avoid public by-ID profile reads.
+  dn?: string | null
 }
 
 function encodeBase64Url(value: string) {

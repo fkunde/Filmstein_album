@@ -99,6 +99,15 @@ function normalizeInviteCode(row: Record<string, unknown>): AdminInviteCodeRecor
   }
 }
 
+function isMissingRpcError(error: unknown): boolean {
+  const candidate = error as { code?: unknown; message?: unknown } | null
+  const code = typeof candidate?.code === 'string' ? candidate.code : ''
+  const message = typeof candidate?.message === 'string' ? candidate.message : String(error ?? '')
+  return code === 'PGRST202' || code === '42883'
+    || message.includes('Could not find the function')
+    || message.includes('does not exist')
+}
+
 export async function authenticateAdminUser(username: string, password: string) {
   const normalizedUsername = username.trim().toLowerCase()
 
@@ -111,6 +120,20 @@ export async function authenticateAdminUser(username: string, password: string) 
 
     if (error) throw error
     return data ? normalizeDbUser(data as Record<string, unknown>) : null
+  }
+
+  // Prefer the hash-free credential RPC. Fall back to the legacy authenticate_admin_user
+  // only until the display-name SQL is applied to the database.
+  const publicProfileResult = await supabase.rpc('authenticate_admin_public_profile', {
+    input_username: normalizedUsername,
+    input_password: password,
+  })
+  if (!publicProfileResult.error) {
+    const row = Array.isArray(publicProfileResult.data) ? publicProfileResult.data[0] : publicProfileResult.data
+    return row ? normalizeDbUser(row as Record<string, unknown>) : null
+  }
+  if (!isMissingRpcError(publicProfileResult.error)) {
+    throw publicProfileResult.error
   }
 
   const { data, error } = await supabase.rpc('authenticate_admin_user', {
