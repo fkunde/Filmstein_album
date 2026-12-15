@@ -1,9 +1,9 @@
 import { invalidateAdminUserCache } from '@/lib/auth/adminStore'
 import { getAuthenticatedAdminUser } from '@/lib/auth/session'
-import { validateDisplayNameInput } from '@/lib/account/accountProfile'
+import { parseAccountProfileUpdate } from '@/lib/account/accountProfile'
 import { supabase } from '@/lib/supabase/server'
 
-function mapProfileError(error: unknown): { status: 400 | 401 | 500 | 503; error: string } {
+function mapProfileError(error: unknown): { status: 403 | 500 | 503; error: string } {
   let message = ''
   if (error instanceof Error) {
     message = error.message
@@ -13,16 +13,17 @@ function mapProfileError(error: unknown): { status: 400 | 401 | 500 | 503; error
     message = String(error ?? '')
   }
   if (message.includes('INVALID_DISPLAY_NAME')) {
-    return { status: 400, error: 'Display name must be between 1 and 80 characters' }
+    return { status: 403, error: 'Invalid password' }
   }
-  if (message.includes('ACCOUNT_UNAVAILABLE')) {
-    return { status: 401, error: 'Unauthorized' }
+  if (message.includes('INVALID_CREDENTIALS')) {
+    return { status: 403, error: 'Invalid password' }
   }
   if (
     message.includes('PGRST202')
     || message.includes('42883')
     || message.includes('Could not find the function')
     || message.includes('does not exist')
+    || message.includes('ACCOUNT_PROFILE_RPC_OUTDATED')
   ) {
     return { status: 503, error: 'Profile update is not available on this server' }
   }
@@ -36,16 +37,18 @@ export async function PATCH(req: Request) {
   }
 
   const body = await req.json().catch(() => null)
-  const parsed = validateDisplayNameInput(body)
+  const parsed = parseAccountProfileUpdate(body)
   if (!parsed.ok) {
     return Response.json({ success: false, error: parsed.error }, { status: parsed.status })
   }
 
   try {
-    // Only update the signed-in account: auth.id comes from the verified session, never
-    // from the request body. username/short_id/password/role are never touched.
+    // The database RPC verifies the account's own username + current password (with
+    // DB-side failed-attempt throttling) and updates only display_name. No target id is
+    // sent; auth.username comes from the verified session, never from the request body.
     const { data, error } = await supabase.rpc('update_own_admin_display_name', {
-      input_admin_user_id: auth.id,
+      input_username: auth.username,
+      input_password: parsed.password,
       input_display_name: parsed.displayName,
     })
     if (error) {
@@ -54,7 +57,15 @@ export async function PATCH(req: Request) {
     }
     const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null
     if (!row) {
-      return Response.json({ success: false, error: 'Unauthorized' }, { status: 401 })
+      throw new Error('ACCOUNT_PROFILE_RPC_OUTDATED')
+    }
+    const outcome = typeof row.outcome === 'string' ? row.outcome : ''
+    if (!outcome) throw new Error('ACCOUNT_PROFILE_RPC_OUTDATED')
+    if (outcome === 'invalid_credentials') {
+      return Response.json({ success: false, error: 'Invalid password' }, { status: 403 })
+    }
+    if (outcome !== 'ok') {
+      return Response.json({ success: false, error: 'Display name must be between 1 and 80 characters' }, { status: 400 })
     }
 
     invalidateAdminUserCache(auth.id)
@@ -71,7 +82,8 @@ export async function PATCH(req: Request) {
         },
       },
     })
-  } catch {
-    return Response.json({ success: false, error: 'Server error' }, { status: 500 })
+  } catch (error) {
+    const mapped = mapProfileError(error)
+    return Response.json({ success: false, error: mapped.error }, { status: mapped.status })
   }
 }

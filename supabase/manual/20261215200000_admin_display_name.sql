@@ -126,11 +126,18 @@ grant execute on function public.get_admin_user_by_id(uuid) to anon, authenticat
 -- Update only the signed-in account's display_name. The Next route passes the admin id
 -- from the verified Bearer/cookie session; this function never changes username,
 -- short_id, password/password_hash, role, is_active or deletion-request fields.
-create or replace function public.update_own_admin_display_name(
-  input_admin_user_id uuid,
+-- Drop the earlier caller-ID-trusting variant; the replacement below requires the
+-- account's own username + current password, verified in the database with the same
+-- DB-side throttling used by the deletion request RPC.
+drop function if exists public.update_own_admin_display_name(uuid, text);
+
+create function public.update_own_admin_display_name(
+  input_username text,
+  input_password text,
   input_display_name text
 )
 returns table (
+  outcome text,
   id uuid,
   short_id text,
   username text,
@@ -144,37 +151,91 @@ set search_path = public
 as $fn$
 #variable_conflict use_column
 declare
+  v_user public.admin_users%rowtype;
+  v_attempt public.account_deletion_auth_attempts%rowtype;
+  v_updated public.admin_users%rowtype;
+  v_key text;
   v_name text := btrim(coalesce(input_display_name, ''));
+  v_now timestamptz := now();
 begin
-  if input_admin_user_id is null then
-    raise exception 'ACCOUNT_UNAVAILABLE';
-  end if;
   if char_length(v_name) < 1 or char_length(v_name) > 80 then
-    raise exception 'INVALID_DISPLAY_NAME';
+    return query
+      select 'invalid_display_name'::text, null::uuid, null::text, null::text, null::text,
+             null::boolean, null::text;
+    return;
   end if;
 
-  return query
+  if coalesce(btrim(input_username), '') = '' or coalesce(input_password, '') = '' then
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::text, null::text,
+             null::boolean, null::text;
+    return;
+  end if;
+
+  -- Same DB-side failed-attempt throttling as the deletion-request RPC, under a
+  -- separate purpose prefix so profile attempts and deletion attempts do not share a
+  -- lock counter. Key is a hash of the normalized username (no clear username stored).
+  v_key := md5('snapflare:profile-update:' || lower(btrim(input_username)));
+  perform pg_advisory_xact_lock(hashtext(v_key));
+
+  select *
+    into v_attempt
+    from public.account_deletion_auth_attempts a
+    where a.username_key = v_key;
+
+  if v_attempt.username_key is not null
+     and v_attempt.locked_until is not null
+     and v_attempt.locked_until > v_now then
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::text, null::text,
+             null::boolean, null::text;
+    return;
+  end if;
+
+  select *
+    into v_user
+    from public.admin_users au
+    where lower(au.username) = lower(btrim(input_username))
+    limit 1
+    for update;
+
+  -- Unknown username, wrong password, inactive/banned account and deletion-requested
+  -- account all get the same generic outcome and increment the failure counter.
+  if v_user.id is null
+     or v_user.password is null
+     or v_user.password <> md5(input_password)
+     or v_user.is_active is not true
+     or v_user.deletion_requested_at is not null then
+    perform public.record_account_deletion_auth_failure(v_key, v_now);
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::text, null::text,
+             null::boolean, null::text;
+    return;
+  end if;
+
   update public.admin_users au
     set display_name = v_name
-    where au.id = input_admin_user_id
-      and au.is_active is true
-      and au.deletion_requested_at is null
-    returning
-      au.id,
-      au.short_id,
-      au.username,
-      au.display_name,
-      au.is_active,
-      au.role;
+    where au.id = v_user.id
+    returning au.* into v_updated;
 
-  if not found then
-    raise exception 'ACCOUNT_UNAVAILABLE';
+  if v_updated.id is null then
+    perform public.record_account_deletion_auth_failure(v_key, v_now);
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::text, null::text,
+             null::boolean, null::text;
+    return;
   end if;
+
+  delete from public.account_deletion_auth_attempts a where a.username_key = v_key;
+
+  return query
+    select 'ok'::text, v_updated.id, v_updated.short_id, v_updated.username,
+           v_updated.display_name, v_updated.is_active, v_updated.role;
 end;
 $fn$;
 
-revoke all on function public.update_own_admin_display_name(uuid, text) from public, anon, authenticated;
-grant execute on function public.update_own_admin_display_name(uuid, text) to anon, service_role;
+revoke all on function public.update_own_admin_display_name(text, text, text) from public, anon, authenticated;
+grant execute on function public.update_own_admin_display_name(text, text, text) to anon, service_role;
 
 -- Align migration history after manual execution (optional, run in SQL editor).
 insert into supabase_migrations.schema_migrations (version, name, statements)
