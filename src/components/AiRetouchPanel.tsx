@@ -7,6 +7,15 @@ import { DEFAULT_AI_RETOUCH_CONFIG, uploadActions } from "@/lib/aiRetouchConfig"
 import type { Photo, ProjectAiRetouchConfig } from "@/data/mockData";
 
 type Stats = { total: number; retouched: number; pending: number };
+type RunProgress = {
+  id: string;
+  total: number;
+  remaining: number;
+  skipped: number;
+  failed: number;
+  cull: boolean;
+  retouch: boolean;
+};
 type Mode = "both" | "screen" | "edit";
 const strengths = [
   { label: "Natural", intensity: 0.75, skin: 0.4 },
@@ -62,6 +71,7 @@ export default function AiRetouchPanel({
   const [online, setOnline] = useState(false);
   const pendingCount = useRef(0);
   const [stats, setStats] = useState<Stats | null>(null);
+  const [runs, setRuns] = useState<RunProgress[]>([]);
   const [config, setConfig] = useState(DEFAULT_AI_RETOUCH_CONFIG);
   const [manual, setManual] = useState<Mode | null>(null);
   const [error, setError] = useState("");
@@ -71,18 +81,22 @@ export default function AiRetouchPanel({
   const uploaded = photos.filter((p) => !p.isPlaceholder && !p.processingState).length;
   const { retouch, cull } = uploadActions(config);
   const mode = manual ?? (cull ? (retouch ? "both" : "screen") : "edit");
-  const limit = mode === "edit" ? 30 : 40;
   const intensity = config.intensity < 0.9 ? 0.75 : config.intensity >= 1.2 ? 1.35 : 1;
 
   const read = useCallback(
-    async (signal?: AbortSignal) => {
-      const res = await fetch(endpoint, { cache: "no-store", signal });
+    async (signal: AbortSignal, progressOnly = false) => {
+      const res = await fetch(progressOnly ? endpoint + "?progress=1" : endpoint, { cache: "no-store", signal });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(tr("Unable to load settings."));
       if (signal?.aborted) return;
       setOnline(data.serviceHealth?.online === true);
-      setStats(data.stats);
-      setConfig(data.config);
+      setRuns(data.runs ?? []);
+      if (progressOnly) {
+        setStats(prev => prev ? { ...prev, pending: data.stats.pending } : prev);
+      } else {
+        setStats(data.stats);
+        setConfig(data.config);
+      }
       return { pending: Number(data.stats.pending), online: data.serviceHealth?.online === true };
     },
     [endpoint, tr],
@@ -92,13 +106,18 @@ export default function AiRetouchPanel({
     if (!open || busy) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    async function sync() {
+    async function sync(progressOnly = false) {
       try {
-        const latest = await read(controller.signal);
+        const latest = await read(controller.signal, progressOnly);
         if (!latest) return;
-        if (latest.pending < pendingCount.current) void onRefresh();
+        if (latest.pending < pendingCount.current && !latest.pending) {
+          void onRefresh();
+          if (progressOnly) await read(controller.signal);
+        }
+        if (controller.signal.aborted) return;
         pendingCount.current = latest.pending;
-        if (latest.pending || !latest.online) timer = setTimeout(sync, 6000);
+        if (latest.pending || !latest.online)
+          timer = setTimeout(() => void sync(true), latest.online ? 3000 : 10000);
       } catch {
         if (!controller.signal.aborted) {
           setError(tr("Unable to load settings."));
@@ -139,18 +158,13 @@ export default function AiRetouchPanel({
         setNotice(tr("Saved"));
         return;
       }
-      const result = data.summary;
-      const failed = (result?.errors ?? data.errors ?? []).length;
-      if (failed) setError(tr("Failed") + " " + failed);
-      if (result) {
-        setNotice(
-          [
-            tr("Screened") + " " + result.total,
-            tr("Hidden") + " " + (result.culledBlink + result.culledBlur + result.culledDuplicate),
-            tr("Photos retouched") + " " + result.retouchedWinners,
-          ].join(" · "),
-        );
-      } else if (action === "restore_culled") setNotice(tr("Published again"));
+      if (typeof data.queued === "number") {
+        pendingCount.current += data.queued;
+        if (!data.queued) setNotice(tr("No new photos to queue."));
+        else if (data.ignored) setNotice(tr("Skipped {count} photos").replace("{count}", String(data.ignored)));
+        return;
+      }
+      if (action === "restore_culled") setNotice(tr("Published again"));
       else if (action === "revert_photos") setNotice(tr("Restored") + " " + data.revertedCount);
       else setNotice(tr("Photos retouched") + " " + data.processed);
       await onRefresh();
@@ -237,9 +251,34 @@ export default function AiRetouchPanel({
                 </span>
                 <span role="status">{busy ? tr("Working…") : notice}</span>
               </div>
+              {runs.map(run => {
+                const processed = run.total - run.remaining;
+                const label = run.cull ? (run.retouch ? "Cull, then retouch" : "Cull only") : "Retouch only";
+                return (
+                  <section key={run.id} className="mt-4 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium">{tr(label)}</span>
+                      <span role="status" className="tabular-nums text-muted-foreground">
+                        {run.remaining ? (online ? tr("Working…") : tr("Queued")) : tr("Batch finished")}
+                        {" "}{processed} / {run.total}
+                      </span>
+                    </div>
+                    {run.remaining > 0 && (
+                      <progress className="block h-1.5 w-full accent-primary" aria-label={tr(label)}
+                        value={processed} max={run.total} />
+                    )}
+                    {(run.skipped > 0 || run.failed > 0) && (
+                      <p className="flex gap-3 text-muted-foreground">
+                        {run.skipped > 0 && <span>{tr("Skipped {count} photos").replace("{count}", String(run.skipped))}</span>}
+                        {run.failed > 0 && <span className="text-destructive">{tr("Failed")} {run.failed}</span>}
+                      </p>
+                    )}
+                  </section>
+                );
+              })}
               {!online && (
                 <p className="pt-3 text-xs leading-5 text-muted-foreground">
-                  {tr("Service offline. Queued uploads will resume automatically.")}
+                  {tr("Service offline. Queued photos will resume automatically.")}
                 </p>
               )}
               {hidden ? (
@@ -354,7 +393,7 @@ export default function AiRetouchPanel({
                           : tr("Unprocessed photos")}
                       </h3>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        {tr("Up to {count} per batch").replace("{count}", String(limit))}
+                        {tr("Processing continues after you close this page.")}
                       </p>
                     </div>
                     <select
@@ -388,16 +427,16 @@ export default function AiRetouchPanel({
                     </button>
                     <button
                       type="button"
-                      disabled={!online}
                       className="rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-40"
                       onClick={() =>
                         void submit(mode === "edit" ? "retouch_photos" : "cull_and_retouch", {
+                          background: true,
                           autoRetouchWinners: mode === "both",
-                          ...(selectedIds.length ? { photoIds: selectedIds.slice(0, limit) } : {}),
+                          ...(selectedIds.length ? { photoIds: selectedIds } : {}),
                         })
                       }
                     >
-                      {tr("Process now")}
+                      {tr(online ? "Process now" : "Add to queue")}
                     </button>
                   </div>
                 </fieldset>

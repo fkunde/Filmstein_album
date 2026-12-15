@@ -236,3 +236,10 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
   - 更新 [.gitignore](file:///Users/yuki/filmstein_album/.gitignore)（隔离 `/Preset_Collaction/` 与 `/supabase/.temp/`）与 [next.config.ts](file:///Users/yuki/filmstein_album/next.config.ts)（`outputFileTracingExcludes` 排除 `ai-lab` 与 `storage`）；
   - 修复历史遗留的 Next.js 16 路由导出校验报错（移除 [app/api/internal/ftp-ingest-sync/route.ts](file:///Users/yuki/filmstein_album/app/api/internal/ftp-ingest-sync/route.ts) 中未被引用的 `export`）；
   - 全量验证通过：`npx tsc --noEmit` 0 报错、`npm test` 46/46、`npx next build --webpack` 37/37 路由全过、Python E2E `test_service.py` 6/6，隐私文件防泄漏审计清零，按用户确认推送 `origin/main` 触发线上自动部署。
+
+### 2026-12-15 工作台手动批量修图与筛选
+
+- 去掉手动修图 30 张、筛选 40 张的单次上限。提交全部选片或项目待处理照片后，服务端分批处理，单张大图预览仍同步返回。
+- 手动批次记录提交时的参数、文件版本和任务进度，与自动上传共用单实例队列。进度保存在 `storage/photo-jobs`，依赖常驻 Node 进程与持久化磁盘。服务离线时等待恢复，其他处理错误最多重试三次。
+- 工作台中、英、德三语面板显示已处理数量与跳过、失败计数。接口说明见 `docs/ios-ai-retouch-api.md`。
+- 按用户要求，本次未运行验证。

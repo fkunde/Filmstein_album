@@ -1,9 +1,8 @@
-import { pendingPhotoIds } from '@/lib/automaticRetouch'
+import { enqueueManual, pendingPhotoIds, photoQueueStatus } from '@/lib/automaticRetouch'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import {
   checkRetouchServiceHealth,
-  cullAndRetouchProjectPhotos,
   extractProjectAiRetouchConfig,
   retouchSinglePhoto,
   revertPhotoAiRetouch,
@@ -43,7 +42,7 @@ async function photoStats(projectId: string) {
   }
 }
 
-export async function GET(_req: Request, context: RouteContext) {
+export async function GET(req: Request, context: RouteContext) {
   const auth = await requireAdminApiAuth()
   if (auth instanceof Response) return auth
 
@@ -54,14 +53,15 @@ export async function GET(_req: Request, context: RouteContext) {
     if (!permission.canAccessProject)
       return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
 
-    const [serviceHealth, pending, stats] = await Promise.all([
+    const progressOnly = new URL(req.url).searchParams.get('progress') === '1'
+    const [serviceHealth, queue, stats] = await Promise.all([
       checkRetouchServiceHealth(),
-      pendingPhotoIds(id),
-      photoStats(id),
+      photoQueueStatus(id),
+      progressOnly ? null : photoStats(id),
     ])
     const config = extractProjectAiRetouchConfig(permission.projectRow?.visual_settings)
     return Response.json(
-      { success: true, serviceHealth, config, stats: { ...stats, pending: pending.size } },
+      { success: true, serviceHealth, config, stats: { ...stats, pending: queue.pending }, runs: queue.runs },
       { headers: { 'Cache-Control': 'private, no-store' } },
     )
   } catch (err) {
@@ -128,14 +128,38 @@ export async function POST(req: Request, context: RouteContext) {
       return Response.json({ success: true, photoId })
     }
 
-    const pending = await pendingPhotoIds(id)
-    if (Array.isArray(body.photoIds) && body.photoIds.some((pid) => pending.has(pid))) {
-      return Response.json({ success: false, error: 'Photos are already queued.' }, { status: 409 })
+    if (action !== 'retouch_photos' && action !== 'cull_and_retouch' && action !== 'revert_photos')
+      return Response.json({ success: false, error: 'Unsupported action' }, { status: 400 })
+
+    // Omitting photoIds explicitly targets the album. An empty or malformed
+    // selection must never turn into a request to process every photo.
+    const ids = body.photoIds
+    if (ids !== undefined && (!Array.isArray(ids) || !ids.length ||
+        ids.some(pid => typeof pid !== 'string' || !pid.trim()))) {
+      return Response.json({ success: false, error: 'Invalid photoIds' }, { status: 400 })
     }
+    const requestedIds = Array.isArray(ids) ? [...new Set<string>(ids)] : undefined
+    const screening = action === 'cull_and_retouch'
+    const effectiveConfig = body.config
+      ? extractProjectAiRetouchConfig({ ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) } })
+      : currentConfig
+
+    if (screening || (action === 'retouch_photos' && (body.background === true || requestedIds?.length !== 1))) {
+      const result = await enqueueManual({
+        projectId: id,
+        config: effectiveConfig,
+        cull: screening,
+        retouch: !screening || body.autoRetouchWinners !== false,
+        forceRetouch: body.forceRetouch === true,
+      }, requestedIds)
+      return Response.json({ success: true, ...result }, { status: result.queued ? 202 : 200 })
+    }
+
+    const pending = await pendingPhotoIds(id)
+    if (requestedIds?.some(pid => pending.has(pid)))
+      return Response.json({ success: false, error: 'Photos are already queued.' }, { status: 409 })
     if (action === 'revert_photos') {
-      const photoIds = Array.isArray(body.photoIds)
-        ? body.photoIds.filter((v): v is string => typeof v === 'string' && v.length > 0)
-        : []
+      const photoIds = requestedIds ?? []
       if (photoIds.length === 0)
         return Response.json({ success: false, error: 'No photoIds provided' }, { status: 400 })
       const results = []
@@ -149,10 +173,6 @@ export async function POST(req: Request, context: RouteContext) {
       })
     }
 
-    const effectiveConfig = body.config
-      ? extractProjectAiRetouchConfig({ ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) } })
-      : currentConfig
-
     const health = await checkRetouchServiceHealth()
     if (!health.online) {
       return Response.json(
@@ -165,74 +185,13 @@ export async function POST(req: Request, context: RouteContext) {
       )
     }
 
-    const requestedIds = Array.isArray(body.photoIds)
-      ? [...new Set(body.photoIds.filter((v): v is string => typeof v === 'string' && v.length > 0))]
-      : []
-    const screening = action === 'cull_and_retouch'
-    const limit = screening ? 40 : 30
-    const targetIds = requestedIds.slice(0, limit)
-    if (!Array.isArray(body.photoIds) && (screening || action === 'retouch_photos')) {
-      // Keep looking past queued and hidden items, including in albums larger than one API page.
-      const pageSize = 100
-      for (let offset = 0; targetIds.length < limit; offset += pageSize) {
-        const { data, error } = await supabase
-          .from('photos')
-          .select('global_photo_id,decision:metadata->ai_cull->>status')
-          .eq('project_id', id)
-          .is('metadata->>bin_id', null)
-          .not('original_file_id', 'is', null)
-          .or('upload_source.is.null,upload_source.neq.customer_qr')
-          .is(screening ? 'metadata->ai_cull->>status' : 'metadata->ai_retouch->>engine_version', null)
-          .order('updated_at')
-          .order('global_photo_id')
-          .range(offset, offset + pageSize - 1)
-        if (error) throw error
-        for (const row of data) {
-          if (pending.has(row.global_photo_id) || row.decision?.startsWith('CULLED_')) continue
-          targetIds.push(row.global_photo_id)
-          if (targetIds.length === limit) break
-        }
-        if (data.length < pageSize) break
-      }
-    }
-
-    if (action === 'retouch_photos') {
-      const results = []
-      const errors: Array<{ photoId: string; error: string }> = []
-      for (const pid of targetIds.slice(0, 30)) {
-        try {
-          results.push(
-            await retouchSinglePhoto({
-              projectId: id,
-              photoId: pid,
-              config: effectiveConfig,
-              sessionId: `project-${id}`,
-            }),
-          )
-        } catch (err) {
-          errors.push({ photoId: pid, error: err instanceof Error ? err.message : 'Retouch failed' })
-        }
-      }
-      return Response.json({
-        success: true,
-        processed: results.length,
-        results,
-        errors,
-      })
-    }
-
-    if (action === 'cull_and_retouch') {
-      const summary = await cullAndRetouchProjectPhotos({
-        projectId: id,
-        photoIds: targetIds.slice(0, 40),
-        config: effectiveConfig,
-        autoRetouchWinners: body.autoRetouchWinners !== false,
-        forceRetouch: body.forceRetouch === true,
-      })
-      return Response.json({ success: true, summary })
-    }
-
-    return Response.json({ success: false, error: `Unsupported action: ${action}` }, { status: 400 })
+    // Single-photo previews still wait for the edited image.
+    const result = await retouchSinglePhoto({
+      projectId: id,
+      photoId: requestedIds![0],
+      config: effectiveConfig,
+    })
+    return Response.json({ success: true, processed: 1, results: [result], errors: [] })
   } catch (err) {
     return Response.json(
       { success: false, error: err instanceof Error ? err.message : 'Server error' },

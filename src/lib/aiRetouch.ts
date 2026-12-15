@@ -237,6 +237,7 @@ export async function retouchSinglePhoto(params: {
   photoId: string
   config: ProjectAiRetouchConfig
   sessionId?: string
+  runId?: string
   expectedFile?: UploadFiles
 }): Promise<{
   photoId: string
@@ -425,6 +426,7 @@ export async function retouchSinglePhoto(params: {
   const nextMeta = {
     ...existingMeta,
     ai_retouch: {
+      ...(params.runId ? { run_id: params.runId } : {}),
       engine_version: payload.engine_version || 'v5.0',
       preset: params.config.preset,
       intensity: params.config.intensity,
@@ -543,6 +545,7 @@ export async function cullAndRetouchProjectPhotos(params: {
   config: ProjectAiRetouchConfig
   autoRetouchWinners: boolean
   forceRetouch?: boolean
+  runId?: string
   expectedFiles?: ReadonlyMap<string, UploadFiles>
 }): Promise<{
   total: number
@@ -713,6 +716,7 @@ export async function cullAndRetouchProjectPhotos(params: {
     const nextMeta = {
       ...p.metadata,
       ai_cull: {
+        ...(params.runId ? { run_id: params.runId } : {}),
         status: dec.status,
         reason: dec.reason,
         burst_id: dec.burst_id,
@@ -732,7 +736,7 @@ export async function cullAndRetouchProjectPhotos(params: {
         metadata: nextMeta,
         ...(!isSelected
           ? { is_published: false }
-          : !expectedFile && autoPublish
+          : (!expectedFile || params.runId) && autoPublish
             ? { is_published: true }
             : {}),
         updated_at: new Date().toISOString(),
@@ -759,6 +763,7 @@ export async function cullAndRetouchProjectPhotos(params: {
           await retouchSinglePhoto({
             projectId: params.projectId,
             photoId: dec.photo_id,
+            runId: params.runId,
             expectedFile,
             config: params.config,
             sessionId: `project-${params.projectId}`,

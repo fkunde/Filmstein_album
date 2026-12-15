@@ -96,9 +96,14 @@ Content-Type: application/json
   "autoRetouchWinners": true
 }
 ```
-> 注：`photoIds` 可省略（默认自动处理该项目最多 40 张照片）。
+省略 `photoIds` 时，后台会分批处理项目内所有尚未筛选的有效照片。传入非空数组可指定选片范围。空数组会返回 400，避免意外处理整个项目。
+
+批量任务保存后返回 HTTP 202，响应包含 `runId`、本次加入队列的 `queued` 和跳过的 `ignored` 数量。没有可新增的照片时返回 HTTP 200、`queued: 0` 和 `runId: null`。处理服务离线时也能提交，恢复后自动继续。
+
+通过 `GET /api/projects/{projectId}/ai-retouch?progress=1` 读取 `runs`。按 `id` 匹配提交时的 `runId`，用 `total - remaining` 显示进度。`remaining` 为零表示本批已结束，成功数为 `total - skipped - failed`。接口保留进行中的批次和最近一次完成结果。读取项目完整统计时省略 `progress=1`。
 
 #### 2.4 单张 / 批量 AI 精修（不剔图）
+只传一个 ID 默认同步返回修图结果。多张照片、未指定 ID 的项目待处理照片，或显式传入 `"background": true` 的修图请求均使用 2.3 的后台队列。手动任务使用提交时的修图设置，不受新上传照片自动处理开关影响。
 ```json
 {
   "action": "retouch_photos",
