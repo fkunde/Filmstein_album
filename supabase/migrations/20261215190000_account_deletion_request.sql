@@ -69,7 +69,8 @@ begin
        or NEW.password_hash is distinct from OLD.password_hash
        or NEW.role is distinct from OLD.role
        or NEW.username is distinct from OLD.username
-       or NEW.short_id is distinct from OLD.short_id then
+       or NEW.short_id is distinct from OLD.short_id
+       or (to_jsonb(NEW)->>'display_name') is distinct from (to_jsonb(OLD)->>'display_name') then
       raise exception 'ACCOUNT_DELETION_REQUESTED';
     end if;
   end if;

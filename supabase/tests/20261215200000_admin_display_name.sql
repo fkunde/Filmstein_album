@@ -1,10 +1,9 @@
--- Local SQL regression for display_name (20261215200000 secure version). Rolled back; synthetic only.
+-- Local SQL regression for standalone display_name (20261215200000). Rolled back; synthetic only.
 begin;
 
 do $$
 declare
   v_row record;
-  v_raised boolean;
   v_before record;
   v_key text;
   v_attempts integer;
@@ -18,12 +17,12 @@ begin
   v_key := md5('snapflare:profile-update:' || lower('__dn_test_user'));
 
   -- 1. Wrong password -> generic invalid_credentials outcome; failure counter commits;
-  --    display_name is untouched. No actor-id-only path exists anymore.
+  --    display_name is untouched. No actor-id-only path exists.
   select * into v_row from public.update_own_admin_display_name('__dn_test_user', 'wrong-pw', 'New Name');
   if v_row.outcome <> 'invalid_credentials' then
     raise exception 'expected invalid_credentials for wrong password, got %', v_row.outcome;
   end if;
-  select failed_count into v_attempts from public.account_deletion_auth_attempts where username_key = v_key;
+  select failed_count into v_attempts from public.admin_display_name_auth_attempts where username_key = v_key;
   if v_attempts is distinct from 1 then
     raise exception 'expected 1 recorded profile failure, got %', v_attempts;
   end if;
@@ -40,14 +39,13 @@ begin
     raise exception 'other account display_name changed';
   end if;
 
-  -- 3. Eight failures in the window lock the profile-update key; even the correct
-  --    password is rejected while locked.
+  -- 3. Eight failures in the window lock the profile-update key; correct password rejected while locked.
   for v_attempts in 1..6 loop
     select * into v_row from public.update_own_admin_display_name('__dn_test_user', 'wrong-pw', 'New Name');
   end loop;
   select failed_count, locked_until
     into v_attempts, v_locked
-    from public.account_deletion_auth_attempts
+    from public.admin_display_name_auth_attempts
     where username_key = v_key;
   if v_attempts <> 8 or v_locked is null or v_locked <= now() then
     raise exception 'expected failed_count=8 with active lock, got % / %', v_attempts, v_locked;
@@ -61,7 +59,7 @@ begin
   end if;
 
   -- 4. Simulate lock expiry; correct username + password trims and updates ONLY display_name.
-  update public.account_deletion_auth_attempts
+  update public.admin_display_name_auth_attempts
     set first_failed_at = now() - interval '16 minutes',
         last_failed_at = now() - interval '16 minutes',
         locked_until = now() - interval '1 second'
@@ -80,7 +78,7 @@ begin
      or v_row.display_name <> 'Studio Photographer' then
     raise exception 'update changed fields other than display_name: %', row_to_json(v_row);
   end if;
-  select count(*) into v_attempts from public.account_deletion_auth_attempts where username_key = v_key;
+  select count(*) into v_attempts from public.admin_display_name_auth_attempts where username_key = v_key;
   if v_attempts <> 0 then raise exception 'successful update did not clear failed attempts'; end if;
 
   -- 5. Auth/lookup RPCs expose the saved display_name.
@@ -93,7 +91,7 @@ begin
     raise exception 'get_admin_user_by_id missing display_name: %', row_to_json(v_row);
   end if;
 
-  -- 6. Validation: empty/whitespace and >80 chars return invalid_display_name.
+  -- 6. Validation: empty/whitespace and >80 chars return invalid_display_name; 80 accepted.
   select * into v_row from public.update_own_admin_display_name('__dn_test_user', 'dn-pw', '   ');
   if v_row.outcome <> 'invalid_display_name' then raise exception 'empty name accepted'; end if;
   select * into v_row from public.update_own_admin_display_name('__dn_test_user', 'dn-pw', repeat('x', 81));
@@ -103,35 +101,31 @@ begin
     raise exception '80-char name rejected: %', v_row.outcome;
   end if;
 
-  -- 7. Once a deletion request is present, display_name cannot change via RPC or trigger.
-  update public.admin_users
-    set deletion_requested_at = now(), is_active = false
-    where id = 'cccccccc-0000-4000-8000-000000000001';
+  -- 7. Inactive/deactivated account cannot update (covers ordinary ban/disabled accounts).
+  update public.admin_users set is_active = false where id = 'cccccccc-0000-4000-8000-000000000001';
   select * into v_row from public.update_own_admin_display_name('__dn_test_user', 'dn-pw', 'Blocked Name');
-  if v_row.outcome <> 'invalid_credentials' then raise exception 'deletion-requested account updated'; end if;
-  v_raised := false;
-  begin
-    update public.admin_users
-      set display_name = 'Blocked Name'
-      where id = 'cccccccc-0000-4000-8000-000000000001';
-  exception when others then
-    if sqlerrm = 'ACCOUNT_DELETION_REQUESTED' then v_raised := true; else raise; end if;
-  end;
-  if not v_raised then raise exception 'expected ACCOUNT_DELETION_REQUESTED for display_name after request'; end if;
+  if v_row.outcome <> 'invalid_credentials' then raise exception 'inactive account updated display_name'; end if;
 
-  -- 8. Permissions: anon can execute the secure RPC (server holds anon key);
-  --    authenticated cannot; old caller-id-only signature no longer exists.
+  -- 8. Permissions: anon can execute (server holds anon key); authenticated cannot;
+  --    old caller-id-only signature does not exist.
   if has_function_privilege('anon', 'public.update_own_admin_display_name(text, text, text)', 'execute') is not true then
     raise exception 'anon must be able to execute update_own_admin_display_name(text,text,text)';
   end if;
   if has_function_privilege('authenticated', 'public.update_own_admin_display_name(text, text, text)', 'execute') is not false then
     raise exception 'authenticated must not execute update_own_admin_display_name directly';
   end if;
+  if has_function_privilege('anon', 'public.record_admin_display_name_auth_failure(text, timestamptz)', 'execute') is not false then
+    raise exception 'anon must not execute the failure-recording helper';
+  end if;
   if to_regprocedure('public.update_own_admin_display_name(uuid, text)') is not null then
     raise exception 'old caller-id-only display_name RPC still exists';
   end if;
+  if has_table_privilege('anon', 'public.admin_display_name_auth_attempts', 'select') is not false
+     or has_table_privilege('authenticated', 'public.admin_display_name_auth_attempts', 'select') is not false then
+    raise exception 'display_name attempts table must not be readable by anon/authenticated';
+  end if;
 
-  raise notice 'display_name SQL tests passed (rolled back)';
+  raise notice 'standalone display_name SQL tests passed (rolled back)';
 end;
 $$;
 

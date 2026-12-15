@@ -16,7 +16,18 @@ function toIsoString(value: unknown): string {
   return ''
 }
 
+// Account deletion request is intentionally disabled by default until the human
+// 14-day processing/follow-up workflow is ready and an operator explicitly enables it.
+const ACCOUNT_DELETION_REQUEST_ENABLED = process.env.ACCOUNT_DELETION_REQUEST_ENABLED === '1'
+
 export async function POST(req: Request) {
+  if (!ACCOUNT_DELETION_REQUEST_ENABLED) {
+    return Response.json(
+      { success: false, error: 'Account deletion request is not available on this server' },
+      { status: 503 },
+    )
+  }
+
   const auth = await getAuthenticatedAdminUser()
   if (!auth) {
     return Response.json({ success: false, error: 'Unauthorized' }, { status: 401 })
