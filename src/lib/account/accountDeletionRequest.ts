@@ -14,7 +14,6 @@ export type AccountDeletionRequestRow = {
 }
 
 export type AccountDeletionRequestDeps = {
-  verifyActorPassword: (actor: AccountActor, password: string) => Promise<boolean>
   submitRequest: (actor: AccountActor, password: string) => Promise<AccountDeletionRequestRow>
 }
 
@@ -65,6 +64,7 @@ export function mapAccountDeletionRequestError(error: unknown): { status: 403 | 
     || message.includes('42883')
     || message.includes('Could not find the function')
     || message.includes('does not exist')
+    || message.includes('ACCOUNT_DELETION_RPC_OUTDATED')
   ) {
     return { status: 503, error: 'Account deletion request is not available on this server' }
   }
@@ -89,16 +89,8 @@ export async function performAccountDeletionRequest(params: {
   const parsed = parseAccountDeletionRequestBody(body)
   if (!parsed.ok) return parsed
 
-  let passwordMatches = false
-  try {
-    passwordMatches = await deps.verifyActorPassword(actor, parsed.password)
-  } catch {
-    return { ok: false, status: 500, error: 'Server error' }
-  }
-  if (!passwordMatches) {
-    return { ok: false, status: 403, error: 'Invalid password' }
-  }
-
+  // The current password is verified inside the database RPC (same transaction as
+  // the rate-limit accounting and request write), not by a separate Next-side check.
   try {
     const request = await deps.submitRequest(actor, parsed.password)
     return { ok: true, request }

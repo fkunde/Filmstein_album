@@ -8,10 +8,17 @@
 -- Phase 2 (manual, out of scope of this feature): a human operator reviews and deletes
 -- account personal data after the due date. No admin UI is added here.
 --
--- Trust model (no new key, no service_role): the RPC verifies the account's current
--- password itself (md5, same as the existing authenticate_admin_user RPC) and acts
--- only on that username; it never accepts a target user id. The public anon key
--- alone cannot trigger it without the current password.
+-- Hardening (no new key, no service_role):
+-- * Credential verification happens inside the database function (md5, same as the
+--   existing authenticate_admin_user RPC), in the same transaction as the request write.
+-- * DB-side rate limiting per normalized username (hashed key): max 8 failed attempts
+--   in a 15-minute window, then a 15-minute lock. Unknown usernames, wrong passwords,
+--   inactive/banned accounts and locked accounts all return the same generic
+--   "invalid_credentials" outcome so callers cannot enumerate accounts.
+-- * Failure outcomes are returned as a normal row (not RAISE EXCEPTION) so the attempt
+--   counter write is committed; an exception would roll the attempt back.
+-- * Only the signed-in account itself can be acted on; the RPC takes username/password
+--   and never a target user id. The public anon key alone cannot trigger it.
 
 alter table public.admin_users
   add column if not exists deletion_requested_at timestamptz;
@@ -28,6 +35,20 @@ create table if not exists public.account_deletion_requests (
 
 alter table public.account_deletion_requests enable row level security;
 revoke all on table public.account_deletion_requests from public, anon, authenticated;
+
+-- Private bookkeeping for DB-side authentication throttling. No user ids or usernames
+-- are stored in clear text: username_key is md5('snapflare:account-deletion-request:' ||
+-- lower(trim(username))). Table is not readable/writable by anon/authenticated.
+create table if not exists public.account_deletion_auth_attempts (
+  username_key text primary key,
+  failed_count integer not null default 0,
+  first_failed_at timestamptz not null default now(),
+  last_failed_at timestamptz not null default now(),
+  locked_until timestamptz null
+);
+
+alter table public.account_deletion_auth_attempts enable row level security;
+revoke all on table public.account_deletion_auth_attempts from public, anon, authenticated;
 
 -- Guard: once a deletion request has been recorded, nobody (including a super admin
 -- through update_admin_user_for_super_admin or a direct update) can reactivate the
@@ -64,11 +85,69 @@ create trigger admin_users_guard_deletion_requested
   for each row
   execute function public.guard_admin_user_deletion_requested();
 
+-- Internal helper to count a failed authentication attempt for a hashed username key.
+-- Caller (request_own_account_deletion) holds an advisory lock for the same key.
+create or replace function public.record_account_deletion_auth_failure(
+  input_key text,
+  input_now timestamptz
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $fn$
+declare
+  v_attempt public.account_deletion_auth_attempts%rowtype;
+  v_window constant interval := interval '15 minutes';
+  v_max_attempts constant integer := 8;
+begin
+  select *
+    into v_attempt
+    from public.account_deletion_auth_attempts a
+    where a.username_key = input_key
+    for update;
+
+  if v_attempt.username_key is null then
+    insert into public.account_deletion_auth_attempts (
+      username_key, failed_count, first_failed_at, last_failed_at
+    ) values (input_key, 1, input_now, input_now);
+    return;
+  end if;
+
+  if v_attempt.first_failed_at < input_now - v_window then
+    update public.account_deletion_auth_attempts a
+      set failed_count = 1,
+          first_failed_at = input_now,
+          last_failed_at = input_now,
+          locked_until = null
+      where a.username_key = input_key;
+    return;
+  end if;
+
+  update public.account_deletion_auth_attempts a
+    set failed_count = v_attempt.failed_count + 1,
+        last_failed_at = input_now,
+        locked_until = case
+          when v_attempt.failed_count + 1 >= v_max_attempts
+            then input_now + v_window
+          else a.locked_until
+        end
+    where a.username_key = input_key;
+end;
+$fn$;
+
+revoke all on function public.record_account_deletion_auth_failure(text, timestamptz) from public, anon, authenticated;
+
+-- Drop first so an earlier local variant with a different return shape can be replaced
+-- cleanly (return type changes are not allowed by CREATE OR REPLACE).
+drop function if exists public.request_own_account_deletion(text, text);
+
 create or replace function public.request_own_account_deletion(
   input_username text,
   input_password text
 )
 returns table (
+  outcome text,
   request_id uuid,
   status text,
   requested_at timestamptz,
@@ -83,11 +162,36 @@ as $fn$
 declare
   v_user public.admin_users%rowtype;
   v_request public.account_deletion_requests%rowtype;
+  v_attempt public.account_deletion_auth_attempts%rowtype;
   v_super_admins integer;
+  v_key text;
   v_now timestamptz := now();
 begin
   if coalesce(btrim(input_username), '') = '' or coalesce(input_password, '') = '' then
-    raise exception 'INVALID_CREDENTIALS';
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::timestamptz, null::timestamptz, false;
+    return;
+  end if;
+
+  v_key := md5('snapflare:account-deletion-request:' || lower(btrim(input_username)));
+
+  -- Serialize attempts for this username key so concurrent guesses cannot bypass the
+  -- failure counter. The same advisory lock is released at transaction end.
+  perform pg_advisory_xact_lock(hashtext(v_key));
+
+  select *
+    into v_attempt
+    from public.account_deletion_auth_attempts a
+    where a.username_key = v_key;
+
+  -- Locked accounts get the same generic failure as bad credentials. The lock expires
+  -- after the 15-minute window; the next failed attempt after expiry resets the counter.
+  if v_attempt.username_key is not null
+     and v_attempt.locked_until is not null
+     and v_attempt.locked_until > v_now then
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::timestamptz, null::timestamptz, false;
+    return;
   end if;
 
   select *
@@ -100,7 +204,10 @@ begin
   if v_user.id is null
      or v_user.password is null
      or v_user.password <> md5(input_password) then
-    raise exception 'INVALID_CREDENTIALS';
+    perform public.record_account_deletion_auth_failure(v_key, v_now);
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::timestamptz, null::timestamptz, false;
+    return;
   end if;
 
   -- Duplicate submissions return the existing request unchanged (no new deadline,
@@ -111,17 +218,21 @@ begin
     where r.admin_user_id = v_user.id;
 
   if v_request.id is not null then
+    delete from public.account_deletion_auth_attempts a where a.username_key = v_key;
     return query
-      select v_request.id, v_request.status, v_request.requested_at,
+      select 'ok'::text, v_request.id, v_request.status, v_request.requested_at,
              v_request.deletion_due_at, true;
     return;
   end if;
 
   -- Only an active account may open a new request. An account that was banned
-  -- normally (is_active=false without a request row) gets the same generic error
+  -- normally (is_active=false without a request row) gets the same generic outcome
   -- as a bad password and cannot self-request while suspended.
   if v_user.is_active is not true then
-    raise exception 'INVALID_CREDENTIALS';
+    perform public.record_account_deletion_auth_failure(v_key, v_now);
+    return query
+      select 'invalid_credentials'::text, null::uuid, null::text, null::timestamptz, null::timestamptz, false;
+    return;
   end if;
 
   -- Preserve the last active super_admin invariant (also enforced by the
@@ -134,7 +245,10 @@ begin
       where au.role = 'super_admin'
         and au.is_active is true;
     if v_super_admins <= 1 then
-      raise exception 'LAST_SUPER_ADMIN';
+      delete from public.account_deletion_auth_attempts a where a.username_key = v_key;
+      return query
+        select 'last_super_admin'::text, null::uuid, null::text, null::timestamptz, null::timestamptz, false;
+      return;
     end if;
   end if;
 
@@ -152,8 +266,10 @@ begin
         deletion_requested_at = v_now
     where au.id = v_user.id;
 
+  delete from public.account_deletion_auth_attempts a where a.username_key = v_key;
+
   return query
-    select v_request.id, v_request.status, v_request.requested_at,
+    select 'ok'::text, v_request.id, v_request.status, v_request.requested_at,
            v_request.deletion_due_at, false;
 end;
 $fn$;

@@ -1,4 +1,4 @@
--- Local SQL regression for two-phase account deletion request (20261215190000).
+-- Local SQL regression for two-phase account deletion request (20261215190000 hardened).
 -- Run inside a transaction that is rolled back; synthetic rows only.
 --   psql "$DB" -v ON_ERROR_STOP=1 -f supabase/tests/20261215190000_account_deletion_request.sql
 
@@ -8,9 +8,13 @@ do $$
 declare
   v_row record;
   v_first record;
+  v_dup record;
   v_count integer;
+  v_attempts integer;
   v_raised boolean;
   v_super_remaining integer;
+  v_locked timestamptz;
+  v_key text;
 begin
   -- Synthetic accounts (unique ids/usernames).
   insert into public.admin_users (id, username, password, short_id, role, is_active)
@@ -26,50 +30,81 @@ begin
   insert into public.photos (global_photo_id, project_id, file_name)
   values ('GP-REQTEST0001', 'bbbbbbbb-1111-4000-8000-000000000001', 'REQ_TEST_0001.jpg');
 
-  -- 1. Wrong password and blank input fail without side effects.
-  v_raised := false;
-  begin
-    perform * from public.request_own_account_deletion('__req_admin_a', 'wrong-pw');
-  exception when others then
-    if sqlerrm = 'INVALID_CREDENTIALS' then v_raised := true; else raise; end if;
-  end;
-  if not v_raised then raise exception 'expected INVALID_CREDENTIALS for wrong password'; end if;
+  v_key := md5('snapflare:account-deletion-request:' || lower('__req_admin_a'));
 
-  v_raised := false;
-  begin
-    perform * from public.request_own_account_deletion('__req_admin_a', '');
-  exception when others then
-    if sqlerrm = 'INVALID_CREDENTIALS' then v_raised := true; else raise; end if;
-  end;
-  if not v_raised then raise exception 'expected INVALID_CREDENTIALS for empty password'; end if;
-
-  select count(*) into v_count from public.account_deletion_requests where admin_user_id = 'bbbbbbbb-0000-4000-8000-000000000003';
+  -- 1. Wrong password returns the same generic outcome (no exception), records one
+  --    failed attempt, and creates no request. Normal return is required so the
+  --    attempt write commits (RAISE would roll it back).
+  select * into v_row from public.request_own_account_deletion('__req_admin_a', 'wrong-pw');
+  if v_row.outcome <> 'invalid_credentials' then
+    raise exception 'expected invalid_credentials for wrong password, got %', v_row.outcome;
+  end if;
+  select failed_count into v_attempts from public.account_deletion_auth_attempts where username_key = v_key;
+  if v_attempts is distinct from 1 then
+    raise exception 'expected 1 recorded failed attempt after wrong password, got %', v_attempts;
+  end if;
+  select count(*) into v_count from public.account_deletion_requests
+    where admin_user_id = 'bbbbbbbb-0000-4000-8000-000000000003';
   if v_count <> 0 then raise exception 'wrong password created a deletion request'; end if;
 
-  -- 2. Normally banned account (no request) cannot self-request.
-  v_raised := false;
-  begin
-    perform * from public.request_own_account_deletion('__req_admin_b', 'admin-b-pw');
-  exception when others then
-    if sqlerrm = 'INVALID_CREDENTIALS' then v_raised := true; else raise; end if;
-  end;
-  if not v_raised then raise exception 'expected INVALID_CREDENTIALS for normally banned account'; end if;
-
-  -- 3. Ordinary ban is a different state: it can still be reactivated.
-  update public.admin_users set is_active = true where id = 'bbbbbbbb-0000-4000-8000-000000000004';
-  if (select is_active from public.admin_users where id = 'bbbbbbbb-0000-4000-8000-000000000004') is not true then
-    raise exception 'ordinary ban should remain reactivatable';
+  -- Empty credentials also return generic invalid_credentials (no attempt key).
+  select * into v_row from public.request_own_account_deletion('__req_admin_a', '');
+  if v_row.outcome <> 'invalid_credentials' then
+    raise exception 'expected invalid_credentials for empty password';
   end if;
-  update public.admin_users set is_active = false where id = 'bbbbbbbb-0000-4000-8000-000000000004';
 
-  -- 4. Successful request: deactivates, keeps profile fields, writes 14-day request.
+  -- Unknown username has the same generic outcome and is counted as a failed attempt
+  -- just like a real account (no enumeration difference).
+  select * into v_row from public.request_own_account_deletion('__no_such_user__', 'whatever-pw');
+  if v_row.outcome <> 'invalid_credentials' then
+    raise exception 'expected invalid_credentials for unknown username';
+  end if;
+  select count(*) into v_count from public.account_deletion_auth_attempts
+    where username_key = md5('snapflare:account-deletion-request:__no_such_user__') and failed_count = 1;
+  if v_count <> 1 then raise exception 'unknown username failures are not counted'; end if;
+
+  -- 2. Eight failures in the window lock the username; even the correct password is
+  --    rejected (generic invalid_credentials) while locked.
+  for v_count in 2..8 loop
+    select * into v_row from public.request_own_account_deletion('__req_admin_a', 'wrong-pw');
+    if v_row.outcome <> 'invalid_credentials' then
+      raise exception 'expected invalid_credentials at failed attempt %', v_count;
+    end if;
+  end loop;
+  select failed_count, locked_until
+    into v_attempts, v_locked
+    from public.account_deletion_auth_attempts
+    where username_key = v_key;
+  if v_attempts <> 8 or v_locked is null or v_locked <= now() then
+    raise exception 'expected failed_count=8 and active lock after 8 failures, got % / %', v_attempts, v_locked;
+  end if;
+
+  select * into v_row from public.request_own_account_deletion('__req_admin_a', 'admin-a-pw');
+  if v_row.outcome <> 'invalid_credentials' then
+    raise exception 'expected locked account to return invalid_credentials, got %', v_row.outcome;
+  end if;
+  if (select is_active from public.admin_users where id = 'bbbbbbbb-0000-4000-8000-000000000003') is not true then
+    raise exception 'locked account was deactivated';
+  end if;
+  select count(*) into v_count from public.account_deletion_requests
+    where admin_user_id = 'bbbbbbbb-0000-4000-8000-000000000003';
+  if v_count <> 0 then raise exception 'locked account created a request'; end if;
+
+  -- 3. Simulate lock/window expiry: a correct password succeeds and clears attempts.
+  update public.account_deletion_auth_attempts
+    set first_failed_at = now() - interval '16 minutes',
+        last_failed_at = now() - interval '16 minutes',
+        locked_until = now() - interval '1 second'
+    where username_key = v_key;
   select * into v_first from public.request_own_account_deletion('__req_admin_a', 'admin-a-pw');
-  if v_first.status <> 'pending' or v_first.already_requested is not false then
+  if v_first.outcome <> 'ok' or v_first.status <> 'pending' or v_first.already_requested is not false then
     raise exception 'unexpected first request result: %', row_to_json(v_first);
   end if;
   if v_first.deletion_due_at <> v_first.requested_at + interval '14 days' then
     raise exception 'deletion_due_at is not requested_at + 14 days';
   end if;
+  select count(*) into v_count from public.account_deletion_auth_attempts where username_key = v_key;
+  if v_count <> 0 then raise exception 'successful request did not clear failed attempts'; end if;
 
   select username, password, short_id, role, is_active, deletion_requested_at
     into v_row
@@ -84,17 +119,30 @@ begin
     raise exception 'profile fields were unexpectedly changed or deactivation missing: %', row_to_json(v_row);
   end if;
 
-  -- 5. Duplicate submission is idempotent: same id/timestamps, still one row.
-  select * into v_row from public.request_own_account_deletion('__req_admin_a', 'admin-a-pw');
-  if v_row.request_id <> v_first.request_id
-     or v_row.requested_at <> v_first.requested_at
-     or v_row.deletion_due_at <> v_first.deletion_due_at
-     or v_row.already_requested is not true then
-    raise exception 'duplicate request was not idempotent: %', row_to_json(v_row);
+  -- 4. Duplicate submission is idempotent: same id/timestamps, still one row.
+  select * into v_dup from public.request_own_account_deletion('__req_admin_a', 'admin-a-pw');
+  if v_dup.outcome <> 'ok'
+     or v_dup.request_id <> v_first.request_id
+     or v_dup.requested_at <> v_first.requested_at
+     or v_dup.deletion_due_at <> v_first.deletion_due_at
+     or v_dup.already_requested is not true then
+    raise exception 'duplicate request was not idempotent: %', row_to_json(v_dup);
   end if;
   select count(*) into v_count from public.account_deletion_requests
     where admin_user_id = 'bbbbbbbb-0000-4000-8000-000000000003';
   if v_count <> 1 then raise exception 'duplicate request rows created: %', v_count; end if;
+
+  -- 5. Normally banned account (no request) gets the same generic failure, and
+  --    ordinary ban remains a distinct, reactivatable state.
+  select * into v_row from public.request_own_account_deletion('__req_admin_b', 'admin-b-pw');
+  if v_row.outcome <> 'invalid_credentials' then
+    raise exception 'expected invalid_credentials for normally banned account: %', v_row.outcome;
+  end if;
+  update public.admin_users set is_active = true where id = 'bbbbbbbb-0000-4000-8000-000000000004';
+  if (select is_active from public.admin_users where id = 'bbbbbbbb-0000-4000-8000-000000000004') is not true then
+    raise exception 'ordinary ban should remain reactivatable';
+  end if;
+  update public.admin_users set is_active = false where id = 'bbbbbbbb-0000-4000-8000-000000000004';
 
   -- 6. Guard blocks reactivation/password/role/username/short_id changes after request.
   v_raised := false;
@@ -131,20 +179,16 @@ begin
   if v_count <> 1 then raise exception 'photo rows were changed'; end if;
 
   -- 8. Last active super_admin cannot request deletion (no request row, stays active).
-  -- Make sure exactly one active super_admin remains globally (synthetic super_a).
   update public.admin_users set role = 'admin'
     where role = 'super_admin' and is_active is true
       and id <> 'bbbbbbbb-0000-4000-8000-000000000001';
   select count(*) into v_super_remaining from public.admin_users where role = 'super_admin' and is_active is true;
   if v_super_remaining <> 1 then raise exception 'test prerequisite: expected 1 active super_admin, got %', v_super_remaining; end if;
 
-  v_raised := false;
-  begin
-    perform * from public.request_own_account_deletion('__req_super_a', 'super-a-pw');
-  exception when others then
-    if sqlerrm = 'LAST_SUPER_ADMIN' then v_raised := true; else raise; end if;
-  end;
-  if not v_raised then raise exception 'expected LAST_SUPER_ADMIN for last active super_admin'; end if;
+  select * into v_row from public.request_own_account_deletion('__req_super_a', 'super-a-pw');
+  if v_row.outcome <> 'last_super_admin' then
+    raise exception 'expected last_super_admin, got %', v_row.outcome;
+  end if;
   if (select is_active from public.admin_users where id = 'bbbbbbbb-0000-4000-8000-000000000001') is not true then
     raise exception 'last active super_admin was deactivated';
   end if;
@@ -156,7 +200,7 @@ begin
   update public.admin_users set role = 'super_admin', is_active = true
     where id = 'bbbbbbbb-0000-4000-8000-000000000002';
   select * into v_row from public.request_own_account_deletion('__req_super_a', 'super-a-pw');
-  if v_row.status <> 'pending' or v_row.already_requested is not false then
+  if v_row.outcome <> 'ok' or v_row.status <> 'pending' or v_row.already_requested is not false then
     raise exception 'super_admin request failed unexpectedly: %', row_to_json(v_row);
   end if;
   if (select is_active from public.admin_users where id = 'bbbbbbbb-0000-4000-8000-000000000001') is not false then
@@ -166,17 +210,23 @@ begin
     raise exception 'remaining super_admin should stay active';
   end if;
 
-  -- 10. Function permissions: anon can execute (app uses anon key); authenticated cannot;
-  --     the requests table is not readable by anon/authenticated.
+  -- 10. Function/table permissions: anon can execute the request RPC (server uses anon
+  --     key); authenticated cannot; attempts/requests tables are not readable by
+  --     anon/authenticated; the throttling helper is not callable.
   if has_function_privilege('anon', 'public.request_own_account_deletion(text, text)', 'execute') is not true then
     raise exception 'anon must be able to execute the request RPC';
   end if;
   if has_function_privilege('authenticated', 'public.request_own_account_deletion(text, text)', 'execute') is not false then
     raise exception 'authenticated must not execute the request RPC directly';
   end if;
+  if has_function_privilege('anon', 'public.record_account_deletion_auth_failure(text, timestamptz)', 'execute') is not false then
+    raise exception 'anon must not execute the failure-recording helper';
+  end if;
   if has_table_privilege('anon', 'public.account_deletion_requests', 'select') is not false
-     or has_table_privilege('authenticated', 'public.account_deletion_requests', 'select') is not false then
-    raise exception 'request table must not be readable by anon/authenticated';
+     or has_table_privilege('authenticated', 'public.account_deletion_requests', 'select') is not false
+     or has_table_privilege('anon', 'public.account_deletion_auth_attempts', 'select') is not false
+     or has_table_privilege('authenticated', 'public.account_deletion_auth_attempts', 'select') is not false then
+    raise exception 'request/attempt tables must not be readable by anon/authenticated';
   end if;
 
   -- 11. Old service_role deletion functions were removed.

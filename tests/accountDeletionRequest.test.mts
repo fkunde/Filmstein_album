@@ -77,10 +77,6 @@ function actorFromUser(user: SyntheticUser): AccountActor {
 
 function makeDeps(store: ReturnType<typeof makeSyntheticStore>) {
   return {
-    verifyActorPassword: async (actor: AccountActor, password: string) => {
-      const user = Array.from(store.users.values()).find((u) => u.id === actor.id)
-      return Boolean(user && user.isActive && user.password === password)
-    },
     submitRequest: async (actor: AccountActor, password: string) => {
       const row = store.submitRequest(actor.username, password)
       return {

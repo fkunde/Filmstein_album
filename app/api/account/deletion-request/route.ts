@@ -1,5 +1,4 @@
-import { authenticateAdminUser, invalidateAdminUserCache } from '@/lib/auth/adminStore'
-import { verifyPassword } from '@/lib/auth/password'
+import { invalidateAdminUserCache } from '@/lib/auth/adminStore'
 import { clearAdminSession, getAuthenticatedAdminUser } from '@/lib/auth/session'
 import {
   performAccountDeletionRequest,
@@ -36,16 +35,6 @@ export async function POST(req: Request) {
     actor,
     body,
     deps: {
-      verifyActorPassword: async (candidate, password) => {
-        const adminUser = await authenticateAdminUser(candidate.username, password)
-        const passwordMatches = adminUser?.password ? await verifyPassword(password, adminUser.password) : false
-        return Boolean(
-          adminUser
-          && adminUser.id === candidate.id
-          && adminUser.is_active === true
-          && passwordMatches,
-        )
-      },
       submitRequest: async (candidate, password) => {
         const { data, error } = await supabase.rpc('request_own_account_deletion', {
           input_username: candidate.username,
@@ -54,6 +43,10 @@ export async function POST(req: Request) {
         if (error) throw error
         const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null
         if (!row) throw new Error('ACCOUNT_DELETION_REQUEST_EMPTY')
+        const outcome = typeof row.outcome === 'string' ? row.outcome : ''
+        if (!outcome) throw new Error('ACCOUNT_DELETION_RPC_OUTDATED')
+        if (outcome === 'last_super_admin') throw new Error('LAST_SUPER_ADMIN')
+        if (outcome !== 'ok') throw new Error('INVALID_CREDENTIALS')
         const result: AccountDeletionRequestRow = {
           requestId: String(row.request_id ?? ''),
           status: String(row.status ?? 'pending'),
