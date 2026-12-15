@@ -31,7 +31,11 @@
   - 外键级联/置空：`admin_invite_code_uses`（cascade）、`admin_invite_codes.created_by/used_by`、`upload_sessions.created_by`、`print_queue_items.created_by`、`project_storage_operations.requested_by`（on delete set null）。
 - 保留（最小安全行为，待业务确认）：`projects`、`project_folders`、`photos`、`photo_files`、R2 对象**不删除**；`projects.created_by_admin_user_id` 置空（返回 `releasedProjects`）。理由：这些是工作室/客户交付媒体，共享相册和他人照片不能因某个管理员删号而丢失。
 - 会话失效：用户行已删除 → 所有 Cookie/Bearer 后续请求在 `findAdminUserById` 处失败返回 401；响应同时清除登录 cookie。
-- 限制：最后一名 active `super_admin` 不能删除（409），避免工作室被锁死。
+- 限制：最后一名 active `super_admin` 不能删除（409），避免工作室被锁死。数据库层由触发
+  器 `admin_users_enforce_active_super_admin`（BEFORE UPDATE OR DELETE ON admin_users）强制，
+  覆盖自助删除、`update_admin_user_for_super_admin` RPC、service-role 直接 updates 与手工 SQL；
+  并发下用 `pg_advisory_xact_lock` + `SELECT ... FOR SHARE` 重查，保证多事务不会同时移除两名 super_admin。
+  `/api/admin/users/[id]` 对 LAST_SUPER_ADMIN 返回 409。
 - 安全：删除 RPC 只授权给 `service_role`（不授权 anon/authenticated），路由要求 `SUPABASE_SERVICE_ROLE_KEY`，未配置时返回 503；避免出现「持 anon key 凭 userId 即可删号」的接口。
 
 ### 需要的业务确认
@@ -100,3 +104,18 @@
 2. 生产 env 需新增 `SUPABASE_SERVICE_ROLE_KEY`，否则接口返回 503（当前服务端只有 anon key）。
 3. 生产数据库 RLS 对 service_role 的行为未实测（假定 service_role 绕过 RLS）。
 4. 部署后需用一次性合成账号走真实流程验收（注册→登录→删除→旧 token 401→相册保留）。
+
+
+## 5. 最后超管不变量与手工执行（2026-12-15 增补）
+
+- 迁移文件（仓库）：`supabase/migrations/20261215090000_admin_account_self_delete.sql`（已含触发器）。
+- 手工执行文件（给 owner 在 Supabase SQL Editor 粘贴）：`supabase/manual/20261215090000_admin_account_self_delete.sql`（含前置检查、权限、验证与迁移记录对齐 SQL）。
+- 前置迁移（需已应用）：20260513001500、20260512184500、20260513003000、20260522113000、20261211153000。
+- 手动执行后对齐迁移记录：向 `supabase_migrations.schema_migrations` 插入 (version '20261215090000', name 'admin_account_self_delete')；因 SQL 幂等，即使不插入，重复执行也无害。
+- 函数权限：`get_admin_account_deletion_impact`、`delete_own_admin_account` 仅 `service_role`；触发器函数已从 public/anon/authenticated 撤销。
+- 本地隔离验证（PG18 + 真实 RPC SQL + 最小 PostgREST shim + Next 3007）：
+  - 并发删两个 super：一个成功、另一个 `LAST_SUPER_ADMIN`，最终 active super = 1；
+  - 并发降级/停用同理；顺序降级第二名被拒；RPC 正常升降级仍可用；
+  - SQL 回归：`supabase/tests/20261215090000_super_admin_invariant.sql`（事务内回滚）；
+  - 删号 E2E 回归 20/20 通过。
+- 与完整 Supabase 的差别：本地 shim 不含 RLS / GoTrue；service_role 与 RPC 权限是在普通 PG 角色上验证的（anon/service_role 为 NOLOGIN 角色），Supabase 云端 postgres 角色与 schema 权限未实测。
