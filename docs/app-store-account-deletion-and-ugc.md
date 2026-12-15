@@ -1,121 +1,84 @@
-# App Store 首次上架：账号自助删除（5.1.1）与 UGC 核查（1.2）
+# Snapflare 账号删除申请（两阶段，无新增密钥）与 UGC 说明
 
-分支：`feat/app-store-account-deletion`（worktree，基于 origin/main `ea39336`；未 push / 未合并 / 未部署）
-范围：Snapflare Web / 后端。iOS 端由 iOS 会话按本文契约实现；未改动 iOS。
+> 2026-12-15 最终口径。Snapflare 采用**两阶段**删除申请：iOS 只做本人申请页；管理员后台删除信息的处理功能暂缓（本次不实现、不新增后台删除 UI）。
+> 仅在本地隔离合成环境验证；未部署、未推远端、未运行生产 SQL、未新增任何密钥。
 
-## 1. 5.1.1 账号自助删除（实现）
+## 1. 产品边界
 
-### 接口契约
+- 第一阶段（本仓库实现）：已登录账号 + 当前密码验证通过后，**立即停用**账号（is_active=false、旧会话全部失效）、写入一条持久删除申请与 14 天后的到期时间。
+- **不删除、不修改**账号资料字段（username、short_id、password、password_hash、role 保持原值）；**不删除、不修改**相册、照片、文件夹、协作者指派、项目归属、R2 对象；没有自动清理定时任务。
+- 第二阶段（人工，另行负责）：到期后由工作室人员人工核验并删除账号个人资料。**管理员后台删除信息功能本次暂缓，不在 iOS 实现，本次代码也没有新增该功能。**
+- 普通封禁与删除申请是不同状态：
+  - 普通封禁：is_active=false，无申请记录；可由 super_admin 重新启用。
+  - 删除申请：is_active=false，deletion_requested_at 非空 + account_deletion_requests 一行 status='pending'；不可被管理员重新启用/改角色/重置密码/改身份字段（数据库触发器拒绝）。
+- 最后一名 active super_admin 不能提交删除申请（RPC 预检 + 既有 admin_users_enforce_active_super_admin 触发器）。
+- 14 天文案/到期承诺只有在生产具备可执行的人工处理与跟进责任后才能启用；本代码不提供自动删除或后台处理入口。
 
-**GET /api/account/deletion-impact**
-- 权限：当前登录管理员（Cookie 或 `Authorization: Bearer <app token>`），仅当前账户。
-- 200：`{ "success": true, "data": { "ownedProjects": 0, "assignedProjects": 0, "activeSuperAdmins": 2, "policy": { "projectsRetained": true, "photosRetained": true } } }`
-- 401 `Unauthorized`；500；503 `Account deletion is not configured on this server`（服务端未配置 `SUPABASE_SERVICE_ROLE_KEY`）。
+## 2. API 契约（Web / iOS 共用，仅本人）
 
-**POST /api/account/delete**
-- 权限：当前登录管理员（Cookie 或 Bearer）；**只能删除当前账户**（请求体里的 `userId`/`adminUserId` 等字段被忽略）。
+### POST /api/account/deletion-request
+- 权限：已登录管理员（Cookie 或 `Authorization: Bearer`）。
+- 只能操作当前登录账号本人；请求体中的 `userId` / `adminUserId` / `username` 等字段一律忽略，不提供目标 ID 或批量入口。
 - 请求：`{ "password": "<当前密码>", "confirm": "DELETE" }`
-- 200：`{ "success": true, "data": { "deleted": true, "deletedAt": "<ISO>", "releasedProjects": n, "removedAssignments": n, "retained": { "projects": true, "photos": true } } }`
+- 200：
+```json
+{
+  "success": true,
+  "data": {
+    "requestId": "<uuid>",
+    "status": "pending",
+    "requestedAt": "<ISO>",
+    "deletionDueAt": "<ISO + 14 days>",
+    "alreadyRequested": false,
+    "accountDeactivated": true,
+    "sessionsInvalidated": true,
+    "personalDataDeleted": false,
+    "retained": { "projects": true, "photos": true, "albums": true, "collaborators": true, "r2": true }
+  }
+}
+```
+  - `personalDataDeleted:false`/`accountDeactivated:true` 明确这是“已停用并记录申请”，不是“已删除”。**不得显示删除完成**。
 - 400：`Password is required` / `Confirmation text must be DELETE`
-- 401：`Unauthorized`（无会话）
-- 403：`Invalid password`（重新验证失败）
-- 409：`Cannot delete the last super admin account`
-- 503：`Account deletion is not configured on this server`
+- 401：`Unauthorized`（未登录；或提交后旧 token/旧会话重试）
+- 403：`Invalid password`（重验失败，会话保留）
+- 409：`Cannot delete the last active super admin account`
+- 503：`Account deletion request is not available on this server`（数据库尚未执行新迁移）
 - 500：`Server error`
+- 重复提交：数据库 RPC 以 admin_user_id 唯一约束防重；并发/重试时返回同一条申请（同一 requestId、requestedAt、deletionDueAt，`alreadyRequested:true`），不重置 14 天期限、不新建行。提交成功后旧会话立即 401，因此之后的 HTTP 重试返回 401 而非再次成功。
 
-### 服务端行为
-- 重新验证：必须提交当前密码；服务端用 `authenticate_admin_user` + `verifyPassword` 复核，且返回用户 id 必须等于会话用户 id。
-- 删除（新迁移 `20261215090000_admin_account_self_delete.sql`）：
-  - `admin_users` 行（username、password、short_id、role、is_active）——个人资料全部删除；
-  - `project_admin_assignments` 中该用户的记录；`assigned_by` 引用置空；
-  - 外键级联/置空：`admin_invite_code_uses`（cascade）、`admin_invite_codes.created_by/used_by`、`upload_sessions.created_by`、`print_queue_items.created_by`、`project_storage_operations.requested_by`（on delete set null）。
-- 保留（最小安全行为，待业务确认）：`projects`、`project_folders`、`photos`、`photo_files`、R2 对象**不删除**；`projects.created_by_admin_user_id` 置空（返回 `releasedProjects`）。理由：这些是工作室/客户交付媒体，共享相册和他人照片不能因某个管理员删号而丢失。
-- 会话失效：用户行已删除 → 所有 Cookie/Bearer 后续请求在 `findAdminUserById` 处失败返回 401；响应同时清除登录 cookie。
-- 限制：最后一名 active `super_admin` 不能删除（409），避免工作室被锁死。数据库层由触发
-  器 `admin_users_enforce_active_super_admin`（BEFORE UPDATE OR DELETE ON admin_users）强制，
-  覆盖自助删除、`update_admin_user_for_super_admin` RPC、service-role 直接 updates 与手工 SQL；
-  并发下用 `pg_advisory_xact_lock` + `SELECT ... FOR SHARE` 重查，保证多事务不会同时移除两名 super_admin。
-  `/api/admin/users/[id]` 对 LAST_SUPER_ADMIN 返回 409。
-- 安全：删除 RPC 只授权给 `service_role`（不授权 anon/authenticated），路由要求 `SUPABASE_SERVICE_ROLE_KEY`，未配置时返回 503；避免出现「持 anon key 凭 userId 即可删号」的接口。
+### 旧入口（避免旧客户端误报成功）
+- `POST /api/account/delete` → **410** `{ "success": false, "code": "ACCOUNT_DELETION_NOT_AVAILABLE", "error": "..." }`
+- `GET /api/account/deletion-impact` → **410** 同结构失败响应。
+- 旧的 service_role 删号函数（`delete_own_admin_account` / `get_admin_account_deletion_impact`）在新迁移中删除；本版本无需 `SUPABASE_SERVICE_ROLE_KEY`。
+- 管理端 `PATCH /api/admin/users/{id}` 对“已申请删除”账号（解封/改角色等）→ **409** `Account deletion has been requested; this account cannot be modified`。
 
-### 需要的业务确认
-1. 团队/工作室媒体留存政策是否为「管理员删号时相册与照片保留、所有权释放」？是否有离职员工/摄影师要求删除其上传作品的情形？
-2. 是否需要「先转移所有权再删号」流程（当前不做强制；owner 直接释放为无主，只有 super_admin 可再管理）。
-3. 空相册（无照片、无分享、仅本人）是否也保留？当前统一保留。
-4. 是否保留注销审计记录（当前不写审计表，只返回计数）。
+## 3. 数据库（迁移 20261215190000_account_deletion_request.sql）
 
-## 2. 隐私数据、处理方、保留与删除清单
+- `admin_users.deletion_requested_at timestamptz`（与普通封禁区分的状态标记）。
+- 新表 `public.account_deletion_requests`：id、admin_user_id（UNIQUE，防重复，外键 admin_users(id)）、status（pending/completed）、requested_at、deletion_due_at（= requested_at + 14 days）。RLS 开启，无 anon/authenticated 策略和表权限。
+- 新触发器 `admin_users_guard_deletion_requested`：当 OLD.deletion_requested_at 非空时，任何对 is_active、password、password_hash、role、username、short_id、deletion_requested_at 的 UPDATE 都抛 `ACCOUNT_DELETION_REQUESTED`（覆盖 update_admin_user_for_super_admin、service_role 直写与手工误改）。DELETE 不阻止，留给未来人工第二阶段按流程删除。
+- 新 RPC `public.request_own_account_deletion(input_username text, input_password text)`（security definer）：
+  1. 按用户名（大小写不敏感）行锁读取账号；密码必须是当前 md5 密码（与既有 authenticate_admin_user 一致），否则 `INVALID_CREDENTIALS`。
+  2. 已有申请记录 → 直接返回原记录（`already_requested=true`），不改期限、不重复写。
+  3. 普通停用/封禁账号（无申请）→ `INVALID_CREDENTIALS`，保持只读。
+  4. 最后一名 active super_admin → `LAST_SUPER_ADMIN`；否则写申请并仅更新 is_active=false、deletion_requested_at=now()。
+  5. 权限：`revoke all ... from public, anon, authenticated` 后 `grant execute ... to anon, service_role`（服务端只用 anon key）。
+- 迁移同时 `drop function if exists` 回收旧的 `get_admin_account_deletion_impact(uuid)` 与 `delete_own_admin_account(uuid)`。
+- 依赖：生产已手动执行的 20261215090000（含 admin_users_enforce_active_super_admin 触发器）；无需新 env/密钥。
 
-### 个人数据（账号相关）
-| 位置 | 数据 | 删除处理 |
-|---|---|---|
-| Supabase `admin_users` | username、password（md5/scrypt 哈希）、short_id、role、is_active、时间戳 | 自助删除时整行删除 |
-| Supabase `project_admin_assignments` | admin_user_id、assigned_by、created_at | 本人行删除；本人作为 assigned_by 置空 |
-| Supabase `admin_invite_codes` | created_by / used_by 引用 | FK 置空（保留邀请码本体，不含个人信息） |
-| Supabase `admin_invite_code_uses` | 注册使用记录 | FK 级联删除 |
-| Supabase `upload_sessions`、`print_queue_items`、`project_storage_operations` | created_by/requested_by 引用 | FK 置空 |
+### 信任边界与已知残余（无新增密钥）
+- 生产无 `SUPABASE_SERVICE_ROLE_KEY`、无数据库直连凭据；服务端只有公开 anon key + 自建会话签名密钥（ADMIN_SESSION_SECRET，仅在应用侧，数据库无法验证该签名，未复制进数据库）。
+- 因此新 RPC 由数据库**自行校验当前密码**，不接收目标用户 ID；仅凭公开 anon key（不带正确用户名+当前密码）无法触发。该 RPC 与既有公开登录 RPC `authenticate_admin_user` 处于同一暴露面：拿到正确密码的调用方可以绕过应用层（包括应用登录的 IP 频率限制和 UI 确认框）直接调用；本次不新增密钥，也不把应用签名密钥复制进数据库。若需要把写操作严格绑定到应用会话/限流，需要另行设计服务端会话表或受限凭据（本次未做）。
+- 未验证项：生产 Supabase 的 RLS/GoTrue/真实权限；浏览器 UI 点击；备份/PITR 与日志中的残留；iOS 端真实端到端；14 天到期后的自动化/人工处理流程（未实现）。
 
-### 业务内容（不属于可注销个人资料，随相册保留）
-- `projects`（名称、客户名、描述、`visual_settings`、`project_assets`、`ftp_ingest`）
-- `project_folders`（含客户上传 token、print client token、分享密码哈希）
-- `photos`、`photo_files`、`photo_file_copies`（含 EXIF/元数据）
-- `photo_client_marks`（访客 `viewer_session_id`、标记时间）
-- `photo_admin_color_tags`
-- `ftp_ingest_import_jobs`、`blink_projects`/`blink_checks` 等作业数据
-- R2 对象：`<projectId>/<photoId>/{original,raw,display,thumb,client_preview}/`、`projects/<projectId>/assets/`
+## 4. 本地验证（隔离 PG18 + 真实 RPC SQL + 最小 PostgREST shim + Next.js 3007，无 service_role key、无新密钥）
 
-### 处理方 / 基础设施
-- **Supabase**（托管 Postgres + RPC）——主数据库。
-- **Cloudflare R2**（照片/素材对象存储；公开域名 `photo.filmstein.com`）+ Cloudflare DNS。
-- **Vultr 德国服务器 45.77.142.193**：Next.js 应用、`sftpgo-buffer`（FTP 接收）、`ftp-buffer-api`（FTP 作业队列）。
-- **Mac blink worker**：通过签名 Supabase 请求领取 blink 作业（仅处理 R2 图片）。
-- 未发现第三方分析/广告 SDK、邮件发送服务商或第三方客服系统接入（源码与部署 env 均无）。
+- `npm test` 28/28（新增删除申请逻辑/错误映射/幂等/最后超管/普通封禁区分用例）；`npx tsc --noEmit`；`npm run build` 通过。
+- SQL 回归 `supabase/tests/20261215190000_account_deletion_request.sql` 通过：密码错误/空密码、普通封禁拒绝、普通封禁可解封、成功写申请 14 天、资料字段与相册/照片保留、重复幂等（同一行/同一期限）、触发器阻止解封/改密/改角色、最后超管拒绝且不写行、双超管可申请、anon/authenticated 权限、旧删号函数已不存在。
+- HTTP E2E `deletion-request-e2e.mjs` 43/43：旧端点 410、未登录/错密码/错确认 400/403、他人目标字段被忽略且不能操作他人、公开 key 无密码直接 RPC 被拒、最后超管 409、成功 200 且明确 `personalDataDeleted:false`、旧 token 立即 401、旧用户名密码登录 401、DB 字段仅 is_active/deletion_requested_at 改变、相册/照片/文件夹/指派数量与归属保留、重复 RPC 幂等、管理员解封/改角色 409、普通封禁可停用但不可申请且可被解封。
+- 手工 SQL 文件：`supabase/manual/20261215190000_account_deletion_request.sql`（供用户自愿在生产 SQL Editor 核对执行；不在本次自动运行）。执行后可用文末语句对齐 schema_migrations version 20261215190000。
 
-### 保留与删除清单
-- 账号注销：见上（账号行 + 关联 + 会话失效）；媒体保留。
-- 相册/照片删除：由管理员在相册中删除（现有 `DELETE /api/photos*`、`DELETE /api/projects/{id}` 会清理 R2 对象与文件引用）。
-- 客户访客标记：无自动过期；随照片/相册级联删除。
-- 日志/备份：Vultr 部署日志（`/var/log/filmstein-album-deploy.log`）与 Supabase 备份不在应用层删除，需运维侧确认保留周期（未定义）。
-
-## 3. UGC 核查（App Store 1.2）
-
-核查结论：**Snapflare 目前没有公开 UGC 通道**（无公开广场、无公开作品流、无评论/私信/关注/公开主页、无公开注册后发帖）。只有：
-1. 相册分享链接 `/share/{projectId}`（只读浏览；可设相册密码与子相册密码；只有已发布照片可见）；
-2. 客户端标记 `POST/DELETE /api/photos/{id}/client-mark`（访客用本地生成的 `viewerSessionId` 收藏，不公开展示给其他访客）；
-3. 客户上传邀请链接 `/upload/{token}` + `/api/public-upload/[token]*`（带 token 的受限上传；仅往指定母相册/子相册传图，可配置是否允许客户选择公开）；
-4. 打印码下载 `/api/print/p/[printCode]/download`（打印流程）。
-管理员/员工上传是内部账号行为，不是公开 UGC。
-
-因此**不照搬 Portfolio 广场的举报/拉黑体系**。需要举报/屏蔽的场景与建议：
-- 需要（合规文本层）：公开分享页与客户上传页提供「举报/联系」入口（email 或举报链接）与使用条款/隐私政策链接；目前页面没有 —— 建议在 share 页脚与 upload 页加联系入口（纯 UI/文档，不改数据模型）。
-- 可选（若客户上传链接被恶意转发滥用）：对 `public-upload` 增加限流/撤销 token 能力（现有 token 可在 folder 设置中轮换，rotateCustomerUploadToken 已存在）；不需要"拉黑用户"。
-- 若未来上线任何公开画廊/广场/评论，再按 1.2 补：举报（含处理时限）、屏蔽用户、内容过滤与 24h 内移除承诺。
-- 访客标记/客户上传内容如需运营审核，可后续加举报表；当前范围不做。
-
-## 4. 合成验收与未验项
-
-本地验收（合成数据，不接触生产）：
-- `tests/accountSelfDelete.test.mts` 12 条：本人删除成功并释放 2 个 owned 项目（项目保留、他人项目/照片不动、他人 assigned_by 置空、本人 assignment 删除）；错密码 403 且状态不变；缺密码/确认文本错 400；未登录/停用 401；最后一名 super_admin 409；存在第二名 super_admin 时允许；请求体夹带 `userId/adminUserId/targetId` 只删会话本人；DB 侧 `LAST_SUPER_ADMIN`/`ACCOUNT_NOT_FOUND`/通用错误映射；super_admin 计数失败时按不安全拒绝。
-- `npm test`：28/28；`npx tsc --noEmit` 通过；eslint 改动文件无告警；`npm run build` 通过（临时借用 `.env.local` 后删除）。
-- 未做：对生产数据库执行迁移；对真实 Supabase 的 RPC 端到端验证；真实账号注销；iOS 端交互。
-
-未验项 / 上线前置：
-1. 迁移 `20261215090000_admin_account_self_delete.sql` 需在 Supabase SQL Editor 手工执行（本地无迁移权限）。
-2. 生产 env 需新增 `SUPABASE_SERVICE_ROLE_KEY`，否则接口返回 503（当前服务端只有 anon key）。
-3. 生产数据库 RLS 对 service_role 的行为未实测（假定 service_role 绕过 RLS）。
-4. 部署后需用一次性合成账号走真实流程验收（注册→登录→删除→旧 token 401→相册保留）。
-
-
-## 5. 最后超管不变量与手工执行（2026-12-15 增补）
-
-- 迁移文件（仓库）：`supabase/migrations/20261215090000_admin_account_self_delete.sql`（已含触发器）。
-- 手工执行文件（给 owner 在 Supabase SQL Editor 粘贴）：`supabase/manual/20261215090000_admin_account_self_delete.sql`（含前置检查、权限、验证与迁移记录对齐 SQL）。
-- 前置迁移（需已应用）：20260513001500、20260512184500、20260513003000、20260522113000、20261211153000。
-- 手动执行后对齐迁移记录：向 `supabase_migrations.schema_migrations` 插入 (version '20261215090000', name 'admin_account_self_delete')；因 SQL 幂等，即使不插入，重复执行也无害。
-- 函数权限：`get_admin_account_deletion_impact`、`delete_own_admin_account` 仅 `service_role`；触发器函数已从 public/anon/authenticated 撤销。
-- 本地隔离验证（PG18 + 真实 RPC SQL + 最小 PostgREST shim + Next 3007）：
-  - 并发删两个 super：一个成功、另一个 `LAST_SUPER_ADMIN`，最终 active super = 1；
-  - 并发降级/停用同理；顺序降级第二名被拒；RPC 正常升降级仍可用；
-  - SQL 回归：`supabase/tests/20261215090000_super_admin_invariant.sql`（事务内回滚）；
-  - 删号 E2E 回归 20/20 通过。
-- 与完整 Supabase 的差别：本地 shim 不含 RLS / GoTrue；service_role 与 RPC 权限是在普通 PG 角色上验证的（anon/service_role 为 NOLOGIN 角色），Supabase 云端 postgres 角色与 schema 权限未实测。
+## 5. 给 iOS 的契约要点
+- 页面只用本人申请页：确认框，文案明确“不可撤销、提交后立即停用、14 天内删除账号个人资料”；提交按钮调用 `POST /api/account/deletion-request`，body 仅 `{password, confirm:"DELETE"}`。
+- **不要**调用旧 `/api/account/delete`（会 410）；**不要**显示“已删除/完成”，只能显示“已提交申请，账号已停用，到期日 X（14 天内由工作室人工处理）”。
+- 提交成功后旧 Bearer token 立即失效（后续请求 401）；本地应清除登录态。14 天文案只在生产确认有人工处理与跟进责任后启用。

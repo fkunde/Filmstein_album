@@ -52,6 +52,12 @@ export async function PATCH(req: Request, context: RouteContext) {
     if (message.includes('CANNOT_REMOVE_OWN_SUPER_ADMIN')) {
       return Response.json({ success: false, error: 'You cannot remove your own super admin role' }, { status: 400 })
     }
+    if (message.includes('ACCOUNT_DELETION_REQUESTED')) {
+      return Response.json(
+        { success: false, error: 'Account deletion has been requested; this account cannot be modified' },
+        { status: 409 },
+      )
+    }
     return Response.json({ success: false, error: message || 'Server error' }, { status: 500 })
   }
 }
