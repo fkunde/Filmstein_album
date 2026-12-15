@@ -65,7 +65,7 @@ export class PhotoJobQueue {
   private async readJobs() {
     await mkdir(this.directory, { recursive: true, mode: 0o700 })
     for (const name of await readdir(this.directory)) {
-      if (!name.endsWith('.json')) continue
+      if (!name.endsWith('.json') || name === 'worker-auth.json') continue
       const record = JSON.parse(await readFile(join(this.directory, name), 'utf8'))
       if (name.startsWith('manual-')) {
         const runs: ManualRun[] = record
@@ -146,9 +146,13 @@ export class PhotoJobQueue {
   }
 
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
-  batch(now: number) {
+  batch(now: number, excludeKeys?: ReadonlySet<string>) {
     const due = this.pending()
-      .filter(j => j.retryAt <= now)
+      .filter(
+        j =>
+          j.retryAt <= now &&
+          (!excludeKeys || !excludeKeys.has(`${j.projectId}:${j.photoId}:${j.originalId}`)),
+      )
       .sort((a, b) => a.queuedAt - b.queuedAt)
     const groups = new Map<string, PhotoJob[]>()
     for (const j of due) {
@@ -192,6 +196,27 @@ export class PhotoJobQueue {
     // Keep active work and the most recent result for a returning photographer.
     const retained = runs.filter(r => r.id !== runId && (next.jobs.length || r.jobs.length))
     await this.saveRuns(projectId, [...retained, next])
+  }
+
+  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now()): Promise<PhotoJob[]> {
+    await this.load()
+    const batch = this.batch(now, excludeKeys)
+    if (batch.length) this.lastWasManual = Boolean(batch[0].runId)
+    return batch
+  }
+
+  async acknowledgeBatch(batch: PhotoJob[], result: BatchResult, now = Date.now()): Promise<void> {
+    if (!batch.length) return
+    await this.load()
+    await this.commit(async () => {
+      if (batch[0].runId) return this.finishManual(batch, result, now)
+      for (const job of batch) {
+        if (result.done.has(job.photoId)) {
+          await rm(join(this.directory, key(job) + '.json'), { force: true })
+          this.jobs.delete(key(job))
+        } else await this.save(this.retry(job, now, result.offline))
+      }
+    })
   }
 
   async drain(run: (jobs: PhotoJob[]) => Promise<Set<string> | BatchResult>, now = Date.now()) {

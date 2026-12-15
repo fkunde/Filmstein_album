@@ -1,5 +1,9 @@
 import { requireAdminApiAuth } from '@/lib/auth/session'
-import { checkRetouchServiceHealth, getRetouchServiceBaseUrl } from '@/lib/aiRetouch'
+import {
+  checkRetouchServiceHealth,
+  getRetouchServiceBaseUrl,
+  getRetouchServiceHeaders,
+} from '@/lib/aiRetouch'
 
 /**
  * Lightweight authenticated proxy for iOS / Admin single-photo instant AI retouch preview
@@ -18,6 +22,12 @@ export async function POST(req: Request) {
 
   try {
     const health = await checkRetouchServiceHealth()
+    if (health.disabled) {
+      return Response.json(
+        { success: false, error: 'AI retouch processing is paused on this server.' },
+        { status: 503 },
+      )
+    }
     if (!health.online) {
       return Response.json(
         { success: false, error: `AI retouch service offline (${health.baseUrl})` },
@@ -35,7 +45,7 @@ export async function POST(req: Request) {
 
     const upstream = await fetch(upstreamUrl, {
       method: 'POST',
-      headers: { 'Content-Type': contentType },
+      headers: getRetouchServiceHeaders({ 'Content-Type': contentType }),
       body: bodyBuf,
       cache: 'no-store',
     })

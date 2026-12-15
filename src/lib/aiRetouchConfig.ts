@@ -91,3 +91,15 @@ export function nextUploadAction(
   if (job.retouch && enabled.retouch) return 'retouch'
   return 'skip'
 }
+
+export function buildRetouchServiceHeaders(
+  secret?: string | null,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) }
+  const trimmed = typeof secret === 'string' ? secret.trim() : ''
+  if (trimmed) {
+    headers['X-Snapflare-Retouch-Secret'] = trimmed
+  }
+  return headers
+}

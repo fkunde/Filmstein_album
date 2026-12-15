@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { DEFAULT_AI_RETOUCH_CONFIG, extractProjectAiRetouchConfig } from '../src/lib/aiRetouchConfig.ts'
+import {
+  DEFAULT_AI_RETOUCH_CONFIG,
+  buildRetouchServiceHeaders,
+  extractProjectAiRetouchConfig,
+} from '../src/lib/aiRetouchConfig.ts'
 
 test('extractProjectAiRetouchConfig defaults safely when visual_settings is empty', () => {
   const cfg = extractProjectAiRetouchConfig(null)
@@ -26,4 +30,18 @@ test('extractProjectAiRetouchConfig clamps intensity and skin_smooth_strength bo
   assert.equal(cfg.skin_smooth_strength, 0)
   assert.equal(cfg.enable_crop_2a, false)
   assert.equal(cfg.enable_screen_moire, true)
+})
+
+test('buildRetouchServiceHeaders omits secret header when empty and attaches trimmed secret when set', () => {
+  assert.deepEqual(buildRetouchServiceHeaders(undefined, { 'Content-Type': 'application/json' }), {
+    'Content-Type': 'application/json',
+  })
+  assert.deepEqual(buildRetouchServiceHeaders('   '), {})
+  assert.deepEqual(
+    buildRetouchServiceHeaders('  my-secret-token  ', { 'Content-Type': 'image/jpeg' }),
+    {
+      'Content-Type': 'image/jpeg',
+      'X-Snapflare-Retouch-Secret': 'my-secret-token',
+    },
+  )
 })

@@ -41,7 +41,7 @@ Authorization: Bearer <token>
 ```json
 {
   "success": true,
-  "serviceHealth": { "online": true, "engineVersion": "v5.0" },
+  "serviceHealth": { "online": true, "engineVersion": "v5.1.2" },
   "config": {
     "enabled": true,
     "auto_on_upload": true,
@@ -81,6 +81,8 @@ Content-Type: application/json
   }
 }
 ```
+
+若 `serviceHealth.disabled` 为 true，运维已暂停服务。暂停期间新修图、筛选和参数变更请求返回 503，客户端应暂时禁用这些按钮。普通离线状态仍可排队。
 
 #### 2.3 一键连拍剔闭眼优选 + 仅精修优胜张（推荐用于每批传完图后）
 - 闭眼（`CULLED_BLINK`）、失焦（`CULLED_BLUR`）、重复（`CULLED_DUPLICATE`）会自动设置 `is_published = false`（客户相册不可见，摄影师端保留原图可见并显示角标）；
@@ -140,7 +142,7 @@ Content-Type: image/jpeg
 <JPEG 二进制数据>
 ```
 - 直接返回 `Content-Type: image/jpeg`（1920px 精修预览图，可直接 `UIImage(data: data)` 渲染）；
-- 响应头附带：`X-Snapflare-Engine: v5.0`、`X-Snapflare-Timing-Ms`、`X-Snapflare-QC-Passed: true`。
+- 响应头附带：`X-Snapflare-Engine: v5.1.2`、`X-Snapflare-Timing-Ms`、`X-Snapflare-QC-Passed: true`。
 - 若需要同时拿到可解释 JSON 参数，把 `return_mode=json_b64` 即可。
 
 ---

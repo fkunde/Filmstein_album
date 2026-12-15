@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, ImagePlus, Loader2, RotateCcw, X } from "lucide-react";
+import { Check, ChevronDown, Copy, ImagePlus, KeyRound, Laptop, Loader2, RotateCcw, Trash2, X } from "lucide-react";
 import { useTranslator } from "@/i18n/client";
 import { DEFAULT_AI_RETOUCH_CONFIG, uploadActions } from "@/lib/aiRetouchConfig";
 import type { Photo, ProjectAiRetouchConfig } from "@/data/mockData";
@@ -17,6 +17,22 @@ type RunProgress = {
   retouch: boolean;
 };
 type Mode = "both" | "screen" | "edit";
+type Tab = "settings" | "hidden" | "mac";
+type WorkerKeyInfo = {
+  hasKey: boolean;
+  hasStoredKey: boolean;
+  hasEnvKey: boolean;
+  keyPreview: string | null;
+  createdAt: string | null;
+  createdBy: string | null;
+  pendingJobs: number;
+  worker: {
+    online: boolean;
+    workerName?: string;
+    engineVersion?: string;
+    lastSeenAt?: string;
+  };
+};
 const strengths = [
   { label: "Natural", intensity: 0.75, skin: 0.4 },
   { label: "Standard", intensity: 1, skin: 0.54 },
@@ -66,9 +82,15 @@ export default function AiRetouchPanel({
   const tr = useTranslator();
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
-  const [hidden, setHidden] = useState(false);
+  const [tab, setTab] = useState<Tab>("settings");
   const [busy, setBusy] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [online, setOnline] = useState(false);
+  const [workerLabel, setWorkerLabel] = useState("");
+  const [workerKeyInfo, setWorkerKeyInfo] = useState<WorkerKeyInfo | null>(null);
+  const [freshKey, setFreshKey] = useState<string | null>(null);
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [copiedField, setCopiedField] = useState<string>("");
   const pendingCount = useRef(0);
   const [stats, setStats] = useState<Stats | null>(null);
   const [runs, setRuns] = useState<RunProgress[]>([]);
@@ -90,6 +112,12 @@ export default function AiRetouchPanel({
       if (!res.ok || !data.success) throw new Error(tr("Unable to load settings."));
       if (signal?.aborted) return;
       setOnline(data.serviceHealth?.online === true);
+      setPaused(data.serviceHealth?.disabled === true);
+      setWorkerLabel(
+        data.serviceHealth?.online === true && data.serviceHealth?.workerName
+          ? `${data.serviceHealth.workerName}${data.serviceHealth.engineVersion ? ` · ${data.serviceHealth.engineVersion}` : ""}`
+          : "",
+      );
       setRuns(data.runs ?? []);
       if (progressOnly) {
         setStats(prev => prev ? { ...prev, pending: data.stats.pending } : prev);
@@ -97,7 +125,7 @@ export default function AiRetouchPanel({
         setStats(data.stats);
         setConfig(data.config);
       }
-      return { pending: Number(data.stats.pending), online: data.serviceHealth?.online === true };
+      return { pending: Number(data.stats.pending), online: data.serviceHealth?.online === true, paused: data.serviceHealth?.disabled === true };
     },
     [endpoint, tr],
   );
@@ -116,7 +144,7 @@ export default function AiRetouchPanel({
         }
         if (controller.signal.aborted) return;
         pendingCount.current = latest.pending;
-        if (latest.pending || !latest.online)
+        if (!latest.paused && (latest.pending || !latest.online))
           timer = setTimeout(() => void sync(true), latest.online ? 3000 : 10000);
       } catch {
         if (!controller.signal.aborted) {
@@ -184,6 +212,73 @@ export default function AiRetouchPanel({
     void submit("save_config", { config: patch });
   }
 
+  const loadWorkerKey = useCallback(async () => {
+    try {
+      const res = await fetch("/api/admin/retouch-worker-key", { cache: "no-store" });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setWorkerKeyInfo(data as WorkerKeyInfo);
+      }
+    } catch {
+      // Ignore transient read error in key tab
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && tab === "mac") {
+      void loadWorkerKey();
+    }
+  }, [open, tab, loadWorkerKey]);
+
+  async function generateWorkerKey() {
+    setKeyBusy(true);
+    setError("");
+    try {
+      const res = await fetch("/api/admin/retouch-worker-key", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || tr("Failed to generate key."));
+      setFreshKey(String(data.key || ""));
+      setNotice(tr("New Mac worker key generated."));
+      await loadWorkerKey();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : tr("Failed to generate key."));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function revokeKey() {
+    setKeyBusy(true);
+    setError("");
+    try {
+      const res = await fetch("/api/admin/retouch-worker-key", { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || tr("Failed to revoke key."));
+      setFreshKey(null);
+      setNotice(tr("Mac worker key revoked."));
+      await loadWorkerKey();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : tr("Failed to revoke key."));
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  async function copyText(field: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField((prev) => (prev === field ? "" : prev)), 2000);
+    } catch {
+      // Clipboard may be blocked in insecure context
+    }
+  }
+
+  const serverOrigin = typeof window !== "undefined" ? window.location.origin : "https://snapflare.filmstein.com";
+  const terminalCmd = freshKey
+    ? `PYTHONPATH=ai-lab ai-lab/private/bench/bin/python -m retouch_service.worker --server ${serverOrigin} --key ${freshKey}`
+    : `PYTHONPATH=ai-lab ai-lab/private/bench/bin/python -m retouch_service.worker --server ${serverOrigin}`;
+
   return (
     <>
       <button
@@ -194,7 +289,8 @@ export default function AiRetouchPanel({
         onClick={() => {
           pendingCount.current = 0;
           setOpen(true);
-          setHidden(false);
+          setTab("settings");
+          setFreshKey(null);
           setStats(null);
           setManual(null);
           setError("");
@@ -209,11 +305,19 @@ export default function AiRetouchPanel({
         ref={dialog}
         onClose={() => setOpen(false)}
         aria-label={tr("Retouch & cull")}
-        className="m-auto max-h-[92dvh] w-[min(94vw,520px)] overflow-y-auto rounded-xl border bg-card p-0 text-sm text-foreground shadow-xl backdrop:bg-black/40"
+        className="m-auto max-h-[92dvh] w-[min(94vw,540px)] overflow-y-auto rounded-xl border bg-card p-0 text-sm text-foreground shadow-xl backdrop:bg-black/40"
       >
         <header className="sticky top-0 z-10 bg-card px-5 pt-4 sm:px-6">
           <div className="flex items-center justify-between gap-3">
-            <h2 className="text-lg font-semibold">{tr("Retouch & cull")}</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-lg font-semibold">{tr("Retouch & cull")}</h2>
+              {online && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                  <span className="size-1.5 rounded-full bg-emerald-500" />
+                  {workerLabel || tr("Online")}
+                </span>
+              )}
+            </div>
             <button
               type="button"
               className="sf-icon"
@@ -224,12 +328,18 @@ export default function AiRetouchPanel({
             </button>
           </div>
           <nav className="mt-2 flex gap-6 border-b">
-            {[tr("Settings"), tr("Hidden") + " " + culled.length].map((label, i) => (
+            {(
+              [
+                ["settings", tr("Settings")],
+                ["hidden", tr("Hidden") + " " + culled.length],
+                ["mac", tr("Mac Worker")],
+              ] as Array<[Tab, string]>
+            ).map(([key, label]) => (
               <button
                 type="button"
-                key={i}
-                aria-pressed={hidden === Boolean(i)}
-                onClick={() => setHidden(Boolean(i))}
+                key={key}
+                aria-pressed={tab === key}
+                onClick={() => setTab(key)}
                 className="border-b-2 border-transparent py-2.5 text-muted-foreground aria-pressed:border-foreground aria-pressed:font-medium aria-pressed:text-foreground"
               >
                 {label}
@@ -278,10 +388,127 @@ export default function AiRetouchPanel({
               })}
               {!online && (
                 <p className="pt-3 text-xs leading-5 text-muted-foreground">
-                  {tr("Service offline. Queued photos will resume automatically.")}
+                  {tr(paused ? "Photo processing is paused on this server." : "Service offline. Queued photos will resume automatically.")}
                 </p>
               )}
-              {hidden ? (
+              {tab === "mac" ? (
+                <div className="mt-4 space-y-4">
+                  <div className="rounded-lg border bg-muted/30 p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                        <Laptop size={15} />
+                        {tr("Local Mac Engine")}
+                      </span>
+                      <span
+                        className={
+                          workerKeyInfo?.worker?.online || online
+                            ? "font-medium text-emerald-600 dark:text-emerald-400"
+                            : "text-muted-foreground"
+                        }
+                      >
+                        {workerKeyInfo?.worker?.online
+                          ? `${tr("Connected")} · ${workerKeyInfo.worker.workerName || "Mac"} (${workerKeyInfo.worker.engineVersion || "v5.1.2"})`
+                          : tr("Offline")}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 leading-5 text-muted-foreground">
+                      {tr("Run the Python worker in your Mac Terminal. It pulls queued photos over HTTPS without needing a public IP or tunnel.")}
+                    </p>
+                  </div>
+
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-muted-foreground">{tr("Server URL")}</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText("url", serverOrigin)}
+                        className="inline-flex items-center gap-1 text-primary hover:underline"
+                      >
+                        {copiedField === "url" ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedField === "url" ? tr("Copied") : tr("Copy")}
+                      </button>
+                    </div>
+                    <code className="block overflow-x-auto rounded-md border bg-muted/40 px-3 py-2 font-mono text-[11px]">
+                      {serverOrigin}
+                    </code>
+                  </div>
+
+                  <div className="space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                        <KeyRound size={13} />
+                        {tr("Worker Key")}
+                      </span>
+                      {workerKeyInfo?.keyPreview && !freshKey && (
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {workerKeyInfo.keyPreview}
+                        </span>
+                      )}
+                    </div>
+
+                    {freshKey && (
+                      <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-amber-800 dark:text-amber-300">
+                            {tr("Copy this key now — it will only be shown once.")}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void copyText("key", freshKey)}
+                            className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+                          >
+                            {copiedField === "key" ? <Check size={13} /> : <Copy size={13} />}
+                            {copiedField === "key" ? tr("Copied") : tr("Copy key")}
+                          </button>
+                        </div>
+                        <code className="block break-all rounded bg-background/80 px-2.5 py-1.5 font-mono text-[11px]">
+                          {freshKey}
+                        </code>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={keyBusy}
+                        onClick={() => void generateWorkerKey()}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
+                      >
+                        {keyBusy ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
+                        {workerKeyInfo?.hasStoredKey ? tr("Reset Worker Key") : tr("Generate Worker Key")}
+                      </button>
+                      {workerKeyInfo?.hasStoredKey && (
+                        <button
+                          type="button"
+                          disabled={keyBusy}
+                          onClick={() => void revokeKey()}
+                          className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-50"
+                        >
+                          <Trash2 size={13} />
+                          {tr("Revoke")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 border-t pt-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-muted-foreground">{tr("Mac Terminal Command")}</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText("cmd", terminalCmd)}
+                        className="inline-flex items-center gap-1 text-primary hover:underline"
+                      >
+                        {copiedField === "cmd" ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedField === "cmd" ? tr("Copied") : tr("Copy command")}
+                      </button>
+                    </div>
+                    <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-2.5 font-mono text-[11px] leading-relaxed">
+                      {terminalCmd}
+                    </pre>
+                  </div>
+                </div>
+              ) : tab === "hidden" ? (
                 <div className="mt-3 divide-y">
                   {!culled.length && (
                     <p className="py-12 text-center text-muted-foreground">{tr("No hidden photos")}</p>
@@ -324,7 +551,7 @@ export default function AiRetouchPanel({
                   ))}
                 </div>
               ) : (
-                <fieldset disabled={busy} className="min-w-0">
+                <fieldset disabled={busy || paused} className="min-w-0">
                   <div className="mt-4 border-b pb-2">
                     <h3 className="mb-1 text-xs font-medium text-muted-foreground">
                       {tr("New uploads · workspace and FTP")}

@@ -1,7 +1,26 @@
 import { join } from 'node:path'
 import { PhotoJobQueue, type ManualOptions, type PhotoJob, type PhotoTarget } from './photoJobQueue'
 import { extractProjectAiRetouchConfig, nextUploadAction, uploadActions } from './aiRetouchConfig'
-import { checkRetouchServiceHealth, cullAndRetouchProjectPhotos, retouchSinglePhoto } from './aiRetouch'
+import {
+  checkRetouchServiceHealth,
+  cullAndRetouchProjectPhotos,
+  persistRetouchedPhotoResult,
+  persistWorkerCullDecisions,
+  resolveOriginalDownloadForWorker,
+  retouchSinglePhoto,
+  type RetouchServicePayload,
+  type WorkerCullDecision,
+} from './aiRetouch'
+import { getFirstVersionFiles, type PhotoFileRow } from './photoVersions'
+import {
+  createWorkerLease,
+  getLeasedPhotoKeys,
+  getPullWorkerStatus,
+  getWorkerLease,
+  isPullWorkerConfigured,
+  recordWorkerHeartbeat,
+  releaseWorkerLease,
+} from './retouchWorkerStore'
 import { supabase } from './supabase/server'
 
 const runtime = globalThis as typeof globalThis & {
@@ -14,7 +33,9 @@ if (runtime.photoQueue && typeof runtime.photoQueue.addManual !== 'function') {
   runtime.photoTimer = undefined
   runtime.photoQueue = undefined
 }
-const queue = (runtime.photoQueue ??= new PhotoJobQueue(join(process.cwd(), 'storage', 'photo-jobs')))
+const queue = (runtime.photoQueue ??= new PhotoJobQueue(
+  process.env.SNAPFLARE_PHOTO_JOBS_DIR || join(process.cwd(), 'storage', 'photo-jobs'),
+))
 
 async function settings(projectId: string) {
   const { data, error } = await supabase
@@ -33,7 +54,7 @@ export async function enqueuePhoto(
   },
   visualSettings?: unknown,
 ) {
-  if (!input.originalId || !input.displayId) return
+  if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1' || !input.originalId || !input.displayId) return
   const actions = uploadActions(
     visualSettings === undefined
       ? await settings(input.projectId)
@@ -52,6 +73,11 @@ export async function pendingPhotoIds(projectId: string) {
 export async function photoQueueStatus(projectId: string) {
   const pending = await pendingPhotoIds(projectId)
   return { pending: pending.size, runs: queue.progress(projectId) }
+}
+
+export async function totalPendingQueueJobs(): Promise<number> {
+  await queue.load()
+  return queue.pending().length
 }
 
 // Capture the source versions when the photographer submits the selection. Only
@@ -95,6 +121,9 @@ export async function enqueueManual(options: ManualOptions, photoIds?: string[])
 }
 
 async function processBatch(jobs: PhotoJob[]) {
+  if ((await isPullWorkerConfigured()) && !process.env.SNAPFLARE_RETOUCH_URL) {
+    return { done: new Set<string>(), offline: true }
+  }
   const { projectId, runId } = jobs[0]
   const manual = runId ? queue.manualOptions(projectId, runId) : undefined
   if (runId && !manual) throw new Error('Missing manual batch settings')
@@ -160,8 +189,264 @@ async function processBatch(jobs: PhotoJob[]) {
 }
 
 export function startPhotoQueue() {
-  if (runtime.photoTimer) return
-  const tick = () => void queue.drain(processBatch).catch((error) => console.error('[photo queue]', error))
+  if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1' || runtime.photoTimer) return
+  const tick = () => {
+    // When Mac pull worker is online or configured without an explicit HTTP worker URL,
+    // let the Mac worker pull jobs directly instead of probing localhost:8787.
+    if (getPullWorkerStatus().online) return
+    void queue.drain(processBatch).catch((error) => console.error('[photo queue]', error))
+  }
   runtime.photoTimer = setInterval(tick, 1000)
   runtime.photoTimer.unref()
+}
+
+export type ClaimedWorkerBatch = {
+  leaseId: string
+  projectId: string
+  runId: string | null
+  sessionId: string
+  cull: boolean
+  retouch: boolean
+  forceRetouch: boolean
+  config: ReturnType<typeof extractProjectAiRetouchConfig>
+  items: Array<{
+    photoId: string
+    action: 'cull' | 'retouch'
+    downloadUrl: string
+    requiresWorkerAuth: boolean
+    timestamp: number
+    fileName: string
+  }>
+}
+
+function asRec(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+export async function claimWorkerBatch(
+  workerName: string,
+  engineVersion: string,
+): Promise<ClaimedWorkerBatch | null> {
+  recordWorkerHeartbeat(workerName, engineVersion)
+  if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1') return null
+
+  const batch = await queue.claimBatch(getLeasedPhotoKeys())
+  if (!batch.length) return null
+
+  const { projectId, runId } = batch[0]
+  const manual = runId ? queue.manualOptions(projectId, runId) : undefined
+  if (runId && !manual) {
+    await queue.acknowledgeBatch(batch, { done: new Set(batch.map((j) => j.photoId)) })
+    return null
+  }
+
+  const config = manual?.config ?? (await settings(projectId))
+  const enabled = manual ?? uploadActions(config)
+  const cull = batch[0].cull && enabled.cull
+  const retouch = batch[0].retouch && enabled.retouch
+  const done = new Set(batch.map((j) => j.photoId))
+  const skipped = new Set<string>()
+  if (!cull && !retouch) {
+    await queue.acknowledgeBatch(batch, { done })
+    return null
+  }
+
+  const photoIds = batch.map((j) => j.photoId)
+  const [{ data: photoRows, error: photoErr }, { data: fileRows, error: filesErr }] = await Promise.all([
+    supabase
+      .from('photos')
+      .select('global_photo_id, original_file_id, retouched_file_id, upload_source, metadata, updated_at')
+      .eq('project_id', projectId)
+      .in('global_photo_id', photoIds),
+    supabase
+      .from('photo_files')
+      .select(
+        'id, photo_id, branch_type, version_no, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, exif, processing_meta',
+      )
+      .in('photo_id', photoIds)
+      .is('processing_meta->>bin_id', null),
+  ])
+  if (photoErr || filesErr) throw photoErr || filesErr
+
+  const filesByPhoto = new Map<string, PhotoFileRow[]>()
+  for (const row of (fileRows ?? []) as PhotoFileRow[]) {
+    const list = filesByPhoto.get(row.photo_id) ?? []
+    list.push(row)
+    filesByPhoto.set(row.photo_id, list)
+  }
+
+  const activeJobs: PhotoJob[] = []
+  const items: ClaimedWorkerBatch['items'] = []
+
+  for (const job of batch) {
+    const row = (photoRows ?? []).find((r) => r.global_photo_id === job.photoId)
+    let action: 'cull' | 'retouch' | 'skip' = 'skip'
+    if (manual) {
+      const meta = asRec(row?.metadata)
+      if (asRec(meta?.ai_retouch)?.run_id === runId) continue
+      if (
+        !row ||
+        row.upload_source === 'customer_qr' ||
+        meta?.bin_id ||
+        meta?.pending_upload ||
+        row.original_file_id !== job.originalId ||
+        row.retouched_file_id !== job.displayId
+      ) {
+        skipped.add(job.photoId)
+        continue
+      }
+      if (cull && asRec(meta?.ai_cull)?.run_id !== runId) action = 'cull'
+      else if (
+        !cull ||
+        (retouch &&
+          String(asRec(meta?.ai_cull)?.status).startsWith('SELECTED_') &&
+          (!asRec(meta?.ai_retouch)?.engine_version || manual.forceRetouch))
+      ) {
+        action = 'retouch'
+      } else {
+        continue
+      }
+    } else {
+      action = nextUploadAction(job, row, enabled)
+      if (action === 'skip') continue
+    }
+
+    const fList = filesByPhoto.get(job.photoId) ?? []
+    const first = getFirstVersionFiles(fList)
+    const src = first?.byBranch.original ?? first?.byBranch.display ?? fList[0]
+    if (!src) {
+      skipped.add(job.photoId)
+      continue
+    }
+
+    const dl = await resolveOriginalDownloadForWorker(src, projectId, job.photoId)
+    const cap = asRec(first?.byBranch.original?.exif)?.captured_at ?? asRec(src.exif)?.captured_at
+    const tsStr = typeof cap === 'string' && cap ? cap : String(src.created_at || row?.updated_at || '')
+    const ts = !Number.isNaN(Date.parse(tsStr)) ? Date.parse(tsStr) / 1000 : Date.now() / 1000
+
+    done.delete(job.photoId)
+    activeJobs.push(job)
+    items.push({
+      photoId: job.photoId,
+      action,
+      downloadUrl: dl.url,
+      requiresWorkerAuth: dl.requiresWorkerAuth,
+      timestamp: ts,
+      fileName: String(src.original_file_name || src.file_name || `${job.photoId}.jpg`),
+    })
+  }
+
+  // Acknowledge any jobs in the batch that were already finished or skipped.
+  const finishedOrSkipped = batch.filter((j) => done.has(j.photoId) || skipped.has(j.photoId))
+  if (finishedOrSkipped.length) {
+    await queue.acknowledgeBatch(finishedOrSkipped, { done, skipped })
+  }
+
+  if (!activeJobs.length) return null
+
+  items.sort((a, b) => a.timestamp - b.timestamp || a.photoId.localeCompare(b.photoId))
+  const lease = createWorkerLease(activeJobs, workerName)
+  return {
+    leaseId: lease.leaseId,
+    projectId,
+    runId: runId ?? null,
+    sessionId: `project-${projectId}`,
+    cull: items.some((i) => i.action === 'cull'),
+    retouch,
+    forceRetouch: manual?.forceRetouch === true,
+    config,
+    items,
+  }
+}
+
+export async function completeWorkerBatch(params: {
+  leaseId: string
+  workerName?: string
+  engineVersion?: string
+  cullDecisions?: WorkerCullDecision[]
+  retouchedPhotos?: Array<{
+    photoId: string
+    payload: RetouchServicePayload
+  }>
+  failedPhotoIds?: string[]
+}): Promise<{
+  persistedRetouched: number
+  persistedCulled: number
+  failed: number
+  errors: Array<{ photoId: string; error: string }>
+}> {
+  if (params.workerName || params.engineVersion) {
+    recordWorkerHeartbeat(params.workerName || 'Mac Worker', params.engineVersion || 'v5.1.2')
+  }
+
+  const lease = getWorkerLease(params.leaseId)
+  if (!lease) throw new Error('Lease expired or not found')
+  releaseWorkerLease(params.leaseId)
+
+  const batch = lease.jobs
+  const { projectId, runId } = batch[0]
+  const manual = runId ? queue.manualOptions(projectId, runId) : undefined
+  const config = manual?.config ?? (await settings(projectId))
+  const expectedFiles = new Map(batch.map((j) => [j.photoId, j]))
+  const done = new Set<string>()
+  const errors: Array<{ photoId: string; error: string }> = []
+  let persistedCulled = 0
+  let persistedRetouched = 0
+
+  const cullDecisions = Array.isArray(params.cullDecisions) ? params.cullDecisions : []
+  const retouchedPhotos = Array.isArray(params.retouchedPhotos) ? params.retouchedPhotos : []
+  const retouchedMap = new Map(retouchedPhotos.map((r) => [r.photoId, r.payload]))
+  const failedSet = new Set(Array.isArray(params.failedPhotoIds) ? params.failedPhotoIds : [])
+
+  if (cullDecisions.length) {
+    const cullRes = await persistWorkerCullDecisions({
+      projectId,
+      decisions: cullDecisions,
+      runId,
+      expectedFiles,
+    })
+    errors.push(...cullRes.errors)
+    for (const dec of cullDecisions) {
+      if (!cullRes.savedIds.has(dec.photo_id)) continue
+      persistedCulled += 1
+      const isSelected = dec.status === 'SELECTED_BEST' || dec.status === 'SELECTED_BEST_FALLBACK'
+      // Culled photos (or selected photos when retouch is disabled) are complete now.
+      if (!isSelected || (!retouchedMap.has(dec.photo_id) && !failedSet.has(dec.photo_id))) {
+        done.add(dec.photo_id)
+      }
+    }
+  }
+
+  for (const [photoId, payload] of retouchedMap.entries()) {
+    if (!expectedFiles.has(photoId)) continue
+    try {
+      await persistRetouchedPhotoResult({
+        projectId,
+        photoId,
+        config,
+        payload,
+        runId,
+        expectedFile: expectedFiles.get(photoId),
+      })
+      persistedRetouched += 1
+      done.add(photoId)
+    } catch (err) {
+      errors.push({ photoId, error: err instanceof Error ? err.message : 'Persist failed' })
+    }
+  }
+
+  for (const pid of failedSet) {
+    done.delete(pid)
+  }
+
+  await queue.acknowledgeBatch(batch, { done })
+
+  return {
+    persistedRetouched,
+    persistedCulled,
+    failed: batch.length - done.size,
+    errors,
+  }
 }

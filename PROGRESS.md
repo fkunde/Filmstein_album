@@ -243,3 +243,22 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
 - 手动批次记录提交时的参数、文件版本和任务进度，与自动上传共用单实例队列。进度保存在 `storage/photo-jobs`，依赖常驻 Node 进程与持久化磁盘。服务离线时等待恢复，其他处理错误最多重试三次。
 - 工作台中、英、德三语面板显示已处理数量与跳过、失败计数。接口说明见 `docs/ios-ai-retouch-api.md`。
 - 按用户要求，本次未运行验证。
+
+### 2026-12-15 (确定 Mac M4 Max 本地跑引擎 + 线上跨机远程密钥校验)
+- 用户明确架构分工：**AI 修图与连拍优选引擎留在 Mac M4 Max 本地运行**，线上只部署与 Git 同步的网页改动（已按要求清理本地未提交的 `ops/` 与 Linux 独立 worker 部署限制脚本）。
+- **跨机安全调用支持（`SNAPFLARE_RETOUCH_SECRET`）**：
+  - [ai-lab/retouch_service/server.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/server.py)：支持环境变量 `SNAPFLARE_RETOUCH_SECRET`（使用 `hmac.compare_digest` 校验 `X-Snapflare-Retouch-Secret` 或 `Authorization: Bearer`；未设置时仅本地开发免鉴权）；
+  - [src/lib/aiRetouch.ts](file:///Users/yuki/filmstein_album/src/lib/aiRetouch.ts)、[src/lib/aiRetouchConfig.ts](file:///Users/yuki/filmstein_album/src/lib/aiRetouchConfig.ts) 与 [app/api/ai/retouch/preview/route.ts](file:///Users/yuki/filmstein_album/app/api/ai/retouch/preview/route.ts)：所有上游 `/health`、`/v1/retouch`、`/v1/cull-batch` 请求自动附带 `X-Snapflare-Retouch-Secret`，健康检查超时放宽至 `3.5s` 以适配跨区加密隧道；
+  - 新增 Mac 双击一键启动脚本 [ai-lab/retouch_service/start_mac_engine.command](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/start_mac_engine.command)（自动加载仓库外的 `~/.snapflare-retouch.env`，确保密钥永不入库）。
+- **验证通过**：`npx tsc --noEmit` 0 报错、`npm test` **65/65 全过**、Python E2E `test_service.py` **7/7 全过**（含 `401` 拦截与密钥放行测试）、`npx next build --webpack` 通过。
+
+### 2026-12-15 (方案 B 落地：零隧道「云端派单 + Mac 终端主动出站拉活」+ 网页端一键生成/重置密钥)
+- **彻底去除公网 IP / 内网穿透需求**：改为 Mac Terminal 仅发起出站 HTTPS 请求拉取云端队列、经 R2 5 分钟短效签名直链下载原图（不经 1 GB 源站流量/内存）、Mac 本地跑 V5.1.2 修图与连拍优选后回传 1920px 精修图与筛选结果。
+- **服务端密钥管理与派单 API（零数据库迁移、空闲 0 次 Supabase 查询）**：
+  - [src/lib/retouchWorkerStore.ts](file:///Users/yuki/filmstein_album/src/lib/retouchWorkerStore.ts)：仅落盘密钥 SHA-256 哈希于持久目录 `storage/photo-jobs/worker-auth.json`（权限 `0600`），内存维护 35s 在线心跳与 4 分钟批次租约防重复领活；
+  - [app/api/admin/retouch-worker-key/route.ts](file:///Users/yuki/filmstein_album/app/api/admin/retouch-worker-key/route.ts)：管理员一键查看状态 / 生成或重置 `sfwk_...` 密钥 / 吊销密钥；
+  - [app/api/retouch-worker/claim/route.ts](file:///Users/yuki/filmstein_album/app/api/retouch-worker/claim/route.ts)、[app/api/retouch-worker/complete/route.ts](file:///Users/yuki/filmstein_album/app/api/retouch-worker/complete/route.ts)、[app/api/retouch-worker/file/route.ts](file:///Users/yuki/filmstein_album/app/api/retouch-worker/file/route.ts)：安全派单、R2 直链签发、精修结果回传入库（自动生成 `thumb` + 水印 `client_preview` 并 100% 保留 `v1` 原图）。
+- **网页后台与 Mac 终端脚本**：
+  - [src/components/AiRetouchPanel.tsx](file:///Users/yuki/filmstein_album/src/components/AiRetouchPanel.tsx) 新增「连接 Mac 引擎」页签（实时在线状态、一键复制访问地址、一键生成/重置/吊销密钥、一键复制 Mac 终端启动命令）；
+  - [ai-lab/retouch_service/worker.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/worker.py) & [start_mac_worker.command](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/start_mac_worker.command)：支持 `--server` / `--key` 传参或交互式输入（可选保存至仓库外 `~/.snapflare-worker.env` 权限 `600`），断网自动退避重连。
+- **全量验证通过**：`npx tsc --noEmit` 0 报错、`npm test` **67/67 全过**（含 [tests/retouchWorkerStore.test.mts](file:///Users/yuki/filmstein_album/tests/retouchWorkerStore.test.mts)）、Python Pull Worker E2E [test_worker.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/test_worker.py) 通过、`npx next build --webpack` 通过。未擅自提交/推送。

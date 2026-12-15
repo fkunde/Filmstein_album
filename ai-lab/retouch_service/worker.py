@@ -1,0 +1,465 @@
+"""Snapflare Mac Local Pull Worker — Outbound HTTPS AI Retouch & Burst Culling Client.
+
+Runs directly on the photographer's Mac (M4 Max) in Terminal.
+Makes ONLY outbound HTTPS requests to the Snapflare server:
+  - Zero public IP, zero port forwarding, zero Tailscale/Cloudflare Tunnel needed.
+  - Downloads originals directly via short-lived R2 presigned URLs.
+  - Runs V5.1.2 retouch + burst blink culling locally on Mac CPU.
+  - Uploads compact 1920px JPEG + explainable JSON params back to Snapflare.
+
+Usage:
+  PYTHONPATH=ai-lab ai-lab/private/bench/bin/python -m retouch_service.worker \\
+    --server https://snapflare.filmstein.com --key sfwk_...
+
+Or run without flags for interactive Terminal prompt (with optional save to ~/.snapflare-worker.env).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import json
+import os
+import platform
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from retouch_v3.version import ENGINE_VERSION
+from .pipeline import RetouchEngineAdapter, RetouchRequestOptions, decode_bytes_to_srgb
+
+DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
+
+
+def _ts() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+def _load_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.exists():
+        return values
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k:
+            values[k] = v
+    return values
+
+
+def _save_env_file(path: Path, server_url: str, worker_key: str) -> None:
+    content = (
+        "# Snapflare Mac Pull Worker credentials (kept outside git repo)\n"
+        f'SNAPFLARE_SERVER_URL="{server_url}"\n'
+        f'SNAPFLARE_WORKER_KEY="{worker_key}"\n'
+    )
+    path.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _normalize_server_url(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if not url:
+        return ""
+    if not url.startswith("http://") and not url.startswith("https://"):
+        url = "https://" + url
+    return url
+
+
+def _http_json(
+    url: str,
+    worker_key: str,
+    body: dict[str, Any],
+    timeout: float = 120.0,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Snapflare-Worker-Key": worker_key,
+            "User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"error": raw[:300]}
+        return exc.code, parsed
+
+
+def _download_photo_bytes(
+    server_url: str,
+    download_url: str,
+    requires_worker_auth: bool,
+    worker_key: str,
+    timeout: float = 90.0,
+) -> bytes:
+    full_url = (
+        urllib.parse.urljoin(server_url + "/", download_url.lstrip("/"))
+        if download_url.startswith("/")
+        else download_url
+    )
+    headers = {"User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}"}
+    if requires_worker_auth:
+        headers["X-Snapflare-Worker-Key"] = worker_key
+    req = urllib.request.Request(full_url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def process_claimed_job(
+    job: dict[str, Any],
+    server_url: str,
+    worker_key: str,
+    adapter: RetouchEngineAdapter,
+    get_landmarker: Any,
+) -> dict[str, Any]:
+    """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
+    lease_id = str(job["leaseId"])
+    session_id = str(job.get("sessionId") or f"project-{job.get('projectId', 'default')}")
+    cfg = job.get("config") or {}
+    items = list(job.get("items") or [])
+    do_cull = bool(job.get("cull"))
+    do_retouch = bool(job.get("retouch"))
+
+    print(
+        f"[{_ts()}] 领到批次 {lease_id[:8]} | 项目 {str(job.get('projectId', ''))[:8]} | "
+        f"{len(items)} 张 | 筛选={do_cull} 修图={do_retouch}",
+        flush=True,
+    )
+
+    downloaded: dict[str, bytes] = {}
+    failed_ids: list[str] = []
+
+    for idx, item in enumerate(items, start=1):
+        pid = str(item["photoId"])
+        fname = str(item.get("fileName") or pid)
+        try:
+            t0 = time.perf_counter()
+            raw = _download_photo_bytes(
+                server_url=server_url,
+                download_url=str(item["downloadUrl"]),
+                requires_worker_auth=bool(item.get("requiresWorkerAuth")),
+                worker_key=worker_key,
+            )
+            downloaded[pid] = raw
+            dt_ms = (time.perf_counter() - t0) * 1000
+            print(
+                f"  [{idx}/{len(items)}] 下载原图 {fname} ({len(raw) / 1024 / 1024:.2f} MB, {dt_ms:.0f} ms)",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"  [{idx}/{len(items)}] 下载失败 {fname}: {exc}", flush=True)
+            failed_ids.append(pid)
+
+    cull_decisions: list[dict[str, Any]] = []
+    retouch_targets: list[dict[str, Any]] = []
+
+    cull_items = [it for it in items if it.get("action") == "cull" and str(it["photoId"]) in downloaded]
+    direct_retouch_items = [
+        it for it in items if it.get("action") == "retouch" and str(it["photoId"]) in downloaded
+    ]
+
+    if cull_items:
+        from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
+
+        lm = get_landmarker()
+        culler = BurstCullerSession(
+            max_gap_sec=2.5,
+            max_burst_span_sec=5.5,
+            max_burst_size=7,
+            burst_sim_threshold=0.85,
+            drop_single_blink=True,
+        )
+        bursts: list[dict[str, Any]] = []
+        item_map = {str(it["photoId"]): it for it in cull_items}
+        for it in cull_items:
+            pid = str(it["photoId"])
+            try:
+                rgb_u8, _ = decode_bytes_to_srgb(downloaded[pid], max_edge=1600)
+                ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
+                rep = analyze_frame_quality(
+                    rgb_u8,
+                    landmarker=lm,
+                    photo_id=pid,
+                    timestamp=ts_val,
+                    yunet_path=adapter.yunet_path,
+                )
+                bursts.extend(culler.ingest(rep))
+            except Exception as exc:
+                print(f"  筛选失败 {pid}: {exc}", flush=True)
+                failed_ids.append(pid)
+        bursts.extend(culler.flush())
+        cull_decisions = [d for b in bursts for d in b["decisions"]]
+
+        selected_n = 0
+        culled_n = 0
+        for dec in cull_decisions:
+            st = str(dec.get("status") or "")
+            if st in ("SELECTED_BEST", "SELECTED_BEST_FALLBACK"):
+                selected_n += 1
+                if do_retouch and str(dec["photo_id"]) in item_map:
+                    retouch_targets.append(item_map[str(dec["photo_id"])])
+            else:
+                culled_n += 1
+        print(
+            f"  连拍筛选完成: {len(bursts)} 组 | 保留 {selected_n} 张 | 隐藏 {culled_n} 张",
+            flush=True,
+        )
+
+    retouch_targets.extend(direct_retouch_items)
+
+    retouched_photos: list[dict[str, Any]] = []
+    if do_retouch and retouch_targets:
+        for idx, it in enumerate(retouch_targets, start=1):
+            pid = str(it["photoId"])
+            fname = str(it.get("fileName") or pid)
+            try:
+                opts = RetouchRequestOptions(
+                    max_edge=1920,
+                    jpeg_quality=91,
+                    preset=str(cfg.get("preset") or "clean_tech_cool"),
+                    intensity=float(cfg.get("intensity", 1.0)),
+                    skin_smooth_strength=float(cfg.get("skin_smooth_strength", 0.54)),
+                    enable_crop_2a=bool(cfg.get("enable_crop_2a", True)),
+                    enable_screen_moire=bool(cfg.get("enable_screen_moire", True)),
+                    session_id=session_id,
+                    timestamp=float(it["timestamp"]) if it.get("timestamp") is not None else None,
+                )
+                res = adapter.process_bytes(downloaded[pid], opts)
+                route = (res.params.get("scene_route") or {}).get("route", "default")
+                print(
+                    f"  [修图 {idx}/{len(retouch_targets)}] {fname} -> route={route}, "
+                    f"{res.timing_ms['total']:.0f} ms, {len(res.jpeg_bytes) / 1024:.0f} KB, "
+                    f"QC={'OK' if res.qc.get('passed') else 'WARN'}",
+                    flush=True,
+                )
+                retouched_photos.append(
+                    {
+                        "photoId": pid,
+                        "payload": {
+                            "engine_version": res.params.get("engine_version", ENGINE_VERSION),
+                            "width": res.width,
+                            "height": res.height,
+                            "jpeg_bytes": len(res.jpeg_bytes),
+                            "timing_ms": res.timing_ms,
+                            "qc": res.qc,
+                            "brand_meta": res.brand_meta,
+                            "skin_retouch_meta": res.skin_retouch_meta,
+                            "screen_moire_meta": res.screen_moire_meta,
+                            "params": res.params,
+                            "image_base64": base64.b64encode(res.jpeg_bytes).decode("ascii"),
+                        },
+                    }
+                )
+            except Exception as exc:
+                print(f"  [修图失败] {fname}: {exc}", flush=True)
+                failed_ids.append(pid)
+
+    return {
+        "leaseId": lease_id,
+        "cullDecisions": cull_decisions,
+        "retouchedPhotos": retouched_photos,
+        "failedPhotoIds": sorted(set(failed_ids)),
+    }
+
+
+def _resolve_credentials(args: argparse.Namespace) -> tuple[str, str]:
+    saved = _load_env_file(args.env_file) if not args.no_saved else {}
+    server = _normalize_server_url(
+        args.server
+        or os.environ.get("SNAPFLARE_SERVER_URL", "")
+        or saved.get("SNAPFLARE_SERVER_URL", "")
+    )
+    key = (
+        args.key
+        or os.environ.get("SNAPFLARE_WORKER_KEY", "")
+        or saved.get("SNAPFLARE_WORKER_KEY", "")
+    ).strip()
+
+    prompted = False
+    if not server:
+        prompted = True
+        entered = input("请输入 Snapflare 访问地址 [https://snapflare.filmstein.com]: ").strip()
+        server = _normalize_server_url(entered or "https://snapflare.filmstein.com")
+    if not key:
+        prompted = True
+        key = getpass.getpass("请输入网页后台生成的连接密钥 (Worker Key，输入时不回显): ").strip()
+
+    if not server or not key:
+        print("错误：必须提供访问地址和连接密钥。", file=sys.stderr)
+        sys.exit(2)
+
+    if prompted and not args.no_save and sys.stdin.isatty():
+        ans = input(f"是否保存地址与密钥到 {args.env_file}（下次免重输，仅本机可读）[Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            _save_env_file(args.env_file, server, key)
+            print(f"已保存到 {args.env_file}（权限 600）", flush=True)
+
+    return server, key
+
+
+def main() -> None:
+    default_name = f"{socket.gethostname().split('.')[0]} ({platform.machine()})"
+    default_yunet = (
+        Path("ai-lab/retouch_service/models/yunet.onnx")
+        if Path("ai-lab/retouch_service/models/yunet.onnx").exists()
+        else Path("ai-lab/private/yunet.onnx")
+    )
+    parser = argparse.ArgumentParser(description="Snapflare Mac Local Pull Worker (Outbound HTTPS)")
+    parser.add_argument("--server", default="", help="Snapflare server URL, e.g. https://snapflare.filmstein.com")
+    parser.add_argument("--key", default="", help="Worker key generated in Snapflare web panel")
+    parser.add_argument("--name", default=default_name, help="Display name shown in web UI")
+    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Optional saved credentials file")
+    parser.add_argument("--no-saved", action="store_true", help="Ignore saved credentials and prompt")
+    parser.add_argument("--no-save", action="store_true", help="Do not prompt to save credentials")
+    parser.add_argument("--once", action="store_true", help="Claim and process at most one batch, then exit")
+    parser.add_argument("--yunet", type=Path, default=Path(os.environ.get("YUNET_PATH", str(default_yunet))))
+    parser.add_argument(
+        "--landmarker",
+        type=Path,
+        default=Path(os.environ.get("SNAPFLARE_LANDMARKER_PATH", "scripts/blink/face_landmarker.task")),
+    )
+    parser.add_argument(
+        "--vivo-logo",
+        type=Path,
+        default=Path(os.environ.get("VIVO_LOGO_PATH", "ai-lab/private/vivo_brand_logo.png")),
+    )
+    args = parser.parse_args()
+
+    server_url, worker_key = _resolve_credentials(args)
+
+    print("============================================================", flush=True)
+    print(f" Snapflare Mac 本地修图引擎 ({ENGINE_VERSION}) — 主动拉取模式", flush=True)
+    print(f" 云相册地址: {server_url}", flush=True)
+    print(f" 本机标识:   {args.name}", flush=True)
+    print(" 模式:       仅出站 HTTPS（无需公网 IP / 无需内网穿透）", flush=True)
+    print("============================================================", flush=True)
+
+    adapter = RetouchEngineAdapter(
+        yunet_path=args.yunet,
+        vivo_logo_path=args.vivo_logo if args.vivo_logo.exists() else None,
+    )
+
+    lm_holder: dict[str, Any] = {"instance": None}
+
+    def get_landmarker() -> Any:
+        if lm_holder["instance"] is None:
+            if not args.landmarker.exists():
+                raise FileNotFoundError(f"FaceLandmarker model not found: {args.landmarker}")
+            from realtime_pipeline.quality_cull import create_face_landmarker
+
+            lm_holder["instance"] = create_face_landmarker(args.landmarker, num_faces=16)
+        return lm_holder["instance"]
+
+    claim_url = f"{server_url}/api/retouch-worker/claim"
+    complete_url = f"{server_url}/api/retouch-worker/complete"
+    connected_announced = False
+    consecutive_errors = 0
+
+    try:
+        while True:
+            try:
+                code, res = _http_json(
+                    claim_url,
+                    worker_key,
+                    {"workerName": args.name, "engineVersion": ENGINE_VERSION},
+                    timeout=30.0,
+                )
+            except Exception as exc:
+                consecutive_errors += 1
+                wait_s = min(15.0, 3.0 * consecutive_errors)
+                print(f"[{_ts()}] 连接云端失败（{exc}），{wait_s:.0f}s 后自动重连...", flush=True)
+                time.sleep(wait_s)
+                continue
+
+            if code == 401:
+                print(
+                    f"[{_ts()}] ❌ 密钥验证失败（401）！请在云相册后台「修图与筛选 → 连接 Mac 引擎」生成/确认密钥。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(1)
+
+            if code != 200 or not res.get("success"):
+                consecutive_errors += 1
+                wait_s = min(15.0, 3.0 * consecutive_errors)
+                print(
+                    f"[{_ts()}] 云端返回异常 HTTP {code}: {res.get('error', res)}，{wait_s:.0f}s 后重试...",
+                    flush=True,
+                )
+                time.sleep(wait_s)
+                continue
+
+            consecutive_errors = 0
+            if not connected_announced:
+                connected_announced = True
+                print(f"[{_ts()}] ✅ 已成功连上云相册！等待待修照片（按 Ctrl+C 安全退出）...", flush=True)
+
+            job = res.get("job")
+            if not job:
+                if args.once:
+                    print(f"[{_ts()}] 当前队列为空（--once 模式退出）。", flush=True)
+                    break
+                poll_ms = int(res.get("pollAfterMs") or 6000)
+                time.sleep(max(1.0, min(15.0, poll_ms / 1000.0)))
+                continue
+
+            t_batch = time.perf_counter()
+            completion = process_claimed_job(
+                job=job,
+                server_url=server_url,
+                worker_key=worker_key,
+                adapter=adapter,
+                get_landmarker=get_landmarker,
+            )
+            completion["workerName"] = args.name
+            completion["engineVersion"] = ENGINE_VERSION
+
+            try:
+                c_code, c_res = _http_json(complete_url, worker_key, completion, timeout=120.0)
+                dt_s = time.perf_counter() - t_batch
+                if c_code == 200 and c_res.get("success"):
+                    print(
+                        f"[{_ts()}] ✅ 批次完成 ({dt_s:.1f}s) | 入库精修 {c_res.get('persistedRetouched', 0)} 张 | "
+                        f"写入筛选 {c_res.get('persistedCulled', 0)} 张 | 失败 {c_res.get('failed', 0)} 张",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[{_ts()}] ⚠️ 回传结果异常 HTTP {c_code}: {c_res}",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[{_ts()}] ⚠️ 回传云端失败（任务会在租约到期后自动重试）: {exc}", flush=True)
+
+            if args.once:
+                break
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        print(f"\n[{_ts()}] 已安全停止 Mac 修图引擎。", flush=True)
+
+
+if __name__ == "__main__":
+    main()

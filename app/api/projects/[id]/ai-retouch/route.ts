@@ -8,6 +8,7 @@ import {
   revertPhotoAiRetouch,
 } from '@/lib/aiRetouch'
 import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
+import { isPullWorkerConfigured } from '@/lib/retouchWorkerStore'
 import { supabase } from '@/lib/supabase/server'
 
 type RouteContext = { params: Promise<{ id: string }> }
@@ -85,6 +86,10 @@ export async function POST(req: Request, context: RouteContext) {
 
     const body = (await req.json()) as Record<string, unknown>
     const action = String(body.action || '')
+    if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1' &&
+        ['retouch_photos', 'cull_and_retouch', 'save_config'].includes(action)) {
+      return Response.json({ success: false, error: 'Processing is paused on this server.' }, { status: 503 })
+    }
     const existingVisual = asRecord(permission.projectRow?.visual_settings) ?? {}
     const currentConfig = extractProjectAiRetouchConfig(existingVisual)
 
@@ -144,7 +149,12 @@ export async function POST(req: Request, context: RouteContext) {
       ? extractProjectAiRetouchConfig({ ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) } })
       : currentConfig
 
-    if (screening || (action === 'retouch_photos' && (body.background === true || requestedIds?.length !== 1))) {
+    const usePullQueue = (await isPullWorkerConfigured()) && !process.env.SNAPFLARE_RETOUCH_URL
+    if (
+      screening ||
+      (action === 'retouch_photos' &&
+        (usePullQueue || body.background === true || requestedIds?.length !== 1))
+    ) {
       const result = await enqueueManual({
         projectId: id,
         config: effectiveConfig,

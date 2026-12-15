@@ -14,6 +14,7 @@ import io
 import json
 import os
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def main() -> None:
     try:
         # 1. Health & Presets
         code, health = _http_json(f"{base}/health")
-        assert code == 200 and health["status"] == "ok" and health["engine_version"] == "v5.0", health
+        assert code == 200 and health["status"] == "ok" and health["engine_version"] == "v5.1.2", health
         code, presets = _http_json(f"{base}/presets")
         assert code == 200 and "clean_tech_cool" in presets["presets"], presets
         print("PASS 1/5: GET /health & /presets", health)
@@ -63,7 +64,7 @@ def main() -> None:
                 "return_mode": "json_b64",
             },
         )
-        assert code == 200 and res["engine_version"] == "v5.0"
+        assert code == 200 and res["engine_version"] == "v5.1.2"
         assert res["params"]["scene"]["type"] == "clean_neutral", res["params"]["scene"]
         assert res["params"]["scene_route"]["route"] in ("outdoor_overcast", "outdoor_sunny", "default_clean_adaptive"), res["params"]["scene_route"]
         assert abs(res["params"]["global"]["temperature_shift"]) <= 75.0, res["params"]["global"]
@@ -88,7 +89,7 @@ def main() -> None:
         with urllib.request.urlopen(req, timeout=30) as resp:
             assert resp.status == 200
             assert resp.headers.get("Content-Type") == "image/jpeg"
-            assert resp.headers.get("X-Snapflare-Engine") == "v5.0"
+            assert resp.headers.get("X-Snapflare-Engine") == "v5.1.2"
             jpg_out = resp.read()
             with Image.open(io.BytesIO(jpg_out)) as im:
                 assert max(im.size) == 1920
@@ -140,13 +141,39 @@ def main() -> None:
         statuses = {d["status"] for d in r_cull["decisions"]}
         assert "SELECTED_BEST" in statuses or "SELECTED_BEST_FALLBACK" in statuses, statuses
         print(
-            f"PASS 6/6: POST /v1/cull-batch -> bursts={r_cull['burst_count']}, "
+            f"PASS 6/7: POST /v1/cull-batch -> bursts={r_cull['burst_count']}, "
             f"decisions={[d['status'] for d in r_cull['decisions']]}"
         )
-        print("\nALL 6/6 E2E SERVICE TESTS PASSED!")
     finally:
         srv.shutdown()
         srv.server_close()
+
+    # 7. Shared-secret auth guard for remote Mac worker tunnel
+    srv_auth = create_server(adapter, host="127.0.0.1", port=0, secret="test-mac-secret-999")
+    auth_port = srv_auth.server_address[1]
+    t_auth = threading.Thread(target=srv_auth.serve_forever, daemon=True)
+    t_auth.start()
+    auth_base = f"http://127.0.0.1:{auth_port}"
+    try:
+        try:
+            urllib.request.urlopen(f"{auth_base}/health", timeout=10)
+            raise AssertionError("Expected 401 without secret")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401, exc.code
+
+        req_ok = urllib.request.Request(
+            f"{auth_base}/health",
+            headers={"X-Snapflare-Retouch-Secret": "test-mac-secret-999"},
+        )
+        with urllib.request.urlopen(req_ok, timeout=10) as resp:
+            assert resp.status == 200
+            h_ok = json.loads(resp.read().decode("utf-8"))
+            assert h_ok["status"] == "ok"
+        print("PASS 7/7: SNAPFLARE_RETOUCH_SECRET rejects 401 & accepts valid header")
+        print("\nALL 7/7 E2E SERVICE TESTS PASSED!")
+    finally:
+        srv_auth.shutdown()
+        srv_auth.server_close()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .version import ENGINE_VERSION
 from .brand import BrandProfile
 from .crop import estimate_conservative_straighten
 from .engine import estimate_skin_mask, linear_luma, srgb_u8_to_linear
@@ -1041,7 +1042,7 @@ def predict_v3_params(
     )
 
     return {
-        "engine_version": "v5.0",
+        "engine_version": ENGINE_VERSION,
         "exif": {
             "iso": iso,
             "f_number": exif_info.get("f_number"),
