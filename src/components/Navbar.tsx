@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, Copy, LogOut, Users } from "lucide-react";
+import { Check, Copy, LogOut, Settings, Users } from "lucide-react";
 import type { ReactNode } from "react";
 
 import SnapflareLogo from "@/components/SnapflareLogo";
@@ -130,6 +130,13 @@ const Navbar = ({ breadcrumb, actions }: { breadcrumb?: ReactNode; actions?: Rea
                   </div>
                 </div>
               </div>
+
+              <Button asChild variant="ghost" size="sm" className="w-full justify-start">
+                <Link href="/account" onClick={() => setMenuOpen(false)}>
+                  <Settings className="h-4 w-4" />
+                  Account settings
+                </Link>
+              </Button>
 
               <Button type="button" variant="ghost" size="sm" className="w-full justify-start" onClick={handleLogout}>
                 <LogOut className="h-4 w-4" />
