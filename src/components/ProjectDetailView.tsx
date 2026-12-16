@@ -1460,6 +1460,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
           open={!!editSection} section={editSection ?? undefined}
           onClose={() => setEditSection(null)}
           project={project}
+          photos={photos}
           onSaved={(updated) => setProject(updated)}
         />
       )}

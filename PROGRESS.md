@@ -261,4 +261,15 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
 - **网页后台与 Mac 终端脚本**：
   - [src/components/AiRetouchPanel.tsx](file:///Users/yuki/filmstein_album/src/components/AiRetouchPanel.tsx) 新增「连接 Mac 引擎」页签（实时在线状态、一键复制访问地址、一键生成/重置/吊销密钥、一键复制 Mac 终端启动命令）；
   - [ai-lab/retouch_service/worker.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/worker.py) & [start_mac_worker.command](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/start_mac_worker.command)：支持 `--server` / `--key` 传参或交互式输入（可选保存至仓库外 `~/.snapflare-worker.env` 权限 `600`），断网自动退避重连。
-- **全量验证通过**：`npx tsc --noEmit` 0 报错、`npm test` **67/67 全过**（含 [tests/retouchWorkerStore.test.mts](file:///Users/yuki/filmstein_album/tests/retouchWorkerStore.test.mts)）、Python Pull Worker E2E [test_worker.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/test_worker.py) 通过、`npx next build --webpack` 通过。未擅自提交/推送。
+- **全量验证通过**：`npx tsc --noEmit` 0 报错、`npm test` **67/67 全过**（含 [tests/retouchWorkerStore.test.mts](file:///Users/yuki/filmstein_album/tests/retouchWorkerStore.test.mts)）、Python Pull Worker E2E [test_worker.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/test_worker.py) 通过、`npx next build --webpack` 通过。已推送至 `origin/main`（`c578736` + 队列残留状态修复 `a0e1398`）。
+
+### 2026-12-16 (封面图自动压缩为 500 × 500 px + 支持自定义相册内部照片为封面)
+- **统一封面压缩管线（[src/lib/projectCover.ts](file:///Users/yuki/filmstein_album/src/lib/projectCover.ts)）**：
+  - 无论本地上传原图（放宽至 25 MB）还是选取相册内部照片，均经 `sharp` 自动按 EXIF 旋转校正、智能聚焦（`attention`）居中裁切为标准 `500 × 500 px` 高质量 JPEG（确保 `≤ 1 MB`）。
+- **后端接口升级（[app/api/projects/[id]/assets/route.ts](file:///Users/yuki/filmstein_album/app/api/projects/[id]/assets/route.ts)）**：
+  - 补全项目级管理权限校验与 `invalidateProjectReadCaches`；
+  - 新增 JSON 模式 `{ assetType: "cover", photoId }`，直接读取相册内对应照片的最新展示/原图版本压缩并写入 `projects/{id}/assets/cover.jpg`，同步更新 `project_assets.cover`（记录 `source_photo_id`）与 `cover_url`。
+- **双入口前端交互（支持中/英/德三语）**：
+  - [ProjectEditDialog.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectEditDialog.tsx)：封面设置区新增「从相册选择」按钮，展开相册缩略图网格与文件名搜索，一键选中压缩为封面；
+  - [PhotoPreviewModal.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoPreviewModal.tsx)：摄影师大图预览顶部新增「设为封面」快捷按钮，看图时一键设为相册封面。
+- **验证通过**：`npx tsc --noEmit` 0 报错、`npm test` **68/68 全过**（含 [tests/projectCover.test.mts](file:///Users/yuki/filmstein_album/tests/projectCover.test.mts)）、`npx next build --webpack` 通过。未擅自提交/推送。

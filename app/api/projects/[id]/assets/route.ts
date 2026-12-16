@@ -1,10 +1,19 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3'
+import { promises as fs } from 'node:fs'
+import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { r2 } from '@/lib/r2/client'
 import { supabase } from '@/lib/supabase/server'
 import { requireAdminApiAuth } from '@/lib/auth/session'
+import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
+import { getLatestVersionFiles, type PhotoFileRow } from '@/lib/photoVersions'
+import {
+  buildCompressedCoverBuffer,
+  COVER_INPUT_MAX_BYTES,
+} from '@/lib/projectCover'
+import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
+import { resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
 
 const ASSET_RULES: Record<string, { maxBytes: number; mime: RegExp }> = {
-  cover: { maxBytes: 1024 * 1024, mime: /^image\/(jpeg|jpg|png|webp)$/i },
+  cover: { maxBytes: COVER_INPUT_MAX_BYTES, mime: /^image\/(jpeg|jpg|png|webp)$/i },
   banner: { maxBytes: 1024 * 1024, mime: /^image\/(jpeg|jpg|png|webp)$/i },
   splash_poster: { maxBytes: 5 * 1024 * 1024, mime: /^image\/(jpeg|jpg|png|webp)$/i },
   loading_gif: { maxBytes: 10 * 1024 * 1024, mime: /^image\/gif$/i },
@@ -13,12 +22,208 @@ const ASSET_RULES: Record<string, { maxBytes: number; mime: RegExp }> = {
 
 type RouteContext = { params: Promise<{ id: string }> }
 
+async function readPhotoFileBuffer(fileRow: PhotoFileRow): Promise<Buffer> {
+  const provider = String(fileRow.storage_provider || '')
+  const objectKey = String(fileRow.object_key || '')
+
+  if (provider === 'local' && objectKey) {
+    try {
+      const readLocal: (p: string) => Promise<Buffer> = fs.readFile
+      return await readLocal(objectKey)
+    } catch {
+      // Fall through to public URL
+    }
+  }
+
+  if (provider === 'r2' && objectKey) {
+    const bucket = String(fileRow.bucket_name || process.env.R2_BUCKET_NAME || '')
+    const base = (
+      process.env.R2_PUBLIC_BASE_URL ||
+      process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL ||
+      ''
+    ).replace(/\/+$/, '')
+    const key = base && objectKey.startsWith(`${base}/`) ? objectKey.slice(base.length + 1) : objectKey
+    if (bucket && key && !key.startsWith('http://') && !key.startsWith('https://')) {
+      try {
+        const res = await r2.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        if (res.Body) {
+          const bytes = await res.Body.transformToByteArray()
+          return Buffer.from(bytes)
+        }
+      } catch {
+        // Fall through to HTTP fetch
+      }
+    }
+  }
+
+  const publicUrl = resolvePhotoPublicUrl(fileRow as Record<string, unknown>)
+  if (publicUrl && (publicUrl.startsWith('http://') || publicUrl.startsWith('https://'))) {
+    const resp = await fetch(publicUrl, { cache: 'no-store' })
+    if (resp.ok) {
+      return Buffer.from(await resp.arrayBuffer())
+    }
+  }
+
+  throw new Error('Unable to read album photo source')
+}
+
+async function saveProjectAssetRecord(params: {
+  projectId: string
+  assetType: string
+  buffer: Buffer
+  contentType: string
+  ext: string
+  fileName: string
+  sourcePhotoId?: string
+}) {
+  const key = `projects/${params.projectId}/assets/${params.assetType}${params.ext}`
+  await r2.send(new PutObjectCommand({
+    Bucket: process.env.R2_BUCKET_NAME!,
+    Key: key,
+    Body: params.buffer,
+    ContentType: params.contentType,
+  }))
+
+  const base = (process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/, '')
+  const url = `${base}/${key}`
+
+  const { data: projectRow, error: projectError } = await supabase
+    .from('projects')
+    .select('project_assets')
+    .eq('id', params.projectId)
+    .maybeSingle()
+
+  if (projectError) throw new Error(projectError.message)
+
+  const projectAssets = typeof projectRow?.project_assets === 'object' && projectRow.project_assets !== null
+    ? projectRow.project_assets as Record<string, unknown>
+    : {}
+
+  const previousAsset = typeof projectAssets[params.assetType] === 'object' && projectAssets[params.assetType] !== null
+    ? projectAssets[params.assetType] as Record<string, unknown>
+    : {}
+
+  const versionToken = new Date().toISOString()
+
+  const nextAsset: Record<string, unknown> = {
+    ...previousAsset,
+    url,
+    file_name: params.fileName,
+    mime_type: params.contentType || null,
+    file_size_bytes: params.buffer.length,
+    version_token: versionToken,
+  }
+  if (params.sourcePhotoId) {
+    nextAsset.source_photo_id = params.sourcePhotoId
+  } else {
+    delete nextAsset.source_photo_id
+  }
+
+  const nextProjectAssets = {
+    ...projectAssets,
+    [params.assetType]: nextAsset,
+  }
+
+  const updates: Record<string, unknown> = { project_assets: nextProjectAssets }
+  if (params.assetType === 'cover') {
+    updates.cover_url = url
+  }
+
+  const { error: updateError } = await supabase
+    .from('projects')
+    .update(updates)
+    .eq('id', params.projectId)
+
+  if (updateError) throw new Error(updateError.message)
+
+  invalidateProjectReadCaches(params.projectId)
+
+  return {
+    assetType: params.assetType,
+    url,
+    fileName: params.fileName,
+    mimeType: params.contentType,
+    size: params.buffer.length,
+    versionToken,
+    ...(params.sourcePhotoId ? { sourcePhotoId: params.sourcePhotoId } : {}),
+  }
+}
+
 export async function POST(req: Request, context: RouteContext) {
   const auth = await requireAdminApiAuth()
   if (auth instanceof Response) return auth
 
   try {
     const { id } = await context.params
+    const permission = await getProjectPermissionContext(auth, id)
+    if (!permission.exists) {
+      return Response.json({ success: false, error: 'Project not found' }, { status: 404 })
+    }
+    if (!permission.canManageProject) {
+      return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
+    }
+
+    const contentTypeHeader = (req.headers.get('content-type') || '').toLowerCase()
+
+    // Mode 1: Pick an existing photo inside the album as cover (auto-compressed to 500x500 JPEG)
+    if (contentTypeHeader.includes('application/json')) {
+      const body = (await req.json().catch(() => ({}))) as Record<string, unknown>
+      const assetType = String(body.assetType || 'cover')
+      const photoId = String(body.photoId || '').trim()
+      if (assetType !== 'cover' || !photoId) {
+        return Response.json({ success: false, error: 'Invalid album cover selection request' }, { status: 400 })
+      }
+
+      const [{ data: photoRow, error: photoErr }, { data: fileRows, error: filesErr }] = await Promise.all([
+        supabase
+          .from('photos')
+          .select('global_photo_id')
+          .eq('project_id', id)
+          .eq('global_photo_id', photoId)
+          .is('metadata->>bin_id', null)
+          .maybeSingle(),
+        supabase
+          .from('photo_files')
+          .select('id, photo_id, branch_type, version_no, file_name, original_file_name, object_key, storage_provider, bucket_name, processing_meta')
+          .eq('photo_id', photoId)
+          .is('processing_meta->>bin_id', null),
+      ])
+
+      if (photoErr || filesErr) {
+        return Response.json({ success: false, error: (photoErr || filesErr)?.message || 'Query failed' }, { status: 500 })
+      }
+      if (!photoRow) {
+        return Response.json({ success: false, error: 'Photo not found in this album' }, { status: 404 })
+      }
+
+      const typedFiles = (fileRows ?? []) as PhotoFileRow[]
+      const latest = getLatestVersionFiles(typedFiles)
+      const sourceFile =
+        latest?.byBranch.display ??
+        latest?.byBranch.original ??
+        latest?.byBranch.thumb ??
+        typedFiles[0]
+      if (!sourceFile) {
+        return Response.json({ success: false, error: 'Photo file unavailable' }, { status: 404 })
+      }
+
+      const rawBuffer = await readPhotoFileBuffer(sourceFile)
+      const compressed = await buildCompressedCoverBuffer(rawBuffer)
+      const baseName = String(sourceFile.original_file_name || sourceFile.file_name || photoId).replace(/\.[^.]+$/, '')
+      const data = await saveProjectAssetRecord({
+        projectId: id,
+        assetType: 'cover',
+        buffer: compressed.buffer,
+        contentType: compressed.mimeType,
+        ext: '.jpg',
+        fileName: `${baseName}_cover.jpg`,
+        sourcePhotoId: photoId,
+      })
+
+      return Response.json({ success: true, data: { ...data, width: compressed.width, height: compressed.height } })
+    }
+
+    // Mode 2: Standard file upload (cover images are automatically compressed to 500x500 JPEG)
     const form = await req.formData()
     const file = form.get('file') as File | null
     const assetType = String(form.get('assetType') || '')
@@ -35,66 +240,33 @@ export async function POST(req: Request, context: RouteContext) {
       return Response.json({ success: false, error: 'Invalid file type' }, { status: 400 })
     }
 
-    const buffer = Buffer.from(await file.arrayBuffer())
-    const ext = file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.')) : ''
-    const key = `projects/${id}/assets/${assetType}${ext}`
-    await r2.send(new PutObjectCommand({
-      Bucket: process.env.R2_BUCKET_NAME!,
-      Key: key,
-      Body: buffer,
-      ContentType: file.type || 'application/octet-stream',
-    }))
+    const rawBuffer = Buffer.from(await file.arrayBuffer())
 
-    const base = (process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/, '')
-    const url = `${base}/${key}`
-
-    const { data: projectRow, error: projectError } = await supabase
-      .from('projects')
-      .select('project_assets')
-      .eq('id', id)
-      .maybeSingle()
-
-    if (projectError) {
-      return Response.json({ success: false, error: projectError.message }, { status: 500 })
-    }
-
-    const projectAssets = typeof projectRow?.project_assets === 'object' && projectRow.project_assets !== null
-      ? projectRow.project_assets as Record<string, unknown>
-      : {}
-
-    const previousAsset = typeof projectAssets[assetType] === 'object' && projectAssets[assetType] !== null
-      ? projectAssets[assetType] as Record<string, unknown>
-      : {}
-
-    const versionToken = new Date().toISOString()
-
-    const nextProjectAssets = {
-      ...projectAssets,
-      [assetType]: {
-        ...previousAsset,
-        url,
-        file_name: file.name,
-        mime_type: file.type || null,
-        file_size_bytes: file.size,
-        version_token: versionToken,
-      },
-    }
-
-    const updates: Record<string, unknown> = { project_assets: nextProjectAssets }
     if (assetType === 'cover') {
-      updates.cover_url = url
+      const compressed = await buildCompressedCoverBuffer(rawBuffer)
+      const baseName = (file.name || 'cover').replace(/\.[^.]+$/, '')
+      const data = await saveProjectAssetRecord({
+        projectId: id,
+        assetType: 'cover',
+        buffer: compressed.buffer,
+        contentType: compressed.mimeType,
+        ext: '.jpg',
+        fileName: `${baseName}.jpg`,
+      })
+      return Response.json({ success: true, data: { ...data, width: compressed.width, height: compressed.height } })
     }
 
-    const { error: updateError } = await supabase
-      .from('projects')
-      .update(updates)
-      .eq('id', id)
+    const ext = file.name.includes('.') ? file.name.slice(file.name.lastIndexOf('.')) : ''
+    const data = await saveProjectAssetRecord({
+      projectId: id,
+      assetType,
+      buffer: rawBuffer,
+      contentType: file.type || 'application/octet-stream',
+      ext,
+      fileName: file.name,
+    })
 
-    if (updateError) {
-      return Response.json({ success: false, error: updateError.message }, { status: 500 })
-    }
-
-    return Response.json({ success: true, data: { assetType, url, fileName: file.name, size: file.size, versionToken } })
+    return Response.json({ success: true, data })
   } catch (error) {
     return Response.json({ success: false, error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })
   }

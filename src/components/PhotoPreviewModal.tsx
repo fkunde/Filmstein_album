@@ -4,7 +4,7 @@ import { useTranslator } from "@/i18n/client";
 import SwipeTrack from "./SwipeTrack";
 import { useLayoutEffect,useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
-import { X, ChevronLeft, ChevronRight, Download, Heart, Trash2, Info, Loader2, Sparkles, RotateCcw, SplitSquareHorizontal } from "lucide-react";
+import { X, ChevronLeft, ChevronRight, Download, Heart, Trash2, Info, Loader2, Sparkles, RotateCcw, SplitSquareHorizontal, Image as ImageIcon, Check } from "lucide-react";
 import type { Photo, PhotoClientMarkDetail } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 import type { Project } from "@/data/mockData";
@@ -64,6 +64,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const [markingPrinted, setMarkingPrinted] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverDoneId, setCoverDoneId] = useState<string | null>(null);
   const previewOpenedAtRef = useRef<number | null>(null)
   const imageRequestStartedAtRef = useRef<number | null>(null)
 
@@ -408,6 +410,42 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             }}
           >
             {photo.isPublished ? tr("Unpublish") : tr("Publish")}
+          </Button>
+        )}
+        {!clientDownloadMode && projectId && !photo.isPlaceholder && (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={coverBusy}
+            className="text-white hover:bg-white/10"
+            onClick={async (e) => {
+              e.stopPropagation();
+              setCoverBusy(true);
+              try {
+                const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/assets`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ assetType: "cover", photoId: photo.id }),
+                });
+                const body = await res.json().catch(() => null);
+                if (res.ok && body?.success === true) {
+                  setCoverDoneId(photo.id);
+                  setTimeout(() => setCoverDoneId((prev) => (prev === photo.id ? null : prev)), 2500);
+                  await onAiRetouchChanged?.();
+                }
+              } finally {
+                setCoverBusy(false);
+              }
+            }}
+          >
+            {coverBusy ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            ) : coverDoneId === photo.id ? (
+              <Check className="mr-1.5 h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <ImageIcon className="mr-1.5 h-3.5 w-3.5" />
+            )}
+            {coverDoneId === photo.id ? tr("Cover updated") : tr("Set as cover")}
           </Button>
         )}
         {canPreviewPrint && (

@@ -2,8 +2,8 @@
 
 import { useTranslator } from "@/i18n/client";
 import { useState, useEffect, useMemo } from "react";
-import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight } from "lucide-react";
-import type { Project, ProjectType } from "@/data/mockData";
+import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight, Images } from "lucide-react";
+import type { Photo, Project, ProjectType } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 import { buildProjectAssetApiUrl, type ProjectAssetKey } from '@/lib/projectAssetUrl'
 import { clampWatermarkOpacity, clampWatermarkScale, getClientWatermarkConfig, getWatermarkStyle } from '@/lib/clientWatermark'
@@ -17,6 +17,7 @@ interface ProjectEditDialogProps {
   open: boolean;
   onClose: () => void;
   project: Project;
+  photos?: Photo[];
   onSaved: (updated: Project) => void;
 }
 
@@ -64,7 +65,7 @@ const ASSET_ACCEPT: Record<AssetKey, string> = {
 }
 
 const ASSET_SPECS: Record<AssetKey, { label: string; recommendedSize?: string; maxMb: number }> = {
-  cover: { label: 'Cover', recommendedSize: '500 × 500 px', maxMb: 2 },
+  cover: { label: 'Cover', recommendedSize: '500 × 500 px', maxMb: 25 },
   banner: { label: 'Banner', recommendedSize: '1500 × 844 px', maxMb: 3 },
   splash_poster: { label: 'Splash Poster', recommendedSize: '1500 × 2668 px', maxMb: 5 },
   loading_gif: { label: 'Loading GIF', maxMb: 10 },
@@ -142,6 +143,7 @@ function AssetSection({
   onUpload,
   onDelete,
   uploading,
+  extraActions,
   children,
   alwaysVisible = false,
   previewUrl,
@@ -156,6 +158,7 @@ function AssetSection({
   onUpload: (assetKey: AssetKey, file: File | null) => void
   onDelete: (assetKey: AssetKey) => void
   uploading: boolean
+  extraActions?: React.ReactNode
   children?: React.ReactNode
   alwaysVisible?: boolean
   previewUrl?: string
@@ -199,6 +202,7 @@ function AssetSection({
                 }}
               />
             </label>
+            {extraActions}
             <Button type="button" variant="outline" size="sm" onClick={() => onDelete(assetKey)} disabled={!asset?.url || uploading}>{tr("Delete")}</Button>
           </div>
         ) : null}
@@ -225,9 +229,15 @@ export default function ProjectEditDialog({
   section,
   onClose,
   project,
+  photos: passedPhotos,
   onSaved,
 }: ProjectEditDialogProps) {
   const tr = useTranslator();
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false);
+  const [coverSearch, setCoverSearch] = useState("");
+  const [coverCandidates, setCoverCandidates] = useState<Array<{ id: string; fileName: string; thumbUrl: string }>>([]);
+  const [coverLoadingList, setCoverLoadingList] = useState(false);
+  const [selectedCoverPhotoId, setSelectedCoverPhotoId] = useState<string | null>(null);
   const [name, setName] = useState(project.name);
   const [clientName, setClientName] = useState(project.clientName);
   const [description, setDescription] = useState(project.description || '');
@@ -616,6 +626,86 @@ export default function ProjectEditDialog({
     if (assetType === 'loading_gif') setGifEnabled(false)
     if (assetType === 'watermark_logo') setWatermarkSectionEnabled(watermarkEnabled)
   }
+
+  const openAlbumCoverPicker = async () => {
+    if (coverPickerOpen) {
+      setCoverPickerOpen(false)
+      return
+    }
+    setCoverPickerOpen(true)
+    setCoverSearch("")
+    if (passedPhotos && passedPhotos.length > 0) {
+      const list = passedPhotos
+        .filter((p) => !p.isPlaceholder && (p.thumbUrl || p.displayUrl || p.url))
+        .map((p) => ({
+          id: p.id,
+          fileName: p.fileName || p.id,
+          thumbUrl: p.thumbUrl || p.displayUrl || p.url,
+        }))
+      setCoverCandidates(list)
+      return
+    }
+    setCoverLoadingList(true)
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, { cache: 'no-store' })
+      const body = await res.json().catch(() => null)
+      const rows = Array.isArray(body?.data?.photos) ? body.data.photos : []
+      const list = rows
+        .filter((r: Record<string, unknown>) => !r.isPlaceholder && (r.thumbUrl || r.displayUrl || r.url))
+        .map((r: Record<string, unknown>) => ({
+          id: String(r.id || r.global_photo_id || ''),
+          fileName: String(r.fileName || r.file_name || r.id || ''),
+          thumbUrl: String(r.thumbUrl || r.displayUrl || r.url || ''),
+        }))
+        .filter((item: { id: string; thumbUrl: string }) => item.id && item.thumbUrl)
+      setCoverCandidates(list)
+    } catch {
+      setCoverCandidates([])
+    } finally {
+      setCoverLoadingList(false)
+    }
+  }
+
+  const handleSelectAlbumCover = async (photoId: string) => {
+    setAssetUploading('cover')
+    setSelectedCoverPhotoId(photoId)
+    setError(null)
+    try {
+      const res = await fetch(`/api/projects/${project.id}/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assetType: 'cover', photoId }),
+      })
+      const body = await res.json().catch(() => null)
+      if (!res.ok || body?.success !== true) {
+        setError(body?.error ?? tr("Failed to set album photo as cover."))
+        return
+      }
+      setProjectAssets((prev) => ({
+        ...prev,
+        cover: {
+          ...(prev?.cover || {}),
+          url: body.data.url,
+          file_name: body.data.fileName,
+          mime_type: body.data.mimeType || 'image/jpeg',
+          file_size_bytes: body.data.size,
+          version_token: body.data.versionToken,
+        },
+      }))
+      setCoverPickerOpen(false)
+    } catch {
+      setError(tr("Failed to set album photo as cover."))
+    } finally {
+      setAssetUploading(null)
+      setSelectedCoverPhotoId(null)
+    }
+  }
+
+  const filteredCoverCandidates = useMemo(() => {
+    const q = coverSearch.trim().toLowerCase()
+    if (!q) return coverCandidates
+    return coverCandidates.filter((item) => item.fileName.toLowerCase().includes(q) || item.id.toLowerCase().includes(q))
+  }, [coverCandidates, coverSearch])
 
   const handleRunFtpIngest = async () => {
     setIngesting(true);
@@ -1167,7 +1257,73 @@ export default function ProjectEditDialog({
               uploading={assetUploading === 'cover'}
               alwaysVisible
               previewUrl={getAssetPreviewUrl('cover', projectAssets.cover)}
-            />
+              extraActions={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={assetUploading === 'cover'}
+                  onClick={() => void openAlbumCoverPicker()}
+                >
+                  <Images className="mr-1.5 h-3.5 w-3.5" />
+                  {tr("Choose from album")}
+                </Button>
+              }
+            >
+              <p className="text-[11px] text-muted-foreground">
+                {tr("Uploaded files and chosen album photos are automatically compressed to 500 × 500 px.")}
+              </p>
+              {coverPickerOpen && (
+                <div className="mt-3 space-y-2.5 rounded-lg border border-border bg-muted/30 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-foreground">{tr("Select a photo from this album")}</span>
+                    <input
+                      type="search"
+                      value={coverSearch}
+                      onChange={(e) => setCoverSearch(e.target.value)}
+                      placeholder={tr("Search filename…")}
+                      className="h-7 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                    />
+                  </div>
+                  {coverLoadingList ? (
+                    <div className="flex items-center justify-center py-6 text-xs text-muted-foreground">
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      {tr("Loading photos…")}
+                    </div>
+                  ) : filteredCoverCandidates.length === 0 ? (
+                    <p className="py-5 text-center text-xs text-muted-foreground">{tr("No photos available in this album.")}</p>
+                  ) : (
+                    <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-5">
+                      {filteredCoverCandidates.slice(0, 120).map((item) => {
+                        const isPicking = selectedCoverPhotoId === item.id && assetUploading === 'cover'
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={assetUploading === 'cover'}
+                            onClick={() => void handleSelectAlbumCover(item.id)}
+                            title={item.fileName}
+                            className="group relative aspect-square overflow-hidden rounded-md border border-border bg-muted hover:ring-2 hover:ring-primary disabled:opacity-60"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={item.thumbUrl} alt={item.fileName} loading="lazy" className="h-full w-full object-cover transition-transform group-hover:scale-105" />
+                            {isPicking ? (
+                              <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-white">
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              </span>
+                            ) : (
+                              <span className="absolute inset-x-0 bottom-0 truncate bg-black/60 px-1 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                                {item.fileName}
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </AssetSection>
 
             <AssetSection
               title={tr("Banner")}
