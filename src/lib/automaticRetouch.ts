@@ -325,7 +325,12 @@ export async function claimWorkerBatch(
       continue
     }
 
-    const dl = await resolveOriginalDownloadForWorker(src, projectId, job.photoId)
+    const dl = await resolveOriginalDownloadForWorker(
+      src,
+      projectId,
+      job.photoId,
+      first?.byBranch.display ?? null,
+    )
     const cap = asRec(first?.byBranch.original?.exif)?.captured_at ?? asRec(src.exif)?.captured_at
     const tsStr = typeof cap === 'string' && cap ? cap : String(src.created_at || row?.updated_at || '')
     const ts = !Number.isNaN(Date.parse(tsStr)) ? Date.parse(tsStr) / 1000 : Date.now() / 1000

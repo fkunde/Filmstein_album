@@ -103,3 +103,35 @@ export function buildRetouchServiceHeaders(
   }
   return headers
 }
+
+/**
+ * Resolve candidate disk paths for `storage_provider === 'local'` originals,
+ * remapping old release paths (e.g. `/opt/.../releases/<old>/storage/originals/...`)
+ * to the active `cwd/storage/originals` and `shared/storage/originals` directories.
+ */
+export function getCandidateLocalPaths(
+  objectKey: string,
+  cwd = typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : '',
+): string[] {
+  const trimmed = objectKey.trim()
+  if (!trimmed) return []
+  const candidates = new Set<string>([trimmed])
+  const marker = '/storage/originals/'
+  const idx = trimmed.indexOf(marker)
+  if (idx >= 0) {
+    const tail = trimmed.slice(idx + marker.length).replace(/^\/+/, '')
+    if (tail && !tail.includes('..')) {
+      const cleanCwd = cwd.replace(/\/+$/, '')
+      if (cleanCwd) {
+        candidates.add(`${cleanCwd}/storage/originals/${tail}`)
+      }
+      const releasesIdx = trimmed.indexOf('/releases/')
+      if (releasesIdx > 0) {
+        const root = trimmed.slice(0, releasesIdx).replace(/\/+$/, '')
+        candidates.add(`${root}/shared/storage/originals/${tail}`)
+        candidates.add(`${root}/storage/originals/${tail}`)
+      }
+    }
+  }
+  return Array.from(candidates)
+}

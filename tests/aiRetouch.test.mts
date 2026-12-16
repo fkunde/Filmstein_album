@@ -5,6 +5,7 @@ import {
   DEFAULT_AI_RETOUCH_CONFIG,
   buildRetouchServiceHeaders,
   extractProjectAiRetouchConfig,
+  getCandidateLocalPaths,
 } from '../src/lib/aiRetouchConfig.ts'
 
 test('extractProjectAiRetouchConfig defaults safely when visual_settings is empty', () => {
@@ -44,4 +45,27 @@ test('buildRetouchServiceHeaders omits secret header when empty and attaches tri
       'X-Snapflare-Retouch-Secret': 'my-secret-token',
     },
   )
+})
+
+test('getCandidateLocalPaths remaps stale release paths to active cwd and shared storage', () => {
+  const candidates = getCandidateLocalPaths(
+    '/opt/filmstein_album/releases/.actions-bxui8h18/storage/originals/proj-1/GP-1/original/IMG_001_v1.jpg',
+    '/opt/filmstein_album/current',
+  )
+  assert.deepEqual(candidates, [
+    '/opt/filmstein_album/releases/.actions-bxui8h18/storage/originals/proj-1/GP-1/original/IMG_001_v1.jpg',
+    '/opt/filmstein_album/current/storage/originals/proj-1/GP-1/original/IMG_001_v1.jpg',
+    '/opt/filmstein_album/shared/storage/originals/proj-1/GP-1/original/IMG_001_v1.jpg',
+    '/opt/filmstein_album/storage/originals/proj-1/GP-1/original/IMG_001_v1.jpg',
+  ])
+})
+
+test('getCandidateLocalPaths blocks path traversal tails', () => {
+  const candidates = getCandidateLocalPaths(
+    '/opt/filmstein_album/releases/r1/storage/originals/../../etc/passwd',
+    '/opt/filmstein_album/current',
+  )
+  assert.deepEqual(candidates, [
+    '/opt/filmstein_album/releases/r1/storage/originals/../../etc/passwd',
+  ])
 })

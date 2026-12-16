@@ -10,6 +10,7 @@ import {
   DEFAULT_AI_RETOUCH_CONFIG,
   buildRetouchServiceHeaders,
   extractProjectAiRetouchConfig,
+  getCandidateLocalPaths,
 } from '@/lib/aiRetouchConfig'
 import {
   BRANCH_TYPE_CLIENT_PREVIEW,
@@ -120,17 +121,32 @@ export async function checkRetouchServiceHealth(): Promise<{
   }
 }
 
+async function findReadableLocalPath(objectKey: string): Promise<string | null> {
+  for (const candidate of getCandidateLocalPaths(objectKey)) {
+    try {
+      await fs.access(candidate)
+      return candidate
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null
+}
+
 async function readStoredPhotoBuffer(fileRow: PhotoFileRow): Promise<Buffer> {
-  const provider = String(fileRow.storage_provider || '')
-  const objectKey = String(fileRow.object_key || '')
+  const provider = String(fileRow.storage_provider || '').trim().toLowerCase()
+  const objectKey = String(fileRow.object_key || '').trim()
 
   if (provider === 'local' && objectKey) {
-    try {
-      const readLocal: (p: string) => Promise<Buffer> = fs.readFile
-      return await readLocal(objectKey)
-    } catch {
-      // Fall through to public URL if local path is unavailable on this host
+    for (const candidate of getCandidateLocalPaths(objectKey)) {
+      try {
+        const readLocal: (p: string) => Promise<Buffer> = fs.readFile
+        return await readLocal(candidate)
+      } catch {
+        // Try next candidate
+      }
     }
+    throw new Error(`Local source photo file unavailable (${fileRow.id})`)
   }
 
   if (provider === 'r2' && objectKey) {
@@ -169,9 +185,31 @@ export async function resolveOriginalDownloadForWorker(
   fileRow: PhotoFileRow,
   projectId: string,
   photoId: string,
+  fallbackDisplayRow?: PhotoFileRow | null,
 ): Promise<{ url: string; requiresWorkerAuth: boolean }> {
-  const provider = String(fileRow.storage_provider || '')
-  const objectKey = String(fileRow.object_key || '')
+  const provider = String(fileRow.storage_provider || '').trim().toLowerCase()
+  const objectKey = String(fileRow.object_key || '').trim()
+
+  if (provider === 'local') {
+    const localPath = objectKey ? await findReadableLocalPath(objectKey) : null
+    if (localPath) {
+      return {
+        url: `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}`,
+        requiresWorkerAuth: true,
+      }
+    }
+    if (
+      fallbackDisplayRow &&
+      fallbackDisplayRow.id !== fileRow.id &&
+      String(fallbackDisplayRow.storage_provider || '').trim().toLowerCase() !== 'local'
+    ) {
+      return resolveOriginalDownloadForWorker(fallbackDisplayRow, projectId, photoId, null)
+    }
+    return {
+      url: `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}`,
+      requiresWorkerAuth: true,
+    }
+  }
 
   if (provider === 'r2' && objectKey) {
     const bucket = String(fileRow.bucket_name || process.env.R2_BUCKET_NAME || '')
@@ -225,11 +263,27 @@ export async function readOriginalPhotoBufferForWorker(
   if (!photoRow) throw new Error('Photo not found')
   const typedFiles = (fileRows ?? []) as PhotoFileRow[]
   const firstVer = getFirstVersionFiles(typedFiles)
-  const sourceFile = firstVer?.byBranch.original ?? firstVer?.byBranch.display ?? typedFiles[0]
-  if (!sourceFile) throw new Error('Initial original file unavailable')
-  const buffer = await readStoredPhotoBuffer(sourceFile)
-  const mimeType = String((sourceFile as Record<string, unknown>).mime_type || 'image/jpeg')
-  return { buffer, mimeType }
+  const candidates: PhotoFileRow[] = []
+  const seen = new Set<string>()
+  for (const row of [firstVer?.byBranch.original, firstVer?.byBranch.display, ...typedFiles]) {
+    if (row && !seen.has(row.id)) {
+      seen.add(row.id)
+      candidates.push(row)
+    }
+  }
+  if (!candidates.length) throw new Error('Initial original file unavailable')
+
+  let lastErr: unknown = null
+  for (const sourceFile of candidates) {
+    try {
+      const buffer = await readStoredPhotoBuffer(sourceFile)
+      const mimeType = String((sourceFile as Record<string, unknown>).mime_type || 'image/jpeg')
+      return { buffer, mimeType }
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Initial original file unavailable')
 }
 
 async function uploadBufferToR2(key: string, body: Buffer): Promise<string> {
@@ -399,7 +453,17 @@ export async function retouchSinglePhoto(params: {
   const sourceFile = firstBundle?.byBranch.original ?? firstBundle?.byBranch.display ?? typedFiles[0]
   if (!sourceFile) throw new Error('Initial original file unavailable')
 
-  const sourceBuffer = await readStoredPhotoBuffer(sourceFile)
+  let sourceBuffer: Buffer
+  try {
+    sourceBuffer = await readStoredPhotoBuffer(sourceFile)
+  } catch (err) {
+    const fallback = firstBundle?.byBranch.display
+    if (fallback && fallback.id !== sourceFile.id) {
+      sourceBuffer = await readStoredPhotoBuffer(fallback)
+    } else {
+      throw err
+    }
+  }
   const capturedAtRaw = asRecord(sourceFile.exif)?.captured_at
   const capturedTs =
     typeof capturedAtRaw === 'string' && !Number.isNaN(Date.parse(capturedAtRaw))

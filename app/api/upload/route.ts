@@ -53,10 +53,6 @@ function detectUploadKind(file: File): 'raw' | 'image' {
 }
 
 
-function getOriginalsRoot() {
-  return process.env.LOCAL_ORIGINALS_DIR || path.join(process.cwd(), 'storage', 'originals');
-}
-
 function sha256(buffer: Buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
@@ -101,20 +97,6 @@ async function getImageMetadata(buffer: Buffer) {
     height: metadata.height ?? null,
     exif: exifPayload,
   };
-}
-
-async function saveLocalAsset(params: {
-  projectId: string;
-  photoId: string;
-  branchDir: 'original' | 'raw' | 'display';
-  fileName: string;
-  buffer: Buffer;
-}) {
-  const dir = path.join(getOriginalsRoot(), params.projectId, params.photoId, params.branchDir);
-  await fs.mkdir(dir, { recursive: true });
-  const filePath = path.join(dir, sanitizeFileName(params.fileName));
-  await fs.writeFile(filePath, params.buffer);
-  return filePath;
 }
 
 async function buildThumb(buffer: Buffer) {
@@ -655,12 +637,13 @@ export async function POST(req: Request) {
       }
     }
     const originalStorageName = appendVersionSuffix(file.name, nextVersionNo);
-    const originalLocalPath = await saveLocalAsset({
-      projectId: targetProjectId,
-      photoId: targetPhotoId,
-      branchDir: originalBranchType === BRANCH_TYPE_RAW ? 'raw' : 'original',
-      fileName: originalStorageName,
-      buffer: originalBuffer,
+    const baseKey = `${targetProjectId}/${targetPhotoId}`;
+    const originalDir = originalBranchType === BRANCH_TYPE_RAW ? 'raw' : 'original';
+    const originalKey = `${baseKey}/${originalDir}/${sanitizeFileName(originalStorageName)}`;
+    const originalUrl = await uploadToR2({
+      key: originalKey,
+      body: originalBuffer,
+      contentType: file.type || 'application/octet-stream',
     });
 
     let originalWidth: number | null = null;
@@ -681,16 +664,16 @@ export async function POST(req: Request) {
       variant_type: 1,
       file_name: originalStorageName,
       original_file_name: file.name,
-      storage_provider: 'local',
-      bucket_name: 'local-originals',
-      object_key: originalLocalPath,
+      storage_provider: 'r2',
+      bucket_name: process.env.R2_BUCKET_NAME!,
+      object_key: originalUrl,
       mime_type: file.type || null,
       file_size_bytes: file.size,
       width: originalWidth,
       height: originalHeight,
       checksum_sha256: checksum,
       exif: originalExif,
-      processing_meta: {},
+      processing_meta: { source: 'upload-api-r2' },
       created_by: null,
     };
 
@@ -701,9 +684,9 @@ export async function POST(req: Request) {
       clientPreview: null,
     };
     const createdStoredAssets: Array<{ storage_provider: string; bucket_name: string | null; object_key: string | null }> = [{
-      storage_provider: 'local',
-      bucket_name: 'local-originals',
-      object_key: originalLocalPath,
+      storage_provider: 'r2',
+      bucket_name: process.env.R2_BUCKET_NAME!,
+      object_key: originalUrl,
     }];
     const warnings: string[] = [];
 
@@ -731,7 +714,7 @@ export async function POST(req: Request) {
       .single();
 
     if (originalFileError || !originalFileRow) {
-      return new Response(JSON.stringify({ success: false, error: originalFileError?.message || 'Failed to create original file row' }), { status: 500 });
+      return rollbackUploadArtifacts(originalFileError?.message || 'Failed to create original file row');
     }
 
     createdFileIds.original = originalFileRow.id;
@@ -748,7 +731,6 @@ export async function POST(req: Request) {
       const versionedBaseName = `${safeName}_v${nextVersionNo}`;
       const displayExt = isRetouchUpload ? (path.extname(file.name) || '.bin') : '.jpg';
       const displayFileName = `${versionedBaseName}${displayExt}`;
-      const baseKey = `${targetProjectId}/${targetPhotoId}`;
       const thumbKey = `${baseKey}/thumb/${versionedBaseName}.jpg`;
       const displayKey = `${baseKey}/display/${displayFileName}`;
 
@@ -765,16 +747,6 @@ export async function POST(req: Request) {
         contentType: isRetouchUpload ? (file.type || 'application/octet-stream') : 'image/jpeg',
       });
       createdStoredAssets.push({ storage_provider: 'r2', bucket_name: process.env.R2_BUCKET_NAME!, object_key: displayUrl });
-
-      if (!isRetouchUpload && displayPreset === 'original') {
-        await saveLocalAsset({
-          projectId: targetProjectId,
-          photoId: targetPhotoId,
-          branchDir: 'display',
-          fileName: displayFileName,
-          buffer: displayBuffer,
-        });
-      }
 
       const { data: thumbRow, error: thumbError } = await supabase
         .from('photo_files')

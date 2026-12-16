@@ -293,3 +293,12 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
 - **客户交付画廊精修**（[ClientGallery.tsx](file:///Users/yuki/filmstein_album/src/components/ClientGallery.tsx)）：
   - 移动端 44px 触控热区、毛玻璃粘性工具栏、新图到达悬浮胶囊动效、加载骨架屏与收藏轻提示。
 - **多语言与验证**：补全 [i18n/zh.json](file:///Users/yuki/filmstein_album/i18n/zh.json) 与 [i18n/de.json](file:///Users/yuki/filmstein_album/i18n/de.json)（+65 条翻译），新增 [tests/uxHelpers.test.mts](file:///Users/yuki/filmstein_album/tests/uxHelpers.test.mts)；`npx tsc --noEmit` 0 报错、`npm test` **73/73 全过**、`npx next build --webpack` **46/46 页面通过**，零新增 npm 依赖、零新增后台轮询。
+
+
+### 2026-12-16（修复 Mac Worker 拉取 `local` 原图 404 + `/api/upload` 原图全面直传 R2）
+- **404 根因与修复**（[aiRetouch.ts](file:///Users/yuki/filmstein_album/src/lib/aiRetouch.ts)、[aiRetouchConfig.ts](file:///Users/yuki/filmstein_album/src/lib/aiRetouchConfig.ts)、[automaticRetouch.ts](file:///Users/yuki/filmstein_album/src/lib/automaticRetouch.ts)）：
+  - `resolveOriginalDownloadForWorker` 不再把 `storage_provider === 'local'` 的本地文件路径误交给 `resolvePhotoPublicUrl`（避免拼出 `https://photo.filmstein.com/opt/...` 导致 404）；
+  - 对已有历史 `local` 原图支持多目录候选映射 + `/api/retouch-worker/file` 鉴权读取，若本地文件不存在则无缝回退拉取同版本 R2 `display` 高清图；
+  - 新增 `getCandidateLocalPaths` 单元测试（[tests/aiRetouch.test.mts](file:///Users/yuki/filmstein_album/tests/aiRetouch.test.mts)）。
+- **上传接口去本地盘、全量直传 R2**（[app/api/upload/route.ts](file:///Users/yuki/filmstein_album/app/api/upload/route.ts)）：
+  - 与网页直传（[uploadDirect.ts](file:///Users/yuki/filmstein_album/src/lib/uploadDirect.ts)）保持完全一致：`original`、`thumb`、`display` 全部直接上传 Cloudflare R2（`${projectId}/${photoId}/original/...`），不再写入 VPS 本地磁盘，避免 1 GB VPS 占盘或发版切 release 目录丢原图，iOS / PC Remote / FTP 均无需改动即可生效。
