@@ -143,7 +143,7 @@ const getChildAlbums = (albums: Album[], parentId: string): Album[] => {
   return parent?.children ?? [];
 };
 
-export default function ProjectDetailView({ projectId }: { projectId: string }) {
+export default function ProjectDetailView({ projectId, isSuperAdmin = false }: { projectId: string; isSuperAdmin?: boolean }) {
   const tr = useTranslator();
   const [project, setProject] = useState<Project | null>(null);
   const [photos, setPhotos] = useState<Photo[]>([]);
@@ -1454,7 +1454,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
                 <SlidersHorizontal size={16}/><span className="hidden sm:inline">{tr("Filters")}</span>
                 {(colorFilter.length>0 || clientMarkedFilter || ratingFilter!=="all" || versionFilter!=="all")&&<span className="size-1.5 rounded-full bg-primary"/>}
               </button>
-              {showMeta&&<AiRetouchPanel key={`ai-${projectId}`} projectId={projectId} photos={photos} selectedIds={Array.from(selectedPhotoIds)} onRefresh={refreshPhotos} openTriggerRef={aiRetouchTriggerRef}/>}
+              {showMeta&&<AiRetouchPanel key={`ai-${projectId}`} projectId={projectId} photos={photos} selectedIds={Array.from(selectedPhotoIds)} onRefresh={refreshPhotos} openTriggerRef={aiRetouchTriggerRef} canManageWorkerKey={isSuperAdmin}/>}
               <div className="ml-auto flex items-center gap-0.5">
                 <select aria-label={tr("Sort")} value={sortKey} onChange={e=>setSortKey(e.target.value as "date"|"name")} className="h-9 max-w-16 rounded-md bg-background px-0 text-xs sm:max-w-24 sm:px-1 sm:text-sm">
                   <option value="date">{tr("Date")}</option><option value="name">{tr("Name")}</option>

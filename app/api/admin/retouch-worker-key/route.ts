@@ -1,4 +1,4 @@
-import { requireAdminApiAuth } from '@/lib/auth/session'
+import { requireSuperAdminApiAuth } from '@/lib/auth/session'
 import { totalPendingQueueJobs } from '@/lib/automaticRetouch'
 import {
   getPullWorkerStatus,
@@ -9,7 +9,7 @@ import {
 } from '@/lib/retouchWorkerStore'
 
 export async function GET() {
-  const auth = await requireAdminApiAuth()
+  const auth = await requireSuperAdminApiAuth()
   if (auth instanceof Response) return auth
 
   try {
@@ -42,7 +42,7 @@ export async function GET() {
 }
 
 export async function POST() {
-  const auth = await requireAdminApiAuth()
+  const auth = await requireSuperAdminApiAuth()
   if (auth instanceof Response) return auth
 
   try {
@@ -67,7 +67,7 @@ export async function POST() {
 }
 
 export async function DELETE() {
-  const auth = await requireAdminApiAuth()
+  const auth = await requireSuperAdminApiAuth()
   if (auth instanceof Response) return auth
 
   try {

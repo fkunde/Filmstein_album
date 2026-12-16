@@ -7,6 +7,6 @@ type PageProps = {
 
 export default async function ProjectDetailPage({ params }: PageProps) {
   const { id } = await params;
-  await requireAdminPageAuth(`/projects/${id}`);
-  return <ProjectDetailView projectId={id} />;
+  const adminUser = await requireAdminPageAuth(`/projects/${id}`);
+  return <ProjectDetailView projectId={id} isSuperAdmin={adminUser.role === "super_admin"} />;
 }

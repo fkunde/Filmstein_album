@@ -75,12 +75,14 @@ export default function AiRetouchPanel({
   selectedIds = [],
   onRefresh,
   openTriggerRef,
+  canManageWorkerKey = false,
 }: {
   projectId: string;
   photos: Photo[];
   selectedIds?: string[];
   onRefresh: () => Promise<void> | void;
   openTriggerRef?: React.MutableRefObject<(() => void) | null>;
+  canManageWorkerKey?: boolean;
 }) {
   const tr = useTranslator();
   const { toast } = useToast();
@@ -217,6 +219,7 @@ export default function AiRetouchPanel({
   }
 
   const loadWorkerKey = useCallback(async () => {
+    if (!canManageWorkerKey) return;
     try {
       const res = await fetch("/api/admin/retouch-worker-key", { cache: "no-store" });
       const data = await res.json();
@@ -226,15 +229,16 @@ export default function AiRetouchPanel({
     } catch {
       // Ignore transient read error in key tab
     }
-  }, []);
+  }, [canManageWorkerKey]);
 
   useEffect(() => {
-    if (open && tab === "mac") {
+    if (open && tab === "mac" && canManageWorkerKey) {
       void loadWorkerKey();
     }
-  }, [open, tab, loadWorkerKey]);
+  }, [open, tab, loadWorkerKey, canManageWorkerKey]);
 
   async function generateWorkerKey() {
+    if (!canManageWorkerKey) return;
     setKeyBusy(true);
     setError("");
     try {
@@ -252,6 +256,7 @@ export default function AiRetouchPanel({
   }
 
   async function revokeKey() {
+    if (!canManageWorkerKey) return;
     setKeyBusy(true);
     setError("");
     try {
@@ -355,7 +360,7 @@ export default function AiRetouchPanel({
               [
                 ["settings", tr("Settings")],
                 ["hidden", tr("Hidden") + " " + culled.length],
-                ["mac", tr("Mac Worker")],
+                ...(canManageWorkerKey ? [["mac", tr("Mac Worker")]] : []),
               ] as Array<[Tab, string]>
             ).map(([key, label]) => (
               <button
@@ -414,7 +419,7 @@ export default function AiRetouchPanel({
                   {tr(paused ? "Photo processing is paused on this server." : "Service offline. Queued photos will resume automatically.")}
                 </p>
               )}
-              {tab === "mac" ? (
+              {tab === "mac" && canManageWorkerKey ? (
                 <div className="mt-4 space-y-4">
                   <div className="rounded-lg border bg-muted/30 p-3.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
