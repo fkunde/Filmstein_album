@@ -661,6 +661,7 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     return { success: false as const, error: reason }
   }
 
+  let photoCommitted = false
   try {
     if (!targetPhotoId) {
       const embeddedPhotoId = session.file_name.match(GLOBAL_PHOTO_ID_RE)?.[0]?.toUpperCase() || null
@@ -976,6 +977,7 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
       .eq('global_photo_id', targetPhotoId)
 
     if (updateError) return rollback(updateError.message)
+    photoCommitted = true
 
     if (shouldUsePlaceholderState) {
       await clearPhotoPendingUploadState(targetPhotoId).catch(() => undefined)
@@ -1041,7 +1043,7 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Server error'
-    if (shouldUsePlaceholderState && session.target_photo_id) {
+    if (!photoCommitted && shouldUsePlaceholderState && session.target_photo_id) {
       await setPhotoPendingUploadState({
         photoId: session.target_photo_id,
         sessionId,

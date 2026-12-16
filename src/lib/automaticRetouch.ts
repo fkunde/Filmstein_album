@@ -80,6 +80,10 @@ export async function totalPendingQueueJobs(): Promise<number> {
   return queue.pending().length
 }
 
+function isActivelyUploading(status: unknown): boolean {
+  return status === 'uploading' || status === 'uploaded' || status === 'processing'
+}
+
 // Capture the source versions when the photographer submits the selection. Only
 // use database IDs belonging to this project, never file paths supplied by the UI.
 export async function enqueueManual(options: ManualOptions, photoIds?: string[]) {
@@ -87,10 +91,9 @@ export async function enqueueManual(options: ManualOptions, photoIds?: string[])
   const pageSize = photoIds ? 100 : 500
   for (let offset = 0; !photoIds || offset < photoIds.length; offset += pageSize) {
     let query = supabase.from('photos')
-      .select('global_photo_id,folder_id,original_file_id,retouched_file_id,updated_at,decision:metadata->ai_cull->>status')
+      .select('global_photo_id,folder_id,original_file_id,retouched_file_id,updated_at,decision:metadata->ai_cull->>status,pending_status:metadata->pending_upload->>status')
       .eq('project_id', options.projectId)
       .is('metadata->>bin_id', null)
-      .is('metadata->pending_upload->>status', null)
       .not('original_file_id', 'is', null)
       .not('retouched_file_id', 'is', null)
       .or('upload_source.is.null,upload_source.neq.customer_qr')
@@ -104,6 +107,7 @@ export async function enqueueManual(options: ManualOptions, photoIds?: string[])
     const { data, error } = await query
     if (error) throw error
     for (const row of data) {
+      if (isActivelyUploading(row.pending_status)) continue
       if (!photoIds && row.decision?.startsWith('CULLED_')) continue
       targets.push({
         photoId: row.global_photo_id, folderId: row.folder_id, originalId: row.original_file_id,
@@ -150,7 +154,7 @@ async function processBatch(jobs: PhotoJob[]) {
       // The server may have restarted after writing the photo but before the
       // batch checkpoint. Resume a winner's edit without screening it alone.
       if (meta?.ai_retouch?.run_id === runId) continue
-      if (!row || row.upload_source === 'customer_qr' || meta?.bin_id || meta?.pending_upload ||
+      if (!row || row.upload_source === 'customer_qr' || meta?.bin_id || isActivelyUploading(asRec(meta?.pending_upload)?.status) ||
           row.original_file_id !== job.originalId || row.retouched_file_id !== job.displayId) {
         skipped.add(job.photoId)
         continue
@@ -290,7 +294,7 @@ export async function claimWorkerBatch(
         !row ||
         row.upload_source === 'customer_qr' ||
         meta?.bin_id ||
-        meta?.pending_upload ||
+        isActivelyUploading(asRec(meta?.pending_upload)?.status) ||
         row.original_file_id !== job.originalId ||
         row.retouched_file_id !== job.displayId
       ) {
