@@ -862,7 +862,7 @@
   "Keep all separately": "全部保留为独立照片",
   "Update unique matches": "更新所有唯一匹配项",
   "Skip all conflicts": "跳过全部同名冲突",
-  "Duplicate": "重复，已跳过",
+  "Duplicate": "重复",
   "No unique original": "无法确定唯一原片",
   "Skip this photo": "跳过这张",
   "Resolve conflicts first": "请先处理同名冲突",
@@ -1087,5 +1087,16 @@
   "Uploads apply immediately": "上传即刻生效",
   "Configure client preview watermark logo, position, scale, and opacity.": "配置客户预览图的水印 Logo、位置、缩放比例与不透明度。",
   "Click Save Changes to apply layout": "修改排版后需点击保存生效",
-  "Project settings saved": "项目设置已保存"
+  "Project settings saved": "项目设置已保存",
+  "Download AI Retouched": "下载 AI 精修图",
+  "Blink": "闭眼",
+  "Blurry": "模糊",
+  "Group pick": "本组推荐",
+  "Group pick (fallback)": "本组推荐（保底）",
+  "Burst picks": "连拍优选",
+  "AI review filter": "AI 识别筛选",
+  "AI Review": "AI 识别结果",
+  "Score:": "综合分：",
+  "Eyes:": "睁眼度：",
+  "Sharpness:": "清晰度："
 }

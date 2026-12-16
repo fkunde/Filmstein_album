@@ -9,6 +9,7 @@ import type { Photo, PhotoClientMarkDetail } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/ToastProvider";
 import { clampSplitPercent, PREVIEW_SHORTCUTS } from "@/lib/uxHelpers";
+import { getAiCullBadge, getAiCullBadgeClass } from "@/lib/aiCullDisplay";
 import type { Project } from "@/data/mockData";
 import { getClientWatermarkConfig, getWatermarkVersionSignature } from "@/lib/clientWatermark";
 
@@ -362,20 +363,24 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       : `/api/photos/${photo.id}/download?variant=${variant}`;
     const check = await fetch(url, { method: "HEAD" });
     if (!check.ok) {
-      const body = await check.json().catch(() => ({}));
-      toast({ variant: "error", title: body.error || tr("Download failed") });
+      toast({ variant: "error", title: tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
 
     const a = document.createElement("a");
     a.href = url;
-    a.download = photo.fileName || "photo.jpg";
+    a.rel = "noopener";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     setShowDownloadMenu(false);
   };
+
+  const aiCullBadge = getAiCullBadge(photo.aiCull);
+  const hasRetouchedOriginal = Boolean(
+    photo.retouchedOriginalUrl && photo.retouchedOriginalUrl !== photo.originalUrl
+  );
 
   const handleDelete = async (mode: 'current' | 'all') => {
     const action = mode === 'all' ? onDeleteAllVersions : onDeleteCurrent;
@@ -425,6 +430,15 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               : photo.aiRetouch
                 ? `${tr("AI Retouched")} (${photo.aiRetouch.engineVersion}${photo.aiRetouch.route ? ' · ' + photo.aiRetouch.route : ''})`
                 : `${tr("Current version")} (v${photo.latestVersionNo || 2})`}
+          </span>
+        )}
+        {!clientDownloadMode && aiCullBadge && (
+          <span
+            data-ai-cull-badge={aiCullBadge.kind}
+            className={`inline-flex items-center rounded-md px-2.5 py-1 text-[11px] font-semibold shadow-sm ${getAiCullBadgeClass(aiCullBadge.tone)}`}
+          >
+            {tr(aiCullBadge.labelKey)}
+            {aiCullBadge.burstSize ? ` · ${aiCullBadge.burstSize}` : ""}
           </span>
         )}
       </div>
@@ -645,8 +659,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
                       e.stopPropagation();
                       void openDownload("current");
                     }}
-                  >{tr("Download Current Version")}</button>
-                  {(photo.versionCount || 1) > 1 && (
+                  >{photo.aiRetouch ? tr("Download AI Retouched") : tr("Download Current Version")}</button>
+                  {hasRetouchedOriginal && (
                     <button
                       type="button"
                       className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
@@ -925,6 +939,39 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
           <p className="mt-1 text-xs text-white/75">{photo.uploadedAt || 'Unknown time'}</p>
           {!clientDownloadMode && (
             <div className="mt-3 space-y-2">
+              {(photo.aiRetouch || aiCullBadge) && (
+                <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium uppercase tracking-wide text-white/75">{tr("AI Review")}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {aiCullBadge && (
+                        <span className={`rounded px-2 py-0.5 text-[11px] font-semibold ${getAiCullBadgeClass(aiCullBadge.tone)}`}>
+                          {tr(aiCullBadge.labelKey)}
+                          {aiCullBadge.burstSize ? ` · ${aiCullBadge.burstSize}` : ""}
+                        </span>
+                      )}
+                      {photo.aiRetouch && (
+                        <span className="rounded bg-sky-600/85 px-2 py-0.5 text-[11px] font-semibold text-white">
+                          {tr("AI Retouched")} ({photo.aiRetouch.engineVersion})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {photo.aiCull && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/65">
+                      {typeof photo.aiCull.burstScore === "number" && (
+                        <span>{tr("Score:")} {photo.aiCull.burstScore.toFixed(1)}</span>
+                      )}
+                      {typeof photo.aiCull.eyeOpenScore === "number" && (
+                        <span>{tr("Eyes:")} {Math.round(photo.aiCull.eyeOpenScore)}</span>
+                      )}
+                      {typeof photo.aiCull.faceSharpness === "number" && (
+                        <span>{tr("Sharpness:")} {Math.round(photo.aiCull.faceSharpness)}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               {canPreviewPrint && (
                 <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
                   <div className="flex items-center justify-between gap-3">

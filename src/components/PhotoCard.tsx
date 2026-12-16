@@ -6,6 +6,8 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Check, ZoomIn, Download, Heart, Loader2 } from "lucide-react";
 import type { Photo } from "@/data/mockData";
 import { colorLabelMap } from "@/data/mockData";
+import { useToast } from "@/components/ui/ToastProvider";
+import { getAiCullBadge, getAiCullBadgeClass } from "@/lib/aiCullDisplay";
 import { cn } from "@/lib/utils";
 
 interface PhotoCardProps {
@@ -44,6 +46,7 @@ const PhotoCard = ({
   onPrint,
 }: PhotoCardProps) => {
   const tr = useTranslator();
+  const { toast } = useToast();
   const adminColorTags = photo.adminColorTags ?? []
   const isEdited = (photo.versionCount || 1) > 1;
   const [showDownloadMenu, setShowDownloadMenu] = useState(false);
@@ -68,24 +71,28 @@ const PhotoCard = ({
 
   const openDownload = async (variant: "current" | "retouched-original" | "original" | "client-display" | "client-original") => {
     const url = clientDownloadMode
-      ? `/api/photos/${photo.id}/client-render?mode=download`
+      ? `/api/photos/${photo.id}/client-render?mode=${variant === 'client-display' ? 'preview' : 'download'}&disposition=attachment`
       : `/api/photos/${photo.id}/download?variant=${variant}`;
     const check = await fetch(url, { method: "HEAD" });
     if (!check.ok) {
-      const body = await check.json().catch(() => ({}));
-      alert(body.error || "Download failed");
+      toast({ variant: "error", title: tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
 
     const a = document.createElement("a");
     a.href = url;
-    a.download = photo.fileName || "photo.jpg";
+    a.rel = "noopener";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     setShowDownloadMenu(false);
   };
+
+  const aiCullBadge = getAiCullBadge(photo.aiCull);
+  const hasRetouchedOriginal = Boolean(
+    photo.retouchedOriginalUrl && photo.retouchedOriginalUrl !== photo.originalUrl
+  );
 
   const imageSrc = ((photo as Photo & { thumbUrl?: string; displayUrl?: string }).thumbUrl || photo.url || "").trim();
   const uploadedAt = photo.uploadedAt ? new Date(photo.uploadedAt).toLocaleString() : "Unknown time";
@@ -235,31 +242,17 @@ const PhotoCard = ({
           <div className="absolute left-2 bottom-2 z-20 rounded-md bg-black/65 px-2 py-1 text-[10px] font-medium text-white">{tr("Customer private")}</div>
         ) : null}
 
-        {!clientDownloadMode && (photo.aiRetouch || photo.aiCull) && (
+        {!clientDownloadMode && (photo.aiRetouch || aiCullBadge) && (
           <div className="pointer-events-none absolute right-2 bottom-2 z-20 flex flex-wrap justify-end gap-1">
             {photo.aiRetouch && (
               <span className="rounded bg-sky-600/85 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm">
-                AI 精修
+                {tr("AI Retouched")}
               </span>
             )}
-            {photo.aiCull?.status === "CULLED_BLINK" && (
-              <span className="rounded bg-rose-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm">
-                剔除·闭眼
-              </span>
-            )}
-            {photo.aiCull?.status === "CULLED_BLUR" && (
-              <span className="rounded bg-orange-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm">
-                剔除·模糊
-              </span>
-            )}
-            {photo.aiCull?.status === "CULLED_DUPLICATE" && (
-              <span className="rounded bg-amber-600/85 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm">
-                剔除·重复
-              </span>
-            )}
-            {(photo.aiCull?.status === "SELECTED_BEST" || photo.aiCull?.status === "SELECTED_BEST_FALLBACK") && (
-              <span className="rounded bg-emerald-600/85 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm">
-                连拍优选
+            {aiCullBadge && (
+              <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold shadow-sm ${getAiCullBadgeClass(aiCullBadge.tone)}`}>
+                {tr(aiCullBadge.labelKey)}
+                {aiCullBadge.burstSize ? ` · ${aiCullBadge.burstSize}` : ""}
               </span>
             )}
           </div>
@@ -398,8 +391,8 @@ const PhotoCard = ({
                     <button type="button" className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted" onClick={(e) => {
                       e.stopPropagation();
                       void openDownload("current");
-                    }}>{tr("Download Current Version")}</button>
-                    {(photo.versionCount || 1) > 1 && (
+                    }}>{photo.aiRetouch ? tr("Download AI Retouched") : tr("Download Current Version")}</button>
+                    {hasRetouchedOriginal && (
                       <button type="button" className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted" onClick={(e) => {
                         e.stopPropagation();
                         void openDownload("retouched-original");

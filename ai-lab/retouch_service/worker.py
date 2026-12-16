@@ -471,6 +471,11 @@ def main() -> None:
                         f"写入筛选 {c_res.get('persistedCulled', 0)} 张 | 失败 {c_res.get('failed', 0)} 张",
                         flush=True,
                     )
+                    for err_item in (c_res.get("errors") or []):
+                        print(
+                            f"    ⚠️ 服务端错误 [{err_item.get('photoId')}]: {err_item.get('error')}",
+                            flush=True,
+                        )
                 else:
                     print(
                         f"[{_ts()}] ⚠️ 回传结果异常 HTTP {c_code}: {c_res}",

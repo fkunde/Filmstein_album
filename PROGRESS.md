@@ -310,3 +310,15 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
   - `/claim` 下发任务时为每张待修照片签发 10 分钟有效的 R2 预签名 `PUT` 地址（`_retouch-worker-staging/{projectId}/{photoId}/{leaseId}.jpg`）；
   - Mac Worker 修完图后直接 `PUT` 原始 JPEG 到 Cloudflare R2，随后仅向 `/complete` 回传 < 2 KB 的 JSON 元数据（`staged_object_key` + 质检指标 + 筛选结果），彻底绕开 Nginx 1 MB 限制与 1 GB VPS 上传带宽；
   - 服务端入库校验 `staged_object_key` 严格归属当前 `projectId/photoId` 前缀，落库后自动清理 R2 暂存对象；同时修复 `persistRetouchedPhotoResult` 查询 `projects` 字段为 `id, project_assets, visual_settings` 以确保水印配置正确生效。
+
+
+### 2026-12-16（Web 测试报告 P0 下载修复 + P1-A 选片体验升级）
+- **P0 严格按版本无水印下载修复**（[download/route.ts](file:///Users/yuki/filmstein_album/app/api/photos/[id]/download/route.ts)、[photoDownloadVariant.ts](file:///Users/yuki/filmstein_album/src/lib/photoDownloadVariant.ts)、[PhotoPreviewModal.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoPreviewModal.tsx)、[PhotoCard.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoCard.tsx)）：
+  - 管理员后台下载改为 `requireAdminApiAuth` + 项目权限校验后直读 R2/存储，彻底绕开强制要求已发布且打水印的 `client-render`（修复 `variant=current` 403 与 `variant=original` 502）；
+  - 严格按请求版本返回（`original` → 仅 `v1 original`；`current` → 仅最新版 `display`；`retouched-original` → 仅 `v2+ original`），缺失直接明确 404，绝不悄悄回退另一版本；响应头携带 `X-Download-Resolved-Version / Branch / File-Id / Watermarked`，文件名带版本区分避免互相覆盖；
+  - 前端下载菜单仅在 `retouchedOriginalUrl` 真实存在时才显示「下载精修原图」，AI 精修图清晰展示「下载 AI 精修图」与「下载初始原图」，消除必 404 按钮；客户端 `clientSafe=true` 水印下载保持不变。
+- **P1-A 选片体验升级**（[aiCullDisplay.ts](file:///Users/yuki/filmstein_album/src/lib/aiCullDisplay.ts)、[PhotoPreviewModal.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoPreviewModal.tsx)、[PhotoCard.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoCard.tsx)、[ProjectDetailView.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectDetailView.tsx)）：
+  - **大图 AI 标签同步**：大图左上角与信息抽屉实时展示「闭眼 / 模糊 / 重复 / 本组推荐（含同组张数）」及综合分/睁眼度/清晰度，切图同步更新；
+  - **连拍标记去歧义（P1-A）**：区分单张正常拍摄（`single_clean_shot`，不误标连拍优选）与真正连拍胜出（明确标「本组推荐 · N」），不做虚假叠图；
+  - **非破坏性 AI 识别筛选**：相册新增「全部 / 连拍优选 / 闭眼 / 重复（+模糊）」胶囊筛选，点闭眼/重复自动切出仅已发布视图、从大图返回完整保留筛选状态，并接入 Active Filter Chips。
+- **验证**：补全 `zh.json` / `de.json`，新增 [tests/photoDownloadAndCull.test.mts](file:///Users/yuki/filmstein_album/tests/photoDownloadAndCull.test.mts)。

@@ -861,7 +861,7 @@
   "Keep all separately": "Alle separat behalten",
   "Update unique matches": "Eindeutige Treffer aktualisieren",
   "Skip all conflicts": "Alle Namenskonflikte überspringen",
-  "Duplicate": "Duplikat übersprungen",
+  "Duplicate": "Duplikat",
   "No unique original": "Keine eindeutige Zuordnung",
   "Skip this photo": "Dieses Foto überspringen",
   "Resolve conflicts first": "Erst Namenskonflikte klären",
@@ -1086,5 +1086,16 @@
   "Uploads apply immediately": "Uploads wirken sofort",
   "Configure client preview watermark logo, position, scale, and opacity.": "Logo, Position, Skalierung und Deckkraft des Kunden-Wasserzeichens festlegen.",
   "Click Save Changes to apply layout": "Zum Übernehmen des Layouts speichern",
-  "Project settings saved": "Projekteinstellungen gespeichert"
+  "Project settings saved": "Projekteinstellungen gespeichert",
+  "Download AI Retouched": "KI-retuschierte Version laden",
+  "Blink": "Blinzeln",
+  "Blurry": "Unscharf",
+  "Group pick": "Gruppenwahl",
+  "Group pick (fallback)": "Gruppenwahl (Reserve)",
+  "Burst picks": "Serienauswahl",
+  "AI review filter": "KI-Auswahlfilter",
+  "AI Review": "KI-Bewertung",
+  "Score:": "Wertung:",
+  "Eyes:": "Augen:",
+  "Sharpness:": "Schärfe:"
 }

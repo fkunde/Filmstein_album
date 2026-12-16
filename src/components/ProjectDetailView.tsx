@@ -58,6 +58,7 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/ToastProvider";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { buildActiveFilterChips } from "@/lib/uxHelpers";
+import { countAiCullFilters, matchesAiCullFilter, type AiCullFilter } from "@/lib/aiCullDisplay";
 
 const tabs = ["Photos", "Selections"] as const;
 
@@ -161,6 +162,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [names,setNames]=useState(defaultNames);
   const [ratingFilter,setRatingFilter]=useState("all");
   const [versionFilter,setVersionFilter]=useState("all");
+  const [aiCullFilter, setAiCullFilter] = useState<AiCullFilter>("all");
   const [hiddenNames,setHiddenNames]=useState(false);
   const [reviewError,setReviewError]=useState(false);
   const saveQueue=useRef(Promise.resolve());
@@ -401,7 +403,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     });
   };
 
-  const filteredPhotos = useMemo(() => {
+  const baseFilteredPhotos = useMemo(() => {
     const selectedList=lists.find(l=>l.id===activeClient);
     const chosen=selectedList?new Set(selectedList.items.map(item=>item.id)):null;
     const counts=pickCounts(lists);
@@ -440,6 +442,14 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     return q ? list.filter(p => p.fileName.toLowerCase().includes(q)) : list;
   }, [project?.clientSelectionEnabled,lists,activeClient,activeAlbum, activeTab, clientMarkedFilter, colorFilter, searchQuery, photos, albumsForUi,ratingFilter,versionFilter,names]);
 
+  const aiCullCounts = useMemo(() => countAiCullFilters(baseFilteredPhotos), [baseFilteredPhotos]);
+  const hasAnyAiCullResults = aiCullCounts.best + aiCullCounts.blink + aiCullCounts.duplicate + aiCullCounts.blur > 0;
+
+  const filteredPhotos = useMemo(() => {
+    if (aiCullFilter === "all") return baseFilteredPhotos;
+    return baseFilteredPhotos.filter((p) => matchesAiCullFilter(p, aiCullFilter));
+  }, [baseFilteredPhotos, aiCullFilter]);
+
   const publishedCount = filteredPhotos.filter(p => p.isPublished).length;
   const displayPhotos = useMemo(() => {
     let list = filteredPhotos.filter(p => publishFilter === "all" || Boolean(p.isPublished) === (publishFilter === "published"));
@@ -456,7 +466,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const selectedPhotoIds = useMemo(()=>new Set(displayPhotos.filter(p=>selection.has(p.id)).map(p=>p.id)),[selection,displayPhotos]);
   if(selection.size!==selectedPhotoIds.size)setSelectedPhotoIds(selectedPhotoIds);
 
-  const filtering = !!activeClient || ratingFilter!=="all" || versionFilter!=="all" || publishFilter !== "all" || !!searchQuery.trim() || clientMarkedFilter || colorFilter.length > 0;
+  const filtering = !!activeClient || ratingFilter!=="all" || versionFilter!=="all" || aiCullFilter!=="all" || publishFilter !== "all" || !!searchQuery.trim() || clientMarkedFilter || colorFilter.length > 0;
   const childAlbums = useMemo(
     () => getChildAlbums(albumsForUi, activeAlbum),
     [activeAlbum, albumsForUi],
@@ -471,7 +481,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     setSearchQuery("");
     setClientMarkedFilter(false);
     setActiveClient("");
-    setColorFilter([]);setRatingFilter("all");setVersionFilter("all");
+    setColorFilter([]);setRatingFilter("all");setVersionFilter("all");setAiCullFilter("all");
     setPublishFilter("all");
     anchor.current = null;
     setSelectedPhotoIds(new Set());
@@ -1239,8 +1249,17 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
         val === "0" ? tr("Unrated") : val === "-1" ? tr("Rejected") : `${"★".repeat(Number(val))}${Number(val) < 5 ? "+" : ""}`,
       versionFilter,
       versionLabel: (val) => tr(val === "original" ? "Original photo" : "Retouched"),
+      aiCullFilter,
+      aiCullLabel: (val) =>
+        val === "best"
+          ? tr("Burst picks")
+          : val === "blink"
+          ? tr("Blink")
+          : val === "duplicate"
+          ? tr("Duplicate")
+          : tr("Blurry"),
     });
-  }, [searchQuery, colorFilter, names, clientMarkedFilter, project?.clientSelectionEnabled, ratingFilter, versionFilter, tr]);
+  }, [searchQuery, colorFilter, names, clientMarkedFilter, project?.clientSelectionEnabled, ratingFilter, versionFilter, aiCullFilter, tr]);
 
   const heading = loading
     ? tr("Loading…")
@@ -1435,14 +1454,51 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   >
                     <Upload className="mr-1.5 h-3.5 w-3.5" />{tr("Upload photos")}</Button>
             </div>
-            <div className="flex flex-wrap gap-x-4 border-b sm:gap-x-6">
-              {(["all","unpublished","published"] as const).map(key=>(
-                <button key={key} aria-pressed={key===publishFilter} onClick={()=>setPublishFilter(key)}
-                  className="border-b-2 border-transparent py-3 text-sm text-muted-foreground aria-pressed:border-primary aria-pressed:font-semibold aria-pressed:text-primary">
-                  {tr(key==="all"?"All":key==="published"?"Published":"Unpublished")}
-                  <span className="ml-2 text-xs tabular-nums">{key==="all"?filteredPhotos.length:key==="published"?publishedCount:filteredPhotos.length-publishedCount}</span>
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b">
+              <div className="flex flex-wrap gap-x-4 sm:gap-x-6">
+                {(["all","unpublished","published"] as const).map(key=>(
+                  <button key={key} aria-pressed={key===publishFilter} onClick={()=>setPublishFilter(key)}
+                    className="border-b-2 border-transparent py-3 text-sm text-muted-foreground aria-pressed:border-primary aria-pressed:font-semibold aria-pressed:text-primary">
+                    {tr(key==="all"?"All":key==="published"?"Published":"Unpublished")}
+                    <span className="ml-2 text-xs tabular-nums">{key==="all"?filteredPhotos.length:key==="published"?publishedCount:filteredPhotos.length-publishedCount}</span>
+                  </button>
+                ))}
+              </div>
+              {(hasAnyAiCullResults || aiCullFilter !== "all") && (
+                <div className="flex flex-wrap items-center gap-1.5 py-2" role="group" aria-label={tr("AI review filter")}>
+                  {(
+                    [
+                      ["all", "All", aiCullCounts.all],
+                      ["best", "Burst picks", aiCullCounts.best],
+                      ["blink", "Blink", aiCullCounts.blink],
+                      ["duplicate", "Duplicate", aiCullCounts.duplicate],
+                      ...(aiCullCounts.blur > 0 || aiCullFilter === "blur"
+                        ? ([["blur", "Blurry", aiCullCounts.blur]] as const)
+                        : []),
+                    ] as ReadonlyArray<readonly [AiCullFilter, string, number]>
+                  ).map(([key, label, count]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={aiCullFilter === key}
+                      onClick={() => {
+                        setAiCullFilter(key);
+                        if ((key === "blink" || key === "duplicate" || key === "blur") && publishFilter === "published") {
+                          setPublishFilter("all");
+                        }
+                      }}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                        aiCullFilter === key
+                          ? "bg-foreground text-background shadow-sm"
+                          : "bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+                      }`}
+                    >
+                      <span>{tr(label)}</span>
+                      <span className="tabular-nums opacity-75">{count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-20 flex-1 sm:max-w-xs">
@@ -1478,6 +1534,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       else if (chip.kind === "clientMarked") setClientMarkedFilter(false);
                       else if (chip.kind === "rating") setRatingFilter("all");
                       else if (chip.kind === "version") setVersionFilter("all");
+                      else if (chip.kind === "aiCull") setAiCullFilter("all");
                     }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
                   >

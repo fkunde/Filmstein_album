@@ -1,6 +1,6 @@
 export type ActiveFilterChip = {
   id: string;
-  kind: "search" | "color" | "clientMarked" | "rating" | "version" | "publish";
+  kind: "search" | "color" | "clientMarked" | "rating" | "version" | "publish" | "aiCull";
   label: string;
   value?: string;
 };
@@ -26,6 +26,8 @@ export function buildActiveFilterChips(params: {
   ratingLabel: (val: string) => string;
   versionFilter: string;
   versionLabel: (val: string) => string;
+  aiCullFilter?: string;
+  aiCullLabel?: (val: string) => string;
 }): ActiveFilterChip[] {
   const chips: ActiveFilterChip[] = [];
   const q = params.searchQuery.trim();
@@ -61,6 +63,14 @@ export function buildActiveFilterChips(params: {
       kind: "version",
       value: params.versionFilter,
       label: params.versionLabel(params.versionFilter),
+    });
+  }
+  if (params.aiCullFilter && params.aiCullFilter !== "all" && params.aiCullLabel) {
+    chips.push({
+      id: `aiCull:${params.aiCullFilter}`,
+      kind: "aiCull",
+      value: params.aiCullFilter,
+      label: params.aiCullLabel(params.aiCullFilter),
     });
   }
   return chips;
