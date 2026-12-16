@@ -3,9 +3,10 @@ import https from 'node:https'
 
 import { createClient } from '@supabase/supabase-js'
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
+// CI-only synthetic fallbacks are server-only env names; Next does not inline them.
+const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SNAPFLARE_BUILD_SUPABASE_URL)!
 export const hasSupabaseServiceRoleKey = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY)
-const supabaseServerKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+const supabaseServerKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SNAPFLARE_BUILD_SUPABASE_ANON_KEY)!
 
 function headersToRecord(headers: HeadersInit | undefined) {
   const record: Record<string, string> = {}
