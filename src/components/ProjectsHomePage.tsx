@@ -9,12 +9,14 @@ import Navbar from "@/components/Navbar";
 import SearchBar from "@/components/SearchBar";
 import ProjectGrid from "@/components/ProjectGrid";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/ToastProvider";
 import CreateProjectDialog from "@/components/CreateProjectDialog";
 import ProjectStorageManagementPanel from "@/components/ProjectStorageManagementPanel";
 import type { Project } from "@/data/mockData";
 
 export default function ProjectsHomePage() {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [favorites,setFavorites] = useState<string[]>([]);
   const [favoriteKey,setFavoriteKey] = useState("");
   const [sharing,setSharing] = useState<Project | null>(null);
@@ -78,13 +80,29 @@ export default function ProjectsHomePage() {
   const [view,setView] = useState("All projects");
   const [grid, setGrid] = useState(true);
   const toggleFavorite = (id:string) => {
-    const next = favorites.includes(id) ? favorites.filter(x=>x!==id) : [...favorites,id];
+    const adding = !favorites.includes(id);
+    const next = adding ? [...favorites,id] : favorites.filter(x=>x!==id);
     try {
       if(!favoriteKey) throw new Error();
       localStorage.setItem(favoriteKey,JSON.stringify(next));
       setFavorites(next);
-    } catch { alert(tr("Unable to save favorites in this browser.")); }
+      toast({
+        variant: "info",
+        title: tr(adding ? "Added to favorites" : "Removed from favorites"),
+      });
+    } catch {
+      toast({ variant: "error", title: tr("Unable to save favorites in this browser.") });
+    }
   };
+
+  useEffect(() => {
+    if (!migrationOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMigrationOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [migrationOpen]);
   const views = useMemo(()=>({
     "All projects": projects,
     "Recently edited": projects.filter(p=>p.lastEdited).sort((a,b)=>(b.lastEdited??0)-(a.lastEdited??0)),
@@ -142,7 +160,19 @@ export default function ProjectsHomePage() {
               </button>)}
             </div>
           </div>
-        {loading ? <p>{tr("Loading…")}</p> : failed ? <p role="alert">{tr("Could not load projects.")}</p> : !pagedProjects.length && (searchQuery || view!=="All projects") ? <p className="py-16 text-center text-muted-foreground">{tr(view==="Favorites" && !searchQuery?"Star a project to save it here.":"No matching projects")}</p> : <ProjectGrid recent={view==="Recently edited"} grid={grid} favorites={favorites} onFavorite={toggleFavorite} onShare={setSharing}
+        {loading ? (
+          <div aria-busy="true" aria-label={tr("Loading…")} className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {Array.from({ length: 8 }).map((_, idx) => (
+              <div key={idx} className="overflow-hidden rounded-xl border border-border bg-card">
+                <div className="sf-skeleton aspect-[4/3] w-full" />
+                <div className="space-y-2 p-4">
+                  <div className="sf-skeleton h-4 w-2/3 rounded" />
+                  <div className="sf-skeleton h-3 w-1/2 rounded" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : failed ? <p role="alert" className="rounded-xl border border-destructive/20 bg-destructive/5 px-4 py-6 text-center text-sm text-destructive">{tr("Could not load projects.")}</p> : !pagedProjects.length && (searchQuery || view!=="All projects") ? <p className="py-16 text-center text-muted-foreground">{tr(view==="Favorites" && !searchQuery?"Star a project to save it here.":"No matching projects")}</p> : <ProjectGrid recent={view==="Recently edited"} grid={grid} favorites={favorites} onFavorite={toggleFavorite} onShare={setSharing}
           projects={pagedProjects}
           isSuperAdmin={adminRole === 'super_admin'}
           onOpenMigration={(project) => {
@@ -173,8 +203,13 @@ export default function ProjectsHomePage() {
       />
 
       {migrationOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="flex h-[min(90vh,880px)] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMigrationOpen(false);
+          }}
+        >
+          <div className="sf-dialog-in flex h-[min(90vh,880px)] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
             <div className="flex items-center justify-between border-b border-border px-5 py-4">
               <div>
                 <h2 className="text-base font-semibold text-foreground">{tr("Migration")}</h2>

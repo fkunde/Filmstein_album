@@ -273,3 +273,23 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
   - [ProjectEditDialog.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectEditDialog.tsx)：封面设置区新增「从相册选择」按钮，展开相册缩略图网格与文件名搜索，一键选中压缩为封面；
   - [PhotoPreviewModal.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoPreviewModal.tsx)：摄影师大图预览顶部新增「设为封面」快捷按钮，看图时一键设为相册封面。
 - **验证通过**：`npx tsc --noEmit` 0 报错、`npm test` **68/68 全过**（含 [tests/projectCover.test.mts](file:///Users/yuki/filmstein_album/tests/projectCover.test.mts)）、`npx next build --webpack` 通过。未擅自提交/推送。
+
+
+### 2026-12-16（UX/UI 交互体系全面重设计 — `ui-ux-pro-max`）
+- **设计规范沉淀**：建立 [design-system/snapflare/MASTER.md](file:///Users/yuki/filmstein_album/design-system/snapflare/MASTER.md)，确立「摄影师明亮中性工作台 + 纯黑暗房看图器 + 内容优先客户画廊」双场景交互体系。
+- **全局交互底座**：
+  - 新增 [ToastProvider.tsx](file:///Users/yuki/filmstein_album/src/components/ui/ToastProvider.tsx) 并接入 [app/layout.tsx](file:///Users/yuki/filmstein_album/app/layout.tsx)，支持成功/提示/报错轻提示与可逆操作 **「撤销 Undo」**；
+  - 新增 [ConfirmDialog.tsx](file:///Users/yuki/filmstein_album/src/components/ui/ConfirmDialog.tsx)（原生 `<dialog>` + ESC 关闭 + 焦点管理），彻底替代 [ProjectDetailView.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectDetailView.tsx)、[ProjectsHomePage.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectsHomePage.tsx)、[PhotoPreviewModal.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoPreviewModal.tsx)、[ClientGallery.tsx](file:///Users/yuki/filmstein_album/src/components/ClientGallery.tsx) 中的全部 `alert()` / `window.confirm()`；
+  - 在 [app/globals.css](file:///Users/yuki/filmstein_album/app/globals.css) 中新增 GPU 合成微动效（入场 180ms / 退场 130ms，完整遵守 `prefers-reduced-motion`）与骨架屏 `.sf-skeleton`。
+- **摄影师工作台重设计**（[ProjectDetailView.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectDetailView.tsx)、[AiRetouchPanel.tsx](file:///Users/yuki/filmstein_album/src/components/AiRetouchPanel.tsx)、[ProjectsHomePage.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectsHomePage.tsx)）：
+  - **可逆操作 Undo**：批量/单张发布、取消发布、移动相册均提供即时 Toast + 一键 **Undo** 撤销；
+  - **AI 入口收敛 + 批量直达**：工具栏统一为单一主入口 `Retouch & cull`（显示当前选中张数徽标），旧版 `BlinkPanel` 收纳进筛选工具区；底部浮动批量操作栏重构为紧凑 Dock，新增 **「AI 修选中照片」** 直达按钮与「更多」折叠菜单（下载 / 导出 XMP / 删除）；
+  - **Active Filter Chips**：搜索、色标、客户标记、星级、版本筛选收起后仍以可点击 × 的胶囊显示；
+  - **侧边栏语义分组**（工作区 / 运营工具 / 相册）与**骨架屏加载**。
+- **摄影师看图器升级**（[PhotoPreviewModal.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoPreviewModal.tsx)）：
+  - 支持 Lightroom 风格 **按住 `\` 瞬时对比原图**、**`S` 左右拖拽卷帘分屏对比**（鼠标 + 触屏指针拖拽）、**双击 / `Z` 100% 细节查焦**、**`P` 发布/撤回**、**`I` 照片详情**、**`?` 快捷键速查浮层**；移除管理模式无功能空心按钮，补全中/英/德 i18n。
+- **项目设置面板重构**（[ProjectEditDialog.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectEditDialog.tsx)）：
+  - 将 1600+ 行单页长滚动弹窗拆分为**左侧分栏导航（移动端顶部横滑标签）**：基本信息 / 访问与发布 / 封面与品牌 / 水印 / FTP 即拍即传 / 存储维护；明确标注「上传即刻生效」与「需点击保存」区别，支持 ESC 与点击遮罩关闭。
+- **客户交付画廊精修**（[ClientGallery.tsx](file:///Users/yuki/filmstein_album/src/components/ClientGallery.tsx)）：
+  - 移动端 44px 触控热区、毛玻璃粘性工具栏、新图到达悬浮胶囊动效、加载骨架屏与收藏轻提示。
+- **多语言与验证**：补全 [i18n/zh.json](file:///Users/yuki/filmstein_album/i18n/zh.json) 与 [i18n/de.json](file:///Users/yuki/filmstein_album/i18n/de.json)（+65 条翻译），新增 [tests/uxHelpers.test.mts](file:///Users/yuki/filmstein_album/tests/uxHelpers.test.mts)；`npx tsc --noEmit` 0 报错、`npm test` **73/73 全过**、`npx next build --webpack` **46/46 页面通过**，零新增 npm 依赖、零新增后台轮询。

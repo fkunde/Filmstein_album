@@ -11,6 +11,7 @@ import {
   Upload,
   Share2,
   Eye,
+  EyeOff,
   RefreshCw,
   ChevronDown,
   ChevronRight,
@@ -29,6 +30,10 @@ import {
   Loader2,
   Copy,
   Check,
+  Sparkles,
+  MoreHorizontal,
+  Trash2,
+  FileCode2,
 } from "lucide-react";
 import PhotoGrid, { type ViewMode } from "@/components/PhotoGrid";
 import AlbumTree from "@/components/AlbumTree";
@@ -50,6 +55,9 @@ import type { ColorLabel, Album, Project, Photo } from "@/data/mockData";
 import { buildAlbumsFromPhotos } from "@/lib/albumsFromPhotos";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useToast } from "@/components/ui/ToastProvider";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { buildActiveFilterChips } from "@/lib/uxHelpers";
 
 const tabs = ["Photos", "Selections"] as const;
 
@@ -197,6 +205,30 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [downloadChoiceOpen, setDownloadChoiceOpen] = useState(false);
+  const [batchMoreOpen, setBatchMoreOpen] = useState(false);
+  const [deleteFoldersConfirmOpen, setDeleteFoldersConfirmOpen] = useState(false);
+  const [deletingFolders, setDeletingFolders] = useState(false);
+  const aiRetouchTriggerRef = useRef<(() => void) | null>(null);
+  const { toast } = useToast();
+
+  useEffect(() => {
+    const anyModal = manageFoldersOpen || downloadChoiceOpen || deleteConfirmOpen || batchMoreOpen;
+    if (!anyModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (deleteConfirmOpen && !deleting) {
+        setDeleteConfirmOpen(false);
+      } else if (downloadChoiceOpen && !downloadingBatch) {
+        setDownloadChoiceOpen(false);
+      } else if (batchMoreOpen) {
+        setBatchMoreOpen(false);
+      } else if (manageFoldersOpen && !deletingFolders) {
+        setManageFoldersOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [manageFoldersOpen, downloadChoiceOpen, deleteConfirmOpen, batchMoreOpen, deleting, downloadingBatch, deletingFolders]);
 
   const fallbackShareCoverUrl = project?.project_assets?.cover?.url || project?.cover_url || "/branding/snapflare-cover.png";
 
@@ -614,8 +646,15 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
     }
   };
 
-  const handleBatchMove = async (target: string, ids: string[]) => {
+  const handleBatchMove = async (target: string, ids: string[], skipUndoToast = false) => {
     if (!ids.length || moving || publishing || deleting || downloadingBatch) return;
+
+    const prevFolderByPhoto = new Map<string, string | null>();
+    for (const p of photos) {
+      if (ids.includes(p.id)) {
+        prevFolderByPhoto.set(p.id, p.folderId || null);
+      }
+    }
 
     setMoving(true);
     try {
@@ -630,13 +669,44 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       });
       const body = await res.json();
       if (body.success) {
-        await Promise.all([refreshPhotos(),refreshFolders()]);
+        await Promise.all([refreshPhotos(), refreshFolders()]);
         clearSelection();
+        setBatchMoreOpen(false);
+        const destName = target ? (folders.find((f) => f.id === target)?.name || tr("Albums")) : tr("All Photos");
+        if (!skipUndoToast) {
+          toast({
+            variant: "success",
+            title: tr("Moved {count} photos to {album}")
+              .replace("{count}", String(ids.length))
+              .replace("{album}", destName),
+            action: {
+              label: tr("Undo"),
+              onClick: async () => {
+                const groups = new Map<string, string[]>();
+                prevFolderByPhoto.forEach((prevId, pid) => {
+                  const key = prevId ?? "";
+                  const list = groups.get(key) ?? [];
+                  list.push(pid);
+                  groups.set(key, list);
+                });
+                for (const [prevKey, pids] of groups.entries()) {
+                  await fetch("/api/photos", {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ photoIds: pids, folderId: prevKey || null }),
+                  });
+                }
+                await Promise.all([refreshPhotos(), refreshFolders()]);
+                toast({ variant: "info", title: tr("Move undone") });
+              },
+            },
+          });
+        }
       } else {
-        alert(tr("Could not move photos"));
+        toast({ variant: "error", title: tr("Could not move photos") });
       }
-    } catch (err) {
-      alert(tr("Could not move photos"));
+    } catch {
+      toast({ variant: "error", title: tr("Could not move photos") });
     } finally {
       setMoving(false);
     }
@@ -652,8 +722,9 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
     const body = await res.json();
     if (body.success) {
       await refreshPhotos();
+      toast({ variant: "success", title: tr("Deleted current version") });
     } else {
-      alert(tr("Operation unavailable. Please refresh and try again."));
+      toast({ variant: "error", title: tr("Operation unavailable. Please refresh and try again.") });
     }
   };
 
@@ -664,8 +735,9 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
     const body = await res.json();
     if (body.success) {
       await refreshPhotos();
+      toast({ variant: "success", title: tr("Photo moved to recycle bin") });
     } else {
-      alert(tr("Operation unavailable. Please refresh and try again."));
+      toast({ variant: "error", title: tr("Operation unavailable. Please refresh and try again.") });
     }
   };
 
@@ -698,8 +770,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       if (body.success) {
         await refreshPhotos();
         clearSelection();
+        setBatchMoreOpen(false);
+        toast({
+          variant: "success",
+          title: tr("Deleted {count} photos").replace("{count}", String(photoIds.length)),
+        });
       } else {
-        alert(tr("Operation unavailable. Please refresh and try again."));
+        toast({ variant: "error", title: tr("Operation unavailable. Please refresh and try again.") });
       }
     } finally {
       setDeleting(false);
@@ -717,8 +794,23 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       const body = await res.json();
       if (body.success) {
         await refreshPhotos();
+        toast({
+          variant: "success",
+          title: tr(isPublished ? "Photo published" : "Photo unpublished"),
+          action: {
+            label: tr("Undo"),
+            onClick: async () => {
+              await fetch(`/api/photos/${photo.id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ isPublished: !isPublished }),
+              });
+              await refreshPhotos();
+            },
+          },
+        });
       } else {
-        console.error('Publish toggle failed:', body.error);
+        toast({ variant: "error", title: tr("Operation unavailable. Please refresh and try again.") });
       }
     } finally {
       setPublishing(false);
@@ -738,7 +830,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
     })
     const body = await res.json().catch(() => ({}))
     if (!res.ok || body.success !== true) {
-      alert(body.error || 'Could not update print status')
+      toast({ variant: "error", title: body.error || tr("Could not update print status") })
       return
     }
 
@@ -750,7 +842,8 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       printCount: nextPrintCount,
       lastPrintedAt: nextLastPrintedAt,
     } : item))
-  }, [projectId])
+    toast({ variant: "success", title: tr("Marked as printed") })
+  }, [projectId, toast, tr])
 
   const handleQueuePhotoPrinted = useCallback((photoId: string, printCount: number, lastPrintedAt?: string | null) => {
     setPhotos((prev) => prev.map((item) => item.id === photoId ? {
@@ -762,13 +855,20 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
 
   const handleBatchPublish = async (isPublished: boolean) => {
     if (selectedPhotoIds.size === 0) return;
+    const photoIds = Array.from(selectedPhotoIds);
+    const prevPublishedById = new Map<string, boolean>();
+    for (const p of photos) {
+      if (selectedPhotoIds.has(p.id)) {
+        prevPublishedById.set(p.id, p.isPublished === true);
+      }
+    }
     setPublishing(true);
     try {
       const res = await fetch('/api/photos', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          photoIds: Array.from(selectedPhotoIds),
+          photoIds,
           isPublished,
         }),
       });
@@ -776,8 +876,40 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       if (body.success) {
         await refreshPhotos();
         clearSelection();
+        setBatchMoreOpen(false);
+        toast({
+          variant: "success",
+          title: tr(isPublished ? "Published {count} photos" : "Unpublished {count} photos").replace("{count}", String(photoIds.length)),
+          action: {
+            label: tr("Undo"),
+            onClick: async () => {
+              const toPublish: string[] = [];
+              const toUnpublish: string[] = [];
+              prevPublishedById.forEach((wasPub, pid) => {
+                if (wasPub) toPublish.push(pid);
+                else toUnpublish.push(pid);
+              });
+              if (toPublish.length) {
+                await fetch('/api/photos', {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ photoIds: toPublish, isPublished: true }),
+                });
+              }
+              if (toUnpublish.length) {
+                await fetch('/api/photos', {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ photoIds: toUnpublish, isPublished: false }),
+                });
+              }
+              await refreshPhotos();
+              toast({ variant: "info", title: tr("Publish status restored") });
+            },
+          },
+        });
       } else {
-        alert(tr("Operation unavailable. Please refresh and try again."));
+        toast({ variant: "error", title: tr("Operation unavailable. Please refresh and try again.") });
       }
     } finally {
       setPublishing(false);
@@ -799,7 +931,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        alert(body?.error || 'Download failed');
+        toast({ variant: "error", title: body?.error || tr("Download failed") });
         return;
       }
 
@@ -815,13 +947,18 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
 
       const skippedCount = Number(res.headers.get('X-Zip-Skipped-Count') || '0');
       if (skippedCount > 0) {
-        alert(`${skippedCount} selected file(s) were skipped because they could not be downloaded.`);
+        toast({
+          variant: "info",
+          title: `${skippedCount} ${tr("file(s) skipped during download")}`,
+        });
+      } else {
+        toast({ variant: "success", title: tr("Download started") });
       }
 
       setDownloadChoiceOpen(false);
     } catch (err) {
       console.error('Batch download failed:', err);
-      alert(tr("Download failed"));
+      toast({ variant: "error", title: tr("Download failed") });
     } finally {
       setDownloadingBatch(false);
     }
@@ -897,14 +1034,15 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       })
       const body = await res.json().catch(() => ({}))
       if (!res.ok || body.success !== true) {
-        alert(body.error || 'Could not save album access')
+        toast({ variant: "error", title: body.error || tr("Could not save album access") })
         return
       }
       setFolderConfigDrafts((prev) => ({ ...prev, [folder.id]: { ...draft, password: '' } }))
       await refreshFolders()
       await refreshPhotos()
+      toast({ variant: "success", title: tr("Album settings saved") })
     } catch {
-      alert(tr("Could not save album access"))
+      toast({ variant: "error", title: tr("Could not save album access") })
     } finally {
       setSavingFolderAccessId(null)
     }
@@ -922,12 +1060,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       })
       const body = await res.json().catch(() => ({}))
       if (!res.ok || body.success !== true) {
-        alert(body.error || 'Could not upload print template')
+        toast({ variant: "error", title: body.error || tr("Could not upload print template") })
         return
       }
       await refreshFolders()
+      toast({ variant: "success", title: tr("Print template uploaded") })
     } catch {
-      alert(tr("Could not upload print template"))
+      toast({ variant: "error", title: tr("Could not upload print template") })
     } finally {
       setUploadingPrintTemplateId(null)
     }
@@ -941,12 +1080,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       })
       const body = await res.json().catch(() => ({}))
       if (!res.ok || body.success !== true) {
-        alert(body.error || 'Could not remove print template')
+        toast({ variant: "error", title: body.error || tr("Could not remove print template") })
         return
       }
       await refreshFolders()
+      toast({ variant: "success", title: tr("Print template removed") })
     } catch {
-      alert(tr("Could not remove print template"))
+      toast({ variant: "error", title: tr("Could not remove print template") })
     } finally {
       setRemovingPrintTemplateId(null)
     }
@@ -970,12 +1110,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       })
       const body = await res.json().catch(() => ({}))
       if (!res.ok || body.success !== true) {
-        alert(body.error || 'Could not generate upload token')
+        toast({ variant: "error", title: body.error || tr("Could not generate upload token") })
         return
       }
       await refreshFolders()
+      toast({ variant: "success", title: tr("Upload link refreshed") })
     } catch {
-      alert(tr("Could not generate upload token"))
+      toast({ variant: "error", title: tr("Could not generate upload token") })
     } finally {
       setSavingFolderAccessId(null)
     }
@@ -995,6 +1136,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       document.body.removeChild(el);
     }
     setCopiedUploadFolderId(folder.id);
+    toast({ variant: "success", title: tr("Copied to clipboard") });
     window.setTimeout(() => setCopiedUploadFolderId((current) => current === folder.id ? null : current), 2000);
   }
 
@@ -1011,12 +1153,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       })
       const body = await res.json().catch(() => ({}))
       if (!res.ok || body.success !== true) {
-        alert(body.error || 'Could not generate print client token')
+        toast({ variant: "error", title: body.error || tr("Could not generate print client token") })
         return
       }
       await refreshFolders()
+      toast({ variant: "success", title: tr("Print client token updated") })
     } catch {
-      alert(tr("Could not generate print client token"))
+      toast({ variant: "error", title: tr("Could not generate print client token") })
     } finally {
       setSavingFolderAccessId(null)
     }
@@ -1035,26 +1178,40 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       document.body.removeChild(el);
     }
     setCopiedPrintClientFolderId(folder.id);
+    toast({ variant: "success", title: tr("Copied to clipboard") });
     window.setTimeout(() => setCopiedPrintClientFolderId((current) => current === folder.id ? null : current), 2000);
   }
 
-  const handleDeleteManagedFolders = async () => {
+  const handleDeleteManagedFolders = () => {
     if (selectedManagedFolders.length === 0) return;
-    const ok = window.confirm(`Delete ${selectedManagedFolders.length} sub-albums? Photos inside them will be moved back to All Photos.`);
-    if (!ok) return;
+    setDeleteFoldersConfirmOpen(true);
+  };
 
-    const res = await fetch(`/api/projects/${projectId}/folders`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folderIds: selectedManagedFolders.map((folder) => folder.id) }),
-    });
-    const body = await res.json();
-    if (body.success) {
-      await Promise.all([refreshFolders(), refreshPhotos()]);
-      setManagedFolderIds(new Set());
-      setRenamingFolderName('');
-    } else {
-      console.error('Delete folders failed:', body.error);
+  const confirmDeleteManagedFolders = async () => {
+    if (selectedManagedFolders.length === 0) return;
+    setDeletingFolders(true);
+    try {
+      const count = selectedManagedFolders.length;
+      const res = await fetch(`/api/projects/${projectId}/folders`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderIds: selectedManagedFolders.map((folder) => folder.id) }),
+      });
+      const body = await res.json();
+      if (body.success) {
+        await Promise.all([refreshFolders(), refreshPhotos()]);
+        setManagedFolderIds(new Set());
+        setRenamingFolderName('');
+        setDeleteFoldersConfirmOpen(false);
+        toast({
+          variant: "success",
+          title: tr("Deleted {count} albums").replace("{count}", String(count)),
+        });
+      } else {
+        toast({ variant: "error", title: body.error || tr("Could not delete albums") });
+      }
+    } finally {
+      setDeletingFolders(false);
     }
   };
 
@@ -1065,6 +1222,25 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     }
   };
+
+  const activeFilterChips = useMemo(() => {
+    const colorNames: Record<string, string> = {};
+    colors.forEach((c, idx) => {
+      colorNames[c] = names[idx] || defaultNames[idx] || c;
+    });
+    return buildActiveFilterChips({
+      searchQuery,
+      colorFilter,
+      colorNames,
+      clientMarkedFilter,
+      clientMarkedLabel: tr(project?.clientSelectionEnabled ? "Submitted photos" : "Client Tagged"),
+      ratingFilter,
+      ratingLabel: (val) =>
+        val === "0" ? tr("Unrated") : val === "-1" ? tr("Rejected") : `${"★".repeat(Number(val))}${Number(val) < 5 ? "+" : ""}`,
+      versionFilter,
+      versionLabel: (val) => tr(val === "original" ? "Original photo" : "Retouched"),
+    });
+  }, [searchQuery, colorFilter, names, clientMarkedFilter, project?.clientSelectionEnabled, ratingFilter, versionFilter, tr]);
 
   const heading = loading
     ? tr("Loading…")
@@ -1141,6 +1317,9 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
         <div className="flex flex-col gap-3 lg:flex-row lg:gap-6">
 
             <aside id="project-sidebar" className={`${sidebarOpen?"block":"hidden"} w-full shrink-0 border-b pb-3 lg:sticky lg:top-4 lg:block lg:max-h-[94vh] lg:w-56 lg:self-start lg:overflow-auto lg:border-b-0 lg:border-r lg:pr-5`}>
+              <p className="mb-1.5 hidden px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80 lg:block">
+                {tr("Workspace")}
+              </p>
               <nav className="grid grid-cols-2 gap-0.5 text-sm sm:grid-cols-3 lg:grid-cols-1">
                 {([
                   [LayoutGrid, "Photo library", () => document.getElementById("library")?.scrollIntoView({block:"start"})],
@@ -1148,13 +1327,22 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
                   [Settings, "Project Settings", () => setEditSection("settings")],
                 ] as const).map(([Icon, label, action]) => (
                   <button key={label} disabled={!showMeta} onClick={action} aria-current={label==="Photo library"?"page":undefined}
-                    className="flex items-center gap-2 rounded-md px-2.5 py-2 text-left text-muted-foreground hover:bg-muted aria-[current=page]:bg-muted aria-[current=page]:font-medium aria-[current=page]:text-foreground">
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-muted-foreground transition-colors hover:bg-muted aria-[current=page]:bg-muted aria-[current=page]:font-medium aria-[current=page]:text-foreground">
                     <Icon size={16} className="shrink-0"/>{tr(label)}
                   </button>
                 ))}
-                {project&&sections.map(([key,label,Icon])=><Link key={key} href={"/projects/"+projectId+"/operations/"+key}
-                  className="flex items-center gap-2 rounded-md px-2.5 py-2 text-muted-foreground hover:bg-muted"><Icon size={16}/>{tr(label)}</Link>)}
               </nav>
+              {project && sections.length > 0 && (
+                <div className="mt-3 border-t pt-3">
+                  <p className="mb-1.5 hidden px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80 lg:block">
+                    {tr("Operations")}
+                  </p>
+                  <nav className="grid grid-cols-2 gap-0.5 text-sm sm:grid-cols-3 lg:grid-cols-1">
+                    {sections.map(([key,label,Icon])=><Link key={key} href={"/projects/"+projectId+"/operations/"+key}
+                      className="flex items-center gap-2 rounded-md px-2.5 py-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><Icon size={16} className="shrink-0"/>{tr(label)}</Link>)}
+                  </nav>
+                </div>
+              )}
               <div className="mt-3 border-y py-2 px-2">
         {project&&!loading&&!error&&<LivePanel key={"live-"+projectId} project={project} refresh={polling.sync}
           sync={(auto_publish)=>setProject(prev=>prev?{...prev,visual_settings:{...prev.visual_settings,auto_publish}}:prev)}/>}
@@ -1266,8 +1454,7 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
                 <SlidersHorizontal size={16}/><span className="hidden sm:inline">{tr("Filters")}</span>
                 {(colorFilter.length>0 || clientMarkedFilter || ratingFilter!=="all" || versionFilter!=="all")&&<span className="size-1.5 rounded-full bg-primary"/>}
               </button>
-              {showMeta&&<BlinkPanel key={projectId} projectId={projectId} photos={photos}/>}
-              {showMeta&&<AiRetouchPanel key={`ai-${projectId}`} projectId={projectId} photos={photos} selectedIds={Array.from(selectedPhotoIds)} onRefresh={refreshPhotos}/>}
+              {showMeta&&<AiRetouchPanel key={`ai-${projectId}`} projectId={projectId} photos={photos} selectedIds={Array.from(selectedPhotoIds)} onRefresh={refreshPhotos} openTriggerRef={aiRetouchTriggerRef}/>}
               <div className="ml-auto flex items-center gap-0.5">
                 <select aria-label={tr("Sort")} value={sortKey} onChange={e=>setSortKey(e.target.value as "date"|"name")} className="h-9 max-w-16 rounded-md bg-background px-0 text-xs sm:max-w-24 sm:px-1 sm:text-sm">
                   <option value="date">{tr("Date")}</option><option value="name">{tr("Name")}</option>
@@ -1279,16 +1466,48 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
                 </button>)}
               </div>
             </div>
+            {activeFilterChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5" role="region" aria-label={tr("Active filters")}>
+                {activeFilterChips.map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => {
+                      if (chip.kind === "search") setSearchQuery("");
+                      else if (chip.kind === "color" && chip.value) toggleColorFilter(chip.value as ColorLabel);
+                      else if (chip.kind === "clientMarked") setClientMarkedFilter(false);
+                      else if (chip.kind === "rating") setRatingFilter("all");
+                      else if (chip.kind === "version") setVersionFilter("all");
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                  >
+                    <span>{chip.label}</span>
+                    <X className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => handleAlbumClick(activeAlbum)}
+                  className="cursor-pointer px-1.5 py-1 text-xs font-medium text-primary hover:underline"
+                >
+                  {tr("Clear filters")}
+                </button>
+              </div>
+            )}
             <div id="photo-tools" hidden={!toolsOpen}>
-              <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted/60 p-3 text-sm">
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-muted/50 p-3 text-sm">
                 <div className="flex w-full flex-wrap items-center gap-3">
                     <ColorFilterBar names={names} active="all" onChange={() => undefined} selectedColors={colorFilter} onToggleColor={toggleColorFilter} />
                     <button
                       type="button"
                       onClick={() => setClientMarkedFilter((prev) => !prev)}
-                      className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${clientMarkedFilter ? 'bg-foreground text-background' : 'bg-muted text-muted-foreground hover:text-foreground'}`}
+                      className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${clientMarkedFilter ? 'bg-foreground text-background' : 'bg-muted text-muted-foreground hover:text-foreground'}`}
                     >{tr(project?.clientSelectionEnabled?"Submitted photos":"Client Tagged")}</button>
-
+                    {showMeta && (
+                      <div className="ml-auto flex items-center">
+                        <BlinkPanel key={projectId} projectId={projectId} photos={photos} />
+                      </div>
+                    )}
                 </div>
                 <label className="grid gap-1">{tr("Rating")}
                   <select className="rounded border bg-card p-1.5" value={ratingFilter} onChange={e=>setRatingFilter(e.target.value)}>
@@ -1319,14 +1538,75 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
               </div>
             </div>
             {selectedPhotoIds.size > 0 && (
-              <div role="region" aria-label={tr("Batch actions")} className="fixed inset-x-2 bottom-3 z-30 mx-auto flex max-h-[35vh] w-fit max-w-[96vw] flex-wrap items-center justify-center gap-2 overflow-auto rounded-2xl border bg-card p-3 shadow-xl">
-                <span className="text-sm font-medium">{selectedPhotoIds.size} {tr("selected")}</span>
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <Folder className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <div
+                role="region"
+                aria-label={tr("Batch actions")}
+                className="sf-dock-in fixed inset-x-2 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-30 mx-auto flex w-fit max-w-[96vw] flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-card/95 px-3 py-2.5 shadow-2xl backdrop-blur-md sm:gap-2 sm:px-3.5"
+              >
+                <div className="flex items-center gap-1.5 pr-1">
+                  <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-primary px-2 text-xs font-semibold tabular-nums text-primary-foreground">
+                    {selectedPhotoIds.size}
+                  </span>
+                  <span className="hidden text-xs font-medium text-muted-foreground sm:inline">{tr("selected")}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearSelection();
+                      setBatchMoreOpen(false);
+                    }}
+                    aria-label={tr("Clear")}
+                    title={tr("Clear")}
+                    className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <span className="hidden h-5 w-px bg-border sm:inline-block" />
+
+                <Button
+                  size="sm"
+                  type="button"
+                  onClick={() => void handleBatchPublish(true)}
+                  disabled={deleting || moving || publishing || downloadingBatch}
+                >
+                  <Eye className="mr-1.5 h-3.5 w-3.5" />
+                  {publishing ? tr("Publishing…") : tr("Publish selection")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  type="button"
+                  onClick={() => void handleBatchPublish(false)}
+                  disabled={deleting || moving || publishing || downloadingBatch}
+                >
+                  <EyeOff className="mr-1.5 h-3.5 w-3.5" />
+                  {tr("Unpublish")}
+                </Button>
+
+                {showMeta && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    onClick={() => {
+                      setBatchMoreOpen(false);
+                      aiRetouchTriggerRef.current?.();
+                    }}
+                    disabled={deleting || moving || publishing || downloadingBatch}
+                  >
+                    <Sparkles className="mr-1.5 h-3.5 w-3.5 text-primary" />
+                    {tr("Retouch & cull")}
+                  </Button>
+                )}
+
+                <div className="flex items-center gap-1 rounded-lg border border-input bg-background px-1.5 py-0.5">
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <select
-                    aria-label={tr("Move")} value={moveTargetFolderId}
+                    aria-label={tr("Move")}
+                    value={moveTargetFolderId}
                     onChange={(e) => setMoveTargetFolderId(e.target.value)}
-                    className="h-8 max-w-36 rounded-md border border-input bg-background px-2 text-sm"
+                    className="h-7 max-w-28 bg-transparent text-xs focus:outline-none sm:max-w-36 sm:text-sm"
                   >
                     <option value="">{tr("No album")}</option>
                     {folders.map((f) => (
@@ -1335,26 +1615,80 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
                       </option>
                     ))}
                   </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleBatchMove(moveTargetFolderId, Array.from(selectedPhotoIds))}
+                    disabled={moving || deleting || publishing}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-secondary px-2 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80 disabled:opacity-50"
+                  >
+                    <Move className="h-3 w-3" />
+                    {moving ? tr("Moving…") : tr("Move")}
+                  </button>
                 </div>
-                <Button size="sm" variant="outline" onClick={()=>void handleBatchMove(moveTargetFolderId, Array.from(selectedPhotoIds))} disabled={moving || deleting || publishing}>
-                  <Move className="mr-1 h-4 w-4" />
-                  {moving ? tr("Moving…") : tr("Move")}
-                </Button>
-                <Button size="sm" type="button" onClick={() => void handleBatchPublish(true)} disabled={deleting || moving || publishing || downloadingBatch}>
-                  {publishing ? tr("Publishing…") : tr("Publish selection")}
-                </Button>
-                <Button size="sm" variant="outline" type="button" onClick={() => void handleBatchPublish(false)} disabled={deleting || moving || publishing || downloadingBatch}>
-                  {publishing ? tr("Publishing…") : tr("Unpublish")}
-                </Button>
-                <Button size="sm" variant="outline" type="button" onClick={() => setDownloadChoiceOpen(true)} disabled={deleting || moving || publishing || downloadingBatch}>
-                  {downloadingBatch ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Download className="mr-1 h-4 w-4" />}
-                  {downloadingBatch ? tr("Downloading…") : tr("Download")}
-                </Button>
-                <Button size="sm" variant="ghost" className="text-destructive" type="button" onClick={() => setDeleteConfirmOpen(true)} disabled={deleting || moving || publishing || downloadingBatch}>
-                  {deleting ? tr("Deleting…") : tr("Delete")}
-                </Button>
-                <Button size="sm" variant="outline" type="button" onClick={()=>void exportSidecars(displayPhotos.filter(p=>selectedPhotoIds.has(p.id)),names)}>{tr("Export XMP")}</Button>
-                <Button size="sm" variant="ghost" type="button" onClick={clearSelection}>{tr("Clear")}</Button>
+
+                <div className="relative">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    aria-expanded={batchMoreOpen}
+                    aria-label={tr("More actions")}
+                    onClick={() => setBatchMoreOpen((v) => !v)}
+                    disabled={deleting || moving || publishing || downloadingBatch}
+                  >
+                    {downloadingBatch ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <MoreHorizontal className="h-4 w-4" />
+                    )}
+                    <span className="ml-1 hidden md:inline">{tr("More")}</span>
+                  </Button>
+                  {batchMoreOpen && (
+                    <div
+                      role="menu"
+                      className="sf-dialog-in absolute right-0 bottom-full mb-2 w-48 rounded-xl border border-border bg-card p-1.5 shadow-xl"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBatchMoreOpen(false);
+                          setDownloadChoiceOpen(true);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-muted"
+                      >
+                        <Download className="h-4 w-4 text-muted-foreground" />
+                        {tr("Download")}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBatchMoreOpen(false);
+                          void exportSidecars(displayPhotos.filter((p) => selectedPhotoIds.has(p.id)), names);
+                          toast({ variant: "success", title: tr("Exported XMP sidecars") });
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-muted"
+                      >
+                        <FileCode2 className="h-4 w-4 text-muted-foreground" />
+                        {tr("Export XMP")}
+                      </button>
+                      <div className="my-1 h-px bg-border" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBatchMoreOpen(false);
+                          setDeleteConfirmOpen(true);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-destructive transition-colors hover:bg-destructive/10"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                        {tr("Delete")}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1369,7 +1703,17 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
             ) : null}
 
             {loading && !error ? (
-              <p className="py-12 text-center text-sm text-muted-foreground">{tr("Loading photos…")}</p>
+              <div
+                aria-busy="true"
+                aria-label={tr("Loading photos…")}
+                className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5"
+              >
+                {Array.from({ length: 15 }).map((_, i) => (
+                  <div key={i} className="overflow-hidden rounded-lg border border-border bg-card">
+                    <div className="sf-skeleton aspect-[3/2] w-full" />
+                  </div>
+                ))}
+              </div>
             ) : notFound ? (
               <p className="py-12 text-center text-sm text-muted-foreground">{tr("This project could not be found.")}</p>
             ) : error ? (
@@ -1466,8 +1810,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       )}
 
       {manageFoldersOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="flex w-full max-w-xl flex-col rounded-xl border border-border bg-card shadow-xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deletingFolders) setManageFoldersOpen(false);
+          }}
+        >
+          <div className="sf-dialog-in flex w-full max-w-xl flex-col rounded-2xl border border-border bg-card shadow-2xl">
             <div className="flex items-center justify-between border-b border-border px-6 py-4">
               <div>
                 <h2 className="text-base font-semibold text-foreground">{tr("Manage Albums")}</h2>
@@ -1897,8 +2246,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       )}
 
       {downloadChoiceOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !downloadingBatch) setDownloadChoiceOpen(false);
+          }}
+        >
+          <div className="sf-dialog-in w-full max-w-md rounded-2xl border border-border bg-card p-5 shadow-2xl">
             <h3 className="text-base font-semibold text-foreground">{tr("Batch Download")}</h3>
 
             <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
@@ -1911,8 +2265,13 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
       )}
 
       {deleteConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleting) setDeleteConfirmOpen(false);
+          }}
+        >
+          <div className="sf-dialog-in w-full max-w-md rounded-2xl border border-border bg-card p-5 shadow-2xl">
             <h3 className="text-base font-semibold text-foreground">{tr("Confirm Delete")}</h3>
             <p className="mt-2 text-sm text-muted-foreground">{tr("Files move to the recycle bin. The photo will be unpublished.")}</p>
             <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
@@ -1945,6 +2304,18 @@ export default function ProjectDetailView({ projectId }: { projectId: string }) 
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={deleteFoldersConfirmOpen}
+        destructive
+        busy={deletingFolders}
+        title={tr("Delete {count} sub-albums?").replace("{count}", String(selectedManagedFolders.length))}
+        description={tr("Photos inside them will be moved back to All Photos.")}
+        confirmLabel={deletingFolders ? tr("Deleting…") : tr("Delete albums")}
+        cancelLabel={tr("Cancel")}
+        onConfirm={confirmDeleteManagedFolders}
+        onCancel={() => setDeleteFoldersConfirmOpen(false)}
+      />
 
       {project && (
         <ShareModal

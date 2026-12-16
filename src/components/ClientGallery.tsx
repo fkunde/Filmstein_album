@@ -29,6 +29,7 @@ import type { ColorLabel } from "@/data/mockData";
 import { buildAlbumsFromPhotos } from "@/lib/albumsFromPhotos";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useToast } from "@/components/ui/ToastProvider";
 import type { FolderMeta } from "@/lib/albumsFromPhotos";
 import { getClientHeroImage } from "@/lib/clientWatermark";
 import PublicShareButton from "@/components/PublicShareButton";
@@ -174,6 +175,7 @@ const ClientGallery = ({
   presentation?: "default" | "preview";isPreview?:boolean;
 }) => {
   const tr = useTranslator();
+  const { toast } = useToast();
   const locale=useLocale();
   const params = useParams();
   const searchParams = useSearchParams();
@@ -391,7 +393,7 @@ const ClientGallery = ({
       window.URL.revokeObjectURL(url);
     } catch (err) {
       console.error("Download error:", err);
-      alert(err instanceof Error ? err.message : "Download failed");
+      toast({ variant: "error", title: err instanceof Error ? err.message : tr("Download failed") });
     } finally {
       setDownloading(false);
     }
@@ -434,7 +436,7 @@ const ClientGallery = ({
     })
     const body = await res.json().catch(() => ({}))
     if (!res.ok || body.success !== true) {
-      alert(body.error || 'Mark update failed')
+      toast({ variant: "error", title: body.error || tr("Mark update failed") })
       return
     }
 
@@ -448,6 +450,11 @@ const ClientGallery = ({
           hasClientMarks: clientMarkCount > 0,
         }
       : item))
+    toast({
+      variant: "info",
+      title: tr(marked ? "Added to favorites" : "Removed from favorites"),
+      durationMs: 2200,
+    })
   }
 
   const handleAlbumSelect = (albumId: string) => {
@@ -589,7 +596,7 @@ const ClientGallery = ({
     }finally{setGettingNew(false)}
   }
   const liveNotice=live.count>0?<button type="button" disabled={gettingNew}
-    className="fixed bottom-20 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-primary px-5 py-3 text-sm font-medium text-primary-foreground shadow-lg"
+    className="sf-dock-in fixed bottom-[max(5rem,calc(env(safe-area-inset-bottom)+4rem))] left-1/2 z-40 inline-flex min-h-11 -translate-x-1/2 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground shadow-xl transition-transform hover:scale-[1.02] active:scale-[0.98]"
     onClick={showNew}>{tr("Show {count} new photos").replace("{count}",String(live.count))} ↑</button>:null
   if (paused) return <main className="grid min-h-screen place-items-center p-8">{tr("This gallery is temporarily unavailable.")}</main>
   if (cleanPreview) {
@@ -619,7 +626,14 @@ const ClientGallery = ({
 
         <main className="mx-auto w-full max-w-7xl bg-surface px-0 pt-0 pb-2 sm:px-3 sm:py-4 lg:px-8 lg:py-10">
           {loading ? (
-            <p className="py-12 text-center text-sm text-muted-foreground">{tr("Loading photos…")}</p>
+            <div aria-busy="true" aria-label={tr("Loading photos…")} className="space-y-4 px-2 py-4 sm:px-0">
+              <div className="sf-skeleton h-44 w-full rounded-2xl sm:h-60" />
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 sm:gap-2 lg:grid-cols-4 xl:grid-cols-5">
+                {Array.from({ length: 15 }).map((_, i) => (
+                  <div key={i} className="sf-skeleton aspect-square w-full rounded-lg" />
+                ))}
+              </div>
+            </div>
           ) : showProjectPasswordGate ? (
             <AccessGate
               title={tr("Enter album password")}
@@ -677,12 +691,12 @@ const ClientGallery = ({
 
               {liveNotice}
               <section ref={galleryStart} className="space-y-3">
-                <div ref={toolbar} className="sticky top-0 z-30 border-b border-border bg-background/95 px-2 py-2 backdrop-blur-md sm:px-3">
-                  {groups.length>0&&<div className="mb-2 flex gap-1 overflow-x-auto overscroll-x-contain [scrollbar-width:thin]">
+                <div ref={toolbar} className="sticky top-0 z-30 border-b border-border bg-background/90 px-2 py-2 backdrop-blur-md sm:px-3">
+                  {groups.length>0&&<div className="mb-2 flex gap-1.5 overflow-x-auto overscroll-x-contain pb-0.5 [scrollbar-width:thin]">
                     {[{id:"all",name:tr("All Photos"),access_mode:"public",unlocked:true},...groups].map(group=>(
                       <button key={group.id} type="button" data-group="" aria-pressed={activeAlbum===group.id}
                         onClick={()=>selectGroup(group.id)}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted aria-pressed:bg-foreground aria-pressed:text-background">
+                        className="inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted aria-pressed:bg-foreground aria-pressed:text-background">
                         {group.access_mode==="password_protected"&&!group.unlocked&&<LockKeyhole size={14}/>}
                         {group.name}
                       </button>
@@ -693,14 +707,14 @@ const ClientGallery = ({
                       {([["grid","Grid",LayoutGrid],["masonry","Masonry",Columns2],["timeline","Timeline",Rows3]] as const).map(([mode,label,Icon])=>(
                         <button key={mode} type="button" title={tr(label)} aria-label={tr(label)} aria-pressed={galleryMode===mode}
                           onClick={()=>changeMode(mode)}
-                          className="inline-flex h-9 items-center justify-center gap-2 rounded-lg px-3 text-sm text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-sm">
+                          className="inline-flex h-10 min-w-10 cursor-pointer items-center justify-center gap-2 rounded-lg px-3 text-sm text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-sm">
                           <Icon size={17}/><span className="hidden sm:inline">{tr(label)}</span>
                         </button>
                       ))}
                     </div>
-                    {freshOnly&&<button className="rounded-full bg-primary px-4 py-2 text-sm text-primary-foreground" onClick={()=>setFreshOnly(null)}>{tr("New arrivals · Show all")} ×</button>}
+                    {freshOnly&&<button className="inline-flex min-h-10 cursor-pointer items-center rounded-full bg-primary px-4 py-2 text-sm font-medium text-primary-foreground" onClick={()=>setFreshOnly(null)}>{tr("New arrivals · Show all")} ×</button>}
                     {picker}
-                    <button type="button" className="inline-flex h-10 items-center gap-2 rounded-lg px-2 text-sm hover:bg-muted" onClick={cycleSort}>
+                    <button type="button" className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-sm transition-colors hover:bg-muted" onClick={cycleSort}>
                       <ArrowUpDown size={16}/>{sortDir==="desc"?tr("Newest first"):tr("Oldest first")}
                     </button>
                   </div>
@@ -807,7 +821,7 @@ const ClientGallery = ({
                 window.URL.revokeObjectURL(url);
               } catch (err) {
                 console.error("Download all error:", err);
-                alert(err instanceof Error ? err.message : "Download failed");
+                toast({ variant: "error", title: err instanceof Error ? err.message : tr("Download failed") });
               } finally {
                 setDownloadingAll(false);
               }
@@ -819,7 +833,13 @@ const ClientGallery = ({
       </header>}
 
       <main className="container py-6">
-        {loading ? <p className="py-12 text-center text-sm text-muted-foreground">{tr("Loading photos…")}</p> : error ? <p className="py-12 text-center text-sm text-destructive" role="alert">{error}</p> : photos.length === 0 ? <EmptyState /> : (
+        {loading ? (
+          <div aria-busy="true" aria-label={tr("Loading photos…")} className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div key={i} className="sf-skeleton aspect-[3/2] w-full rounded-lg" />
+            ))}
+          </div>
+        ) : error ? <p className="py-12 text-center text-sm text-destructive" role="alert">{error}</p> : photos.length === 0 ? <EmptyState /> : (
           <div className="flex flex-col gap-6 lg:flex-row">
             {showSidebar && (
               <aside className="w-full shrink-0 space-y-4 lg:w-56">

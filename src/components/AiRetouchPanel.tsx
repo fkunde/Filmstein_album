@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, ImagePlus, KeyRound, Laptop, Loader2, RotateCcw, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Copy, KeyRound, Laptop, Loader2, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
 import { useTranslator } from "@/i18n/client";
+import { useToast } from "@/components/ui/ToastProvider";
 import { DEFAULT_AI_RETOUCH_CONFIG, uploadActions } from "@/lib/aiRetouchConfig";
 import type { Photo, ProjectAiRetouchConfig } from "@/data/mockData";
 
@@ -73,13 +74,16 @@ export default function AiRetouchPanel({
   photos,
   selectedIds = [],
   onRefresh,
+  openTriggerRef,
 }: {
   projectId: string;
   photos: Photo[];
   selectedIds?: string[];
   onRefresh: () => Promise<void> | void;
+  openTriggerRef?: React.MutableRefObject<(() => void) | null>;
 }) {
   const tr = useTranslator();
+  const { toast } = useToast();
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("settings");
@@ -264,13 +268,34 @@ export default function AiRetouchPanel({
     }
   }
 
+  const openModal = useCallback(() => {
+    pendingCount.current = 0;
+    setOpen(true);
+    setTab("settings");
+    setFreshKey(null);
+    setStats(null);
+    setManual(null);
+    setError("");
+    setNotice("");
+    dialog.current?.showModal();
+  }, []);
+
+  useEffect(() => {
+    if (!openTriggerRef) return;
+    openTriggerRef.current = openModal;
+    return () => {
+      openTriggerRef.current = null;
+    };
+  }, [openModal, openTriggerRef]);
+
   async function copyText(field: string, value: string) {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
+      toast({ variant: "success", title: tr("Copied to clipboard") });
       setTimeout(() => setCopiedField((prev) => (prev === field ? "" : prev)), 2000);
     } catch {
-      // Clipboard may be blocked in insecure context
+      toast({ variant: "error", title: tr("Could not copy to clipboard") });
     }
   }
 
@@ -283,29 +308,27 @@ export default function AiRetouchPanel({
     <>
       <button
         type="button"
-        className="inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-sm hover:bg-muted"
+        className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-sm font-medium transition-colors hover:bg-muted"
         title={tr("Retouch & cull")}
         aria-label={tr("Retouch & cull")}
-        onClick={() => {
-          pendingCount.current = 0;
-          setOpen(true);
-          setTab("settings");
-          setFreshKey(null);
-          setStats(null);
-          setManual(null);
-          setError("");
-          setNotice("");
-          dialog.current?.showModal();
-        }}
+        onClick={openModal}
       >
-        <ImagePlus size={16} />
+        <Sparkles size={15} className="text-primary" />
         <span className="hidden sm:inline">{tr("Retouch & cull")}</span>
+        {selectedIds.length > 0 && (
+          <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-primary">
+            {selectedIds.length}
+          </span>
+        )}
       </button>
       <dialog
         ref={dialog}
         onClose={() => setOpen(false)}
+        onClick={(e) => {
+          if (e.target === dialog.current) dialog.current?.close();
+        }}
         aria-label={tr("Retouch & cull")}
-        className="m-auto max-h-[92dvh] w-[min(94vw,540px)] overflow-y-auto rounded-xl border bg-card p-0 text-sm text-foreground shadow-xl backdrop:bg-black/40"
+        className="sf-dialog-in m-auto max-h-[92dvh] w-[min(94vw,540px)] overflow-y-auto rounded-2xl border bg-card p-0 text-sm text-foreground shadow-2xl backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
       >
         <header className="sticky top-0 z-10 bg-card px-5 pt-4 sm:px-6">
           <div className="flex items-center justify-between gap-3">

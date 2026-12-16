@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 import { LanguageProvider, LanguagePicker } from "@/i18n/client";
 import { getLanguage, getMessages } from "@/i18n/server";
+import { ToastProvider } from "@/components/ui/ToastProvider";
 
 const SNAPFLARE_VERSION = "v1.0.5";
 const DEPLOY_COMMIT_SHA =
@@ -37,10 +38,12 @@ export default async function RootLayout({
     >
       <body className="min-h-full flex flex-col">
         <LanguageProvider {...settings} messages={messages}>
+        <ToastProvider>
         <div className="flex-1">{children}</div>
         <footer className="border-t border-border bg-background/90 px-4 py-3 text-center text-xs text-muted-foreground backdrop-blur">
           <LanguagePicker /> · Snapflare by filmstein.com · © 2026 · {SNAPFLARE_VERSION} · #{GIT_SHORT_HASH}
         </footer>
+        </ToastProvider>
         </LanguageProvider>
         {process.env.NODE_ENV==="development" && <DesignNotes/>}
       </body>

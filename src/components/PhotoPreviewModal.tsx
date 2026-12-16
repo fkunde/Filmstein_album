@@ -4,9 +4,11 @@ import { useTranslator } from "@/i18n/client";
 import SwipeTrack from "./SwipeTrack";
 import { useLayoutEffect,useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
-import { X, ChevronLeft, ChevronRight, Download, Heart, Trash2, Info, Loader2, Sparkles, RotateCcw, SplitSquareHorizontal, Image as ImageIcon, Check } from "lucide-react";
+import { X, ChevronLeft, ChevronRight, Download, Heart, Trash2, Info, Loader2, Sparkles, RotateCcw, SplitSquareHorizontal, Image as ImageIcon, Check, Keyboard, Columns2, MoveHorizontal } from "lucide-react";
 import type { Photo, PhotoClientMarkDetail } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/ToastProvider";
+import { clampSplitPercent, PREVIEW_SHORTCUTS } from "@/lib/uxHelpers";
 import type { Project } from "@/data/mockData";
 import { getClientWatermarkConfig, getWatermarkVersionSignature } from "@/lib/clientWatermark";
 
@@ -38,6 +40,7 @@ interface PhotoPreviewModalProps {
 
 const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onToggleSelect, onToggleAdminColorTag, projectId, printPreviewPhotoIds = [], initialIndex, open, onClose, onDeleteCurrent, onDeleteAllVersions, onTogglePublish, onMarkPrinted, clientDownloadMode = false, project = null, onToggleClientMark, onRemoveClientMark, onAiRetouchChanged }: PhotoPreviewModalProps) => {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [currentId,setCurrentId]=useState(photos[initialIndex]?.id);
   const position=photos.findIndex(item=>item.id===currentId);
   const index=position<0 ? Math.max(0,Math.min(initialIndex,photos.length-1)) : position;
@@ -63,6 +66,12 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const [previewSrcOverride, setPreviewSrcOverride] = useState<string | null>(null);
   const [markingPrinted, setMarkingPrinted] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
+  const [holdOriginal, setHoldOriginal] = useState(false);
+  const [splitCompare, setSplitCompare] = useState(false);
+  const [splitPercent, setSplitPercent] = useState(50);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const splitBoxRef = useRef<HTMLDivElement>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [coverBusy, setCoverBusy] = useState(false);
   const [coverDoneId, setCoverDoneId] = useState<string | null>(null);
@@ -89,15 +98,74 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     setCurrentId((photos[index+1]??photos[index-1]??current).id);
     onExclude(current.id);
   },[photos,index,current,onExclude]);
+  const toggleFocusZoom = useCallback(() => {
+    if (printPreviewEnabled) return;
+    if (!fullSize && !highResRequested) {
+      setHighResRequested(true);
+      setHighResFailed(false);
+      setImageLoading(true);
+    }
+    if (fullSize && imageLoading) {
+      setHighResId(null);
+      setImageLoading(false);
+    }
+    setSplitCompare(false);
+    setZoom(!fullSize);
+  }, [printPreviewEnabled, fullSize, highResRequested, imageLoading]);
+
   useEffect(()=>{
     if(!open || !current) return;
+    const canCompare = Boolean(!clientDownloadMode && current?.originalUrl && current?.displayUrl && current.originalUrl !== current.displayUrl);
     const handler=(e:KeyboardEvent)=>{
       if(e.isComposing || e.ctrlKey || e.metaKey || (e.altKey&&!reviewKey(e)) || (e.target as Element)?.closest?.("input,textarea,select,[contenteditable=true]")) return;
+      if(showShortcuts){
+        if(e.key==="Escape" || e.key==="?"){e.preventDefault();setShowShortcuts(false)}
+        return;
+      }
       if(showDeleteConfirm || showDownloadMenu){
         if(e.key==="Escape"){setShowDeleteConfirm(false);setShowDownloadMenu(false)}
         return;
       }
-      if(e.key==="Escape"){onClose();return}
+      if(e.key==="Escape"){
+        if(splitCompare){setSplitCompare(false);return}
+        if(showInfo){setShowInfo(false);return}
+        onClose();
+        return;
+      }
+      if(e.key==="?"){
+        e.preventDefault();
+        setShowShortcuts((v)=>!v);
+        return;
+      }
+      if(e.key==="\\" && canCompare){
+        e.preventDefault();
+        if(!e.repeat) setHoldOriginal(true);
+        return;
+      }
+      if((e.key==="s" || e.key==="S") && canCompare && !e.shiftKey){
+        e.preventDefault();
+        if(!e.repeat){
+          setZoom(false);
+          setCompareOriginal(false);
+          setSplitCompare((v)=>!v);
+        }
+        return;
+      }
+      if((e.key==="z" || e.key==="Z") && !e.shiftKey){
+        e.preventDefault();
+        if(!e.repeat) toggleFocusZoom();
+        return;
+      }
+      if((e.key==="i" || e.key==="I") && !e.shiftKey){
+        e.preventDefault();
+        if(!e.repeat) setShowInfo((v)=>!v);
+        return;
+      }
+      if((e.key==="p" || e.key==="P") && onTogglePublish && !clientDownloadMode && !e.shiftKey){
+        e.preventDefault();
+        if(!e.repeat) void onTogglePublish(current, !current.isPublished);
+        return;
+      }
       if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
         e.preventDefault();
         if(e.key==="ArrowLeft") prev(); else next();
@@ -112,9 +180,19 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       const change=reviewKey(e);
       if(change){e.preventDefault();if(!e.repeat)editReview?.([current.id],change)}
     };
+    const keyUp = (e: KeyboardEvent) => {
+      if (e.key === "\\") setHoldOriginal(false);
+    };
+    const onBlur = () => setHoldOriginal(false);
     window.addEventListener("keydown",handler);
-    return ()=>window.removeEventListener("keydown",handler);
-  },[open,current,review,editReview,exclude,onExclude,picked,showDeleteConfirm,showDownloadMenu,onClose,prev,next,onToggleSelect,onToggleAdminColorTag]);
+    window.addEventListener("keyup", keyUp);
+    window.addEventListener("blur", onBlur);
+    return ()=>{
+      window.removeEventListener("keydown",handler);
+      window.removeEventListener("keyup", keyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  },[open,current,review,clientDownloadMode,editReview,exclude,onExclude,picked,showShortcuts,showDeleteConfirm,showDownloadMenu,showInfo,splitCompare,onTogglePublish,toggleFocusZoom,onClose,prev,next,onToggleSelect,onToggleAdminColorTag]);
 
   const [portalReady, setPortalReady] = useState(false)
 
@@ -149,6 +227,9 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     setPrintPreviewEnabled(false)
     setPreviewSrcOverride(null)
     setCompareOriginal(false)
+    setHoldOriginal(false)
+    setSplitCompare(false)
+    setSplitPercent(50)
   }, [current?.id, open])
 
   const canPreviewPrint = Boolean(projectId && !clientDownloadMode && printPreviewPhotoIds.includes(photo.id))
@@ -197,17 +278,23 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
-        alert(data.error || 'AI 修图操作失败')
+        toast({ variant: "error", title: data.error || tr("AI retouch action failed") })
         return
       }
       setCompareOriginal(false)
+      setSplitCompare(false)
       await Promise.resolve(onAiRetouchChanged?.())
+      toast({
+        variant: "success",
+        title: tr(action === "revert_photos" ? "Reverted to original" : "Queued for AI retouch"),
+      })
     } finally {
       setAiBusy(false)
     }
   }
 
-  const activeSrc = compareOriginal && hasOriginalCompare
+  const showingOriginal = (compareOriginal || holdOriginal) && hasOriginalCompare && !splitCompare
+  const activeSrc = showingOriginal
     ? photo.originalUrl!
     : (!printPreviewEnabled && highResRequested ? highResSrc : previewSrc)
   const previewPath = useMemo(() => {
@@ -276,7 +363,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     const check = await fetch(url, { method: "HEAD" });
     if (!check.ok) {
       const body = await check.json().catch(() => ({}));
-      alert(body.error || "Download failed");
+      toast({ variant: "error", title: body.error || tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
@@ -306,50 +393,76 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   return createPortal(
     <div
       data-immersive={immersive}
-      className="fixed inset-0 z-[1000] flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-black/90 backdrop-blur-md"
+      className="fixed inset-0 z-[1000] flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-black/95 backdrop-blur-md"
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
         paddingLeft: 'env(safe-area-inset-left)',
         paddingRight: 'env(safe-area-inset-right)',
       }}
-      onClick={()=>showDownloadMenu?setShowDownloadMenu(false):onClose()}
+      onClick={() => {
+        if (showShortcuts) setShowShortcuts(false);
+        else if (showDownloadMenu) setShowDownloadMenu(false);
+        else onClose();
+      }}
     >
       {showDownloadMenu && <div className="absolute inset-0 z-[9]" onClick={e=>e.stopPropagation()} onPointerDown={e=>{e.preventDefault();e.stopPropagation();setShowDownloadMenu(false)}} />}
-      <div className="absolute left-4 top-4 z-10 flex items-center gap-2">
+      <div className="absolute left-4 top-4 z-10 flex flex-wrap items-center gap-2">
         {photo.isPublished === false && (
-          <span className="inline-flex items-center rounded-md bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm">{tr("Unpublished")}</span>
+          <span className="inline-flex items-center rounded-md bg-zinc-900/85 px-2.5 py-1 text-[11px] font-semibold text-white ring-1 ring-white/10">{tr("Unpublished")}</span>
         )}
         {canPreviewPrint && (
-          <span className="inline-flex items-center rounded-md bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm">
+          <span className="inline-flex items-center rounded-md bg-zinc-900/85 px-2.5 py-1 text-[11px] font-semibold text-white ring-1 ring-white/10">
             {printStatusLabel}
           </span>
         )}
         {!clientDownloadMode && hasOriginalCompare && (
-          <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm ${compareOriginal ? 'bg-amber-600/90' : 'bg-sky-600/90'}`}>
-            {compareOriginal
-              ? '正在查看：初始原图 (v1)'
+          <span className={`inline-flex items-center rounded-md px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm ${splitCompare ? 'bg-indigo-600/90' : showingOriginal ? 'bg-amber-600/90' : 'bg-sky-600/90'}`}>
+            {splitCompare
+              ? tr("Split compare")
+              : showingOriginal
+              ? tr("Viewing: Original (v1)")
               : photo.aiRetouch
-                ? `AI 精修 (${photo.aiRetouch.engineVersion}${photo.aiRetouch.route ? ' · ' + photo.aiRetouch.route : ''})`
-                : `当前版本 (v${photo.latestVersionNo || 2})`}
+                ? `${tr("AI Retouched")} (${photo.aiRetouch.engineVersion}${photo.aiRetouch.route ? ' · ' + photo.aiRetouch.route : ''})`
+                : `${tr("Current version")} (v${photo.latestVersionNo || 2})`}
           </span>
         )}
       </div>
 
-      <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+      <div className="absolute top-4 right-4 z-10 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
         {!clientDownloadMode && hasOriginalCompare && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="gap-1.5 text-white hover:bg-white/15"
-            onClick={(e) => {
-              e.stopPropagation();
-              setCompareOriginal((v) => !v);
-            }}
-          >
-            <SplitSquareHorizontal className="h-4 w-4" />
-            {compareOriginal ? '看精修图' : '对比原图'}
-          </Button>
+          <>
+            <Button
+              size="sm"
+              variant="ghost"
+              title={`${tr("Compare original")} (\\)`}
+              className={`gap-1.5 text-white hover:bg-white/15 ${showingOriginal ? 'bg-amber-500/25 ring-1 ring-amber-400/50' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSplitCompare(false);
+                setCompareOriginal((v) => !v);
+              }}
+            >
+              <SplitSquareHorizontal className="h-4 w-4" />
+              <span className="hidden md:inline">{showingOriginal ? tr("View retouched") : tr("Compare original")}</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              title={`${tr("Split compare")} (S)`}
+              aria-pressed={splitCompare}
+              className={`gap-1.5 text-white hover:bg-white/15 ${splitCompare ? 'bg-indigo-500/30 ring-1 ring-indigo-400/60' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setZoom(false);
+                setCompareOriginal(false);
+                setSplitCompare((v) => !v);
+              }}
+            >
+              <Columns2 className="h-4 w-4" />
+              <span className="hidden lg:inline">{tr("Split")}</span>
+            </Button>
+          </>
         )}
         {!clientDownloadMode && effectiveProjectId && (
           photo.aiRetouch ? (
@@ -364,7 +477,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               }}
             >
               {aiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-              还原原图
+              <span className="hidden sm:inline">{tr("Revert original")}</span>
             </Button>
           ) : (
             <Button
@@ -378,7 +491,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               }}
             >
               {aiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-              AI 修图
+              <span className="hidden sm:inline">{tr("AI Retouch")}</span>
             </Button>
           )
         )}
@@ -386,7 +499,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
           <Button
             size="icon"
             variant="ghost"
-            className="text-white hover:bg-white/10"
+            aria-label={tr("My selection")}
+            className="h-10 w-10 text-white hover:bg-white/10"
             onClick={(e) => {
               e.stopPropagation();
               void onToggleClientMark(photo);
@@ -394,11 +508,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
           >
             <Heart className={`h-5 w-5 ${photo.clientMarked ? 'fill-rose-500 text-rose-400' : ''}`} />
           </Button>
-        ) : (
-          <Button size="icon" variant="ghost" className="text-white hover:bg-white/10" onClick={(e) => { e.stopPropagation(); }}>
-            <Heart className="h-5 w-5" />
-          </Button>
-        )}
+        ) : null}
         {onTogglePublish && (
           <Button
             size="sm"
@@ -430,8 +540,11 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
                 const body = await res.json().catch(() => null);
                 if (res.ok && body?.success === true) {
                   setCoverDoneId(photo.id);
+                  toast({ variant: "success", title: tr("Cover updated") });
                   setTimeout(() => setCoverDoneId((prev) => (prev === photo.id ? null : prev)), 2500);
                   await onAiRetouchChanged?.();
+                } else {
+                  toast({ variant: "error", title: body?.error || tr("Could not update cover") });
                 }
               } finally {
                 setCoverBusy(false);
@@ -556,26 +669,40 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             </div>
           )}
         </div>
-        <Button size="icon" variant="ghost" className="text-white hover:bg-white/10" onClick={onClose}>
+        <Button
+          size="icon"
+          variant="ghost"
+          title={`${tr("Keyboard shortcuts")} (?)`}
+          aria-label={tr("Keyboard shortcuts")}
+          className="hidden h-9 w-9 text-white/80 hover:bg-white/10 hover:text-white sm:inline-flex"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowShortcuts((v) => !v);
+          }}
+        >
+          <Keyboard className="h-4 w-4" />
+        </Button>
+        <Button size="icon" variant="ghost" aria-label={tr("Close")} className="h-10 w-10 text-white hover:bg-white/10" onClick={onClose}>
           <X className="h-5 w-5" />
         </Button>
       </div>
 
       <button
         type="button"
+        aria-label={tr("Previous")}
         onClick={(e) => { e.stopPropagation(); prev(); }}
-        className={(clientDownloadMode?"hidden sm:block ":"")+"absolute left-4 z-10 rounded-full bg-white/10 p-2 text-white hover:bg-white/20 transition-colors"}
+        className={(clientDownloadMode?"hidden sm:flex ":"flex ")+"absolute left-3 z-10 h-11 w-11 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white backdrop-blur-sm transition-colors hover:bg-white/20"}
       >
         <ChevronLeft className="h-6 w-6" />
       </button>
 
       <SwipeTrack photoId={photo.id} viewer={clientDownloadMode} single={photos.length<2}
-        disabled={fullSize||showDeleteConfirm||showDownloadMenu}
+        disabled={fullSize||splitCompare||showShortcuts||showDeleteConfirm||showDownloadMenu}
         onTap={()=>{setShowInfo(false);setImmersive(v=>!v)}}
         onHold={()=>{setImmersive(false);setShowDownloadMenu(true)}}
         onDismiss={onClose}
         change={step=>step>0?next():prev()}>
-        {(photos.length>1&&!fullSize?[-1,0,1]:[0]).map(step=>{
+        {(photos.length>1&&!fullSize&&!splitCompare?[-1,0,1]:[0]).map(step=>{
           const i=(index+step+photos.length)%photos.length
           const item=photos[i]
           const direct=item.clientPreviewUrl&&(!watermarkConfig.enabled||item.clientPreviewWatermarkSignature===watermarkVersionSignature)
@@ -583,13 +710,14 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
           const src=step===0?activeSrc:clientDownloadMode?clientSrc:(item.displayUrl||item.file_url||item.url||item.originalUrl||item.thumbUrl)
           const placeholder=step===0&&clientDownloadMode&&highResRequested&&!highResLoaded?previewSrc:clientDownloadMode&&watermarkConfig.enabled?undefined:item.thumbUrl
           const size=fullSize?"m-auto block w-auto max-w-none max-h-none":onExclude?"max-h-[calc(100dvh-10rem)] max-w-[66vw] object-contain":"max-h-full max-w-[min(92vw,1200px)] object-contain"
+          const isSplitActive = step === 0 && splitCompare && hasOriginalCompare && !fullSize;
           return <div key={photos.length===2&&step===1?"copy-"+item.id:item.id} aria-hidden={step!==0}
             className="absolute inset-0" style={{left:(step*100)+"%",width:"100%"}}>
           <div ref={step===0?viewport:undefined}
             className={fullSize?"relative h-full overflow-auto overscroll-contain bg-black/50":"relative flex h-full items-center justify-center"}>
-          {placeholder&&!fullSize&&placeholder!==src&&<img alt="" draggable={false} src={placeholder}
+          {placeholder&&!fullSize&&!isSplitActive&&placeholder!==src&&<img alt="" draggable={false} src={placeholder}
             className={"absolute pointer-events-none "+size} data-thumb=""/>}
-          {step===0&&imageLoading && (
+          {step===0&&imageLoading && !isSplitActive && (
             <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center preview-spinner">
               <div className="flex items-center gap-3 rounded-full bg-white/10 px-4 py-2 text-sm text-white">
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -597,6 +725,60 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               </div>
             </div>
           )}
+          {isSplitActive ? (
+            <div
+              ref={splitBoxRef}
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                const rect = splitBoxRef.current?.getBoundingClientRect();
+                if (!rect || rect.width <= 0) return;
+                setDraggingSplit(true);
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setSplitPercent(clampSplitPercent(((e.clientX - rect.left) / rect.width) * 100));
+              }}
+              onPointerMove={(e) => {
+                if (!draggingSplit) return;
+                const rect = splitBoxRef.current?.getBoundingClientRect();
+                if (!rect || rect.width <= 0) return;
+                setSplitPercent(clampSplitPercent(((e.clientX - rect.left) / rect.width) * 100));
+              }}
+              onPointerUp={(e) => {
+                if (!draggingSplit) return;
+                setDraggingSplit(false);
+                try { e.currentTarget.releasePointerCapture(e.pointerId); } catch {}
+              }}
+              className="relative inline-flex max-h-[82dvh] max-w-[min(92vw,1200px)] cursor-ew-resize select-none touch-none items-center justify-center overflow-hidden rounded-lg shadow-2xl"
+            >
+              <img
+                src={previewSrc}
+                alt={item.fileName}
+                draggable={false}
+                className="block max-h-[82dvh] max-w-[min(92vw,1200px)] object-contain"
+              />
+              <img
+                src={photo.originalUrl!}
+                alt={`${item.fileName} (v1)`}
+                draggable={false}
+                className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+              />
+              <div
+                className="pointer-events-none absolute inset-y-0 w-0.5 bg-white/95 shadow-[0_0_8px_rgba(0,0,0,0.65)]"
+                style={{ left: `${splitPercent}%` }}
+              >
+                <div className="absolute top-1/2 left-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/80 bg-zinc-900/85 text-white shadow-lg backdrop-blur">
+                  <MoveHorizontal className="h-4 w-4" />
+                </div>
+              </div>
+              <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-semibold text-amber-200 backdrop-blur">
+                {tr("Original (v1)")}
+              </span>
+              <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-semibold text-sky-200 backdrop-blur">
+                {tr("Retouched")}
+              </span>
+            </div>
+          ) : (
           <img
             key={src}
             data-preview=""
@@ -604,6 +786,11 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             draggable={false}
             fetchPriority={step===0?"high":"low"}
             alt={step===0?item.fileName:""}
+            onDoubleClick={(e) => {
+              if (step !== 0 || clientDownloadMode) return;
+              e.stopPropagation();
+              toggleFocusZoom();
+            }}
             className={"relative "+size}
             onLoad={(event) => {
               const thumb=event.currentTarget.parentElement?.querySelector<HTMLImageElement>("img[data-thumb]")
@@ -659,6 +846,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               }
             }}
           />
+          )}
 
           {!review && item.isPublished === false && (
             <div className="absolute inset-0 bg-black/20 pointer-events-none" />
@@ -670,8 +858,9 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
 
       <button
         type="button"
+        aria-label={tr("Next")}
         onClick={(e) => { e.stopPropagation(); next(); }}
-        className={(clientDownloadMode?"hidden sm:block ":"")+"absolute right-4 z-10 rounded-full bg-white/10 p-2 text-white hover:bg-white/20 transition-colors"}
+        className={(clientDownloadMode?"hidden sm:flex ":"flex ")+"absolute right-3 z-10 h-11 w-11 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white backdrop-blur-sm transition-colors hover:bg-white/20"}
       >
         <ChevronRight className="h-6 w-6" />
       </button>
@@ -780,9 +969,60 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
         </div>
       )}
 
+      {showShortcuts && (
+        <div
+          className="absolute inset-0 z-[55] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowShortcuts(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="sf-dialog-in w-full max-w-md rounded-2xl border border-white/15 bg-zinc-900/95 p-5 text-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
+              <div className="flex items-center gap-2">
+                <Keyboard className="h-4 w-4 text-sky-400" />
+                <h3 className="text-sm font-semibold">{tr("Keyboard shortcuts")}</h3>
+              </div>
+              <button
+                type="button"
+                aria-label={tr("Close")}
+                onClick={() => setShowShortcuts(false)}
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <dl className="mt-3 space-y-2 text-xs">
+              {PREVIEW_SHORTCUTS.filter(
+                (item) =>
+                  (!item.adminOnly || !clientDownloadMode) &&
+                  (!item.compareOnly || hasOriginalCompare)
+              ).map((item) => (
+                <div key={item.labelKey} className="flex items-center justify-between gap-4 py-1">
+                  <dt className="text-zinc-300">{tr(item.labelKey)}</dt>
+                  <dd className="flex items-center gap-1">
+                    {item.keys.map((k) => (
+                      <kbd
+                        key={k}
+                        className="rounded border border-white/20 bg-white/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-white"
+                      >
+                        {k}
+                      </kbd>
+                    ))}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        </div>
+      )}
+
       {showDeleteConfirm && (
-        <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/60" onClick={(e) => e.stopPropagation()}>
-          <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 text-foreground shadow-2xl">
+        <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]" onClick={(e) => { e.stopPropagation(); if (!deleting) setShowDeleteConfirm(false); }}>
+          <div className="sf-dialog-in w-full max-w-md rounded-2xl border border-border bg-card p-5 text-foreground shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <h3 className="text-base font-semibold">{tr("Confirm Delete")}</h3>
             <p className="mt-2 text-sm text-muted-foreground">
               {tr("Files move to the recycle bin. The photo will be unpublished.")}

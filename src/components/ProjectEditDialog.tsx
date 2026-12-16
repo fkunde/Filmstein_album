@@ -2,9 +2,10 @@
 
 import { useTranslator } from "@/i18n/client";
 import { useState, useEffect, useMemo } from "react";
-import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight, Images } from "lucide-react";
+import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight, Images, SlidersHorizontal, ShieldCheck, Palette, Stamp, HardDrive, Radio } from "lucide-react";
 import type { Photo, Project, ProjectType } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/ToastProvider";
 import { buildProjectAssetApiUrl, type ProjectAssetKey } from '@/lib/projectAssetUrl'
 import { clampWatermarkOpacity, clampWatermarkScale, getClientWatermarkConfig, getWatermarkStyle } from '@/lib/clientWatermark'
 import type { ProjectStorageSummary, StorageBranchSummary } from '@/lib/storageManagement'
@@ -233,6 +234,28 @@ export default function ProjectEditDialog({
   onSaved,
 }: ProjectEditDialogProps) {
   const tr = useTranslator();
+  const { toast } = useToast();
+  type EditTab = "general" | "access" | "branding" | "watermark" | "ftp" | "storage";
+  const availableTabs = useMemo<Array<{ id: EditTab; label: string; icon: typeof SlidersHorizontal }>>(() => {
+    const all: Array<{ id: EditTab; label: string; icon: typeof SlidersHorizontal }> = [
+      { id: "general", label: tr("General"), icon: SlidersHorizontal },
+      { id: "access", label: tr("Access & Publishing"), icon: ShieldCheck },
+      { id: "branding", label: tr("Cover & Branding"), icon: Palette },
+      { id: "watermark", label: tr("Watermark"), icon: Stamp },
+      { id: "ftp", label: tr("FTP Ingest"), icon: Radio },
+      { id: "storage", label: tr("Storage Maintenance"), icon: HardDrive },
+    ];
+    if (section === "appearance") return all.filter((t) => t.id === "branding" || t.id === "watermark");
+    if (section === "settings") return all.filter((t) => t.id !== "branding" && t.id !== "watermark");
+    return all;
+  }, [section, tr]);
+  const [activeTab, setActiveTab] = useState<EditTab>(section === "appearance" ? "branding" : "general");
+
+  useEffect(() => {
+    if (!open) return;
+    setActiveTab(section === "appearance" ? "branding" : "general");
+  }, [open, section]);
+
   const [coverPickerOpen, setCoverPickerOpen] = useState(false);
   const [coverSearch, setCoverSearch] = useState("");
   const [coverCandidates, setCoverCandidates] = useState<Array<{ id: string; fileName: string; thumbUrl: string }>>([]);
@@ -302,6 +325,17 @@ export default function ProjectEditDialog({
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null)
   const [useAlbumPhotoPreview, setUseAlbumPhotoPreview] = useState(false)
   const [watermarkLogoAspectRatio, setWatermarkLogoAspectRatio] = useState(2)
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving && !assetUploading && !cleaningOrphans) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, saving, assetUploading, cleaningOrphans, onClose]);
 
   const handleScanOrphans = async () => {
     setScanningOrphans(true);
@@ -1032,6 +1066,7 @@ export default function ProjectEditDialog({
           },
         },
       });
+      toast({ variant: "success", title: tr("Project settings saved") });
       onClose();
     } catch {
       setError(tr("Save failed. Please try again."));
@@ -1078,22 +1113,61 @@ export default function ProjectEditDialog({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 sm:p-4">
-      <div className="flex max-h-[calc(100vh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl sm:max-h-[calc(100vh-2rem)]">
-        <div className="flex items-center justify-between border-b border-border px-4 py-4 sm:px-6">
-          <h2 className="text-base font-semibold text-foreground">{tr(section==="appearance" ? "Gallery appearance" : "Edit Project")}</h2>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px] sm:p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving && !assetUploading && !cleaningOrphans) onClose();
+      }}
+    >
+      <div className="sf-dialog-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl sm:max-h-[calc(100dvh-2.5rem)]">
+        <div className="flex items-center justify-between border-b border-border px-4 py-3.5 sm:px-6">
+          <div>
+            <h2 className="text-base font-semibold text-foreground">{tr(section==="appearance" ? "Gallery appearance" : "Edit Project")}</h2>
+            <p className="text-xs text-muted-foreground">{project.name}</p>
+          </div>
           <button
             type="button"
+            aria-label={tr("Close")}
             onClick={onClose}
-            className="text-muted-foreground hover:text-foreground transition-colors"
+            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="space-y-4 overflow-y-auto p-4 sm:p-6">
-          {section !== "appearance" && <>
-          <div className="space-y-4 rounded-lg border border-border bg-muted/30 p-4">
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+          <nav
+            aria-label={tr("Project Settings")}
+            className="flex shrink-0 gap-1 overflow-x-auto border-b border-border bg-muted/25 p-2 md:w-52 md:flex-col md:overflow-y-auto md:border-r md:border-b-0 md:p-3"
+          >
+            {availableTabs.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (item.id === "watermark") setWatermarkExpanded(true);
+                  }}
+                  aria-current={isActive ? "page" : undefined}
+                  className={`flex shrink-0 cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                    isActive
+                      ? "bg-card font-medium text-foreground shadow-sm ring-1 ring-border"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
+          {activeTab === "general" && (
+          <div className="space-y-4 rounded-xl border border-border bg-muted/25 p-4">
             <div>
               <h3 className="text-sm font-semibold text-foreground">{tr("Basic Information")}</h3>
               <p className="text-xs text-muted-foreground">{tr("Core project details used across the dashboard.")}</p>
@@ -1198,8 +1272,10 @@ export default function ProjectEditDialog({
               </div>
             ) : null}
           </div>
+          )}
 
-          <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
+          {activeTab === "access" && (
+          <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
             <div>
               <h3 className="text-sm font-semibold text-foreground">{tr("Project Settings")}</h3>
               <p className="text-xs text-muted-foreground">{tr("Control the client-facing entrance for this share page.")}</p>
@@ -1236,13 +1312,18 @@ export default function ProjectEditDialog({
               </div>)}
             </div>
           </div>
+          )}
 
-          </>}
-          {section !== "settings" && <>
-          <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
-            <div>
-              <h3 className="text-sm font-semibold text-foreground">{tr("Project Assets")}</h3>
-              <p className="text-xs text-muted-foreground">{tr("Manage cover, banner, poster, loading, and watermark assets without sending them into the gallery photo pipeline.")}</p>
+          {activeTab === "branding" && (
+          <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">{tr("Cover & Branding")}</h3>
+                <p className="text-xs text-muted-foreground">{tr("Manage cover, banner, poster, loading, and watermark assets without sending them into the gallery photo pipeline.")}</p>
+              </div>
+              <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                {tr("Uploads apply immediately")}
+              </span>
             </div>
 
             <AssetSection
@@ -1377,7 +1458,20 @@ export default function ProjectEditDialog({
               uploading={assetUploading === 'loading_gif'}
               previewUrl={getAssetPreviewUrl('loading_gif', projectAssets.loading_gif)}
             />
+          </div>
+          )}
 
+          {activeTab === "watermark" && (
+          <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">{tr("Watermark")}</h3>
+                <p className="text-xs text-muted-foreground">{tr("Configure client preview watermark logo, position, scale, and opacity.")}</p>
+              </div>
+              <span className="rounded-full bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-700">
+                {tr("Click Save Changes to apply layout")}
+              </span>
+            </div>
             <AssetSection
               title={tr("Watermark")}
               assetKey="watermark_logo"
@@ -1469,10 +1563,10 @@ export default function ProjectEditDialog({
               </div>
             </AssetSection>
           </div>
+          )}
 
-          </>}
-          {section !== "appearance" && <>
-          <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
+          {activeTab === "ftp" && (
+          <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
             <div>
               <h3 className="text-sm font-semibold text-foreground">{tr("FTP Ingest")}</h3>
               <p className="text-xs text-muted-foreground">{tr("Enable manual ingest from an FTP buffer API for this project.")}</p>
@@ -1527,8 +1621,10 @@ export default function ProjectEditDialog({
               </>
             )}
           </div>
+          )}
 
-          <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
+          {activeTab === "storage" && (
+          <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
             <div>
               <h3 className="text-sm font-semibold text-foreground">{tr("Storage Maintenance")}</h3>
               <p className="text-xs text-muted-foreground">{tr("Scan this project for orphaned storage objects before cleanup.")}</p>
@@ -1574,9 +1670,9 @@ export default function ProjectEditDialog({
               </div>
             )}
           </div>
-
-          </>}
+          )}
           {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+          </div>
         </div>
 
         {cleanupConfirmOpen && orphanScanResult && (
