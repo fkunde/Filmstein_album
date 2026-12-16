@@ -3,6 +3,7 @@ import { PhotoJobQueue, type ManualOptions, type PhotoJob, type PhotoTarget } fr
 import { extractProjectAiRetouchConfig, nextUploadAction, uploadActions } from './aiRetouchConfig'
 import {
   checkRetouchServiceHealth,
+  createWorkerStagedUpload,
   cullAndRetouchProjectPhotos,
   persistRetouchedPhotoResult,
   persistWorkerCullDecisions,
@@ -218,6 +219,8 @@ export type ClaimedWorkerBatch = {
     action: 'cull' | 'retouch'
     downloadUrl: string
     requiresWorkerAuth: boolean
+    uploadUrl?: string
+    stagedObjectKey?: string
     timestamp: number
     fileName: string
   }>
@@ -357,6 +360,17 @@ export async function claimWorkerBatch(
 
   items.sort((a, b) => a.timestamp - b.timestamp || a.photoId.localeCompare(b.photoId))
   const lease = createWorkerLease(activeJobs, workerName)
+  if (retouch) {
+    await Promise.all(
+      items.map(async (item) => {
+        const staged = await createWorkerStagedUpload(projectId, item.photoId, lease.leaseId)
+        if (staged) {
+          item.uploadUrl = staged.uploadUrl
+          item.stagedObjectKey = staged.stagedObjectKey
+        }
+      }),
+    )
+  }
   return {
     leaseId: lease.leaseId,
     projectId,

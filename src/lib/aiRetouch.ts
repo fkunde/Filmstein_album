@@ -303,6 +303,56 @@ async function uploadBufferToR2(key: string, body: Buffer): Promise<string> {
   return `${base}/${key}`
 }
 
+export async function createWorkerStagedUpload(
+  projectId: string,
+  photoId: string,
+  leaseId: string,
+): Promise<{ uploadUrl: string; stagedObjectKey: string } | null> {
+  const bucket = String(process.env.R2_BUCKET_NAME || '').trim()
+  if (!bucket) return null
+  const safeLease = leaseId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'lease'
+  const stagedObjectKey = `_retouch-worker-staging/${projectId}/${photoId}/${safeLease}.jpg`
+  try {
+    const uploadUrl = await getSignedUrl(
+      r2,
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: stagedObjectKey,
+        ContentType: 'image/jpeg',
+      }),
+      { expiresIn: 600 },
+    )
+    return { uploadUrl, stagedObjectKey }
+  } catch {
+    return null
+  }
+}
+
+async function readAndDeleteWorkerStagedBuffer(
+  projectId: string,
+  photoId: string,
+  stagedObjectKey: string,
+): Promise<Buffer> {
+  const expectedPrefix = `_retouch-worker-staging/${projectId}/${photoId}/`
+  if (
+    !stagedObjectKey.startsWith(expectedPrefix) ||
+    stagedObjectKey.includes('..') ||
+    !stagedObjectKey.endsWith('.jpg')
+  ) {
+    throw new Error('Invalid staged retouch object key')
+  }
+  const bucket = String(process.env.R2_BUCKET_NAME || '').trim()
+  if (!bucket) throw new Error('R2_BUCKET_NAME not configured')
+  try {
+    const res = await r2.send(new GetObjectCommand({ Bucket: bucket, Key: stagedObjectKey }))
+    if (!res.Body) throw new Error('Staged retouch object is empty')
+    const bytes = await res.Body.transformToByteArray()
+    return Buffer.from(bytes)
+  } finally {
+    await r2.send(new DeleteObjectCommand({ Bucket: bucket, Key: stagedObjectKey })).catch(() => undefined)
+  }
+}
+
 async function buildThumbBuffer(buffer: Buffer): Promise<Buffer> {
   let quality = 82
   let output = await sharp(buffer)
@@ -510,7 +560,8 @@ export async function retouchSinglePhoto(params: {
 
 export type RetouchServicePayload = {
   engine_version?: string
-  image_base64: string
+  image_base64?: string
+  staged_object_key?: string
   qc?: { passed?: boolean; warnings?: string[] }
   timing_ms?: { total?: number }
   params?: Record<string, unknown>
@@ -557,7 +608,7 @@ export async function persistRetouchedPhotoResult(params: {
       await Promise.all([
         supabase
           .from('projects')
-          .select('id, visual_settings, watermark_enabled, watermark_type, watermark_text, watermark_logo_url, watermark_opacity, watermark_size, watermark_position')
+          .select('id, project_assets, visual_settings')
           .eq('id', params.projectId)
           .maybeSingle(),
         supabase
@@ -583,7 +634,18 @@ export async function persistRetouchedPhotoResult(params: {
   }
 
   const { payload } = params
-  const retouchedDisplayBuffer = Buffer.from(payload.image_base64, 'base64')
+  let retouchedDisplayBuffer: Buffer
+  if (typeof payload.staged_object_key === 'string' && payload.staged_object_key.trim()) {
+    retouchedDisplayBuffer = await readAndDeleteWorkerStagedBuffer(
+      params.projectId,
+      params.photoId,
+      payload.staged_object_key.trim(),
+    )
+  } else if (typeof payload.image_base64 === 'string' && payload.image_base64.length > 0) {
+    retouchedDisplayBuffer = Buffer.from(payload.image_base64, 'base64')
+  } else {
+    throw new Error('Missing retouched image payload')
+  }
   const thumbBuffer = await buildThumbBuffer(retouchedDisplayBuffer)
 
   const latestVer = getLatestVersionNo(typedFiles) ?? 1

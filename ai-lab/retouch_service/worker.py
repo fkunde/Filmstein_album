@@ -108,6 +108,22 @@ def _http_json(
         return exc.code, parsed
 
 
+def _upload_staged_jpeg(upload_url: str, jpeg_bytes: bytes, timeout: float = 90.0) -> None:
+    req = urllib.request.Request(
+        upload_url,
+        data=jpeg_bytes,
+        method="PUT",
+        headers={
+            "Content-Type": "image/jpeg",
+            "Content-Length": str(len(jpeg_bytes)),
+            "User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status < 200 or resp.status >= 300:
+            raise RuntimeError(f"R2 upload returned HTTP {resp.status}")
+
+
 def _download_photo_bytes(
     server_url: str,
     download_url: str,
@@ -255,24 +271,33 @@ def process_claimed_job(
                     f"QC={'OK' if res.qc.get('passed') else 'WARN'}",
                     flush=True,
                 )
-                retouched_photos.append(
-                    {
-                        "photoId": pid,
-                        "payload": {
-                            "engine_version": res.params.get("engine_version", ENGINE_VERSION),
-                            "width": res.width,
-                            "height": res.height,
-                            "jpeg_bytes": len(res.jpeg_bytes),
-                            "timing_ms": res.timing_ms,
-                            "qc": res.qc,
-                            "brand_meta": res.brand_meta,
-                            "skin_retouch_meta": res.skin_retouch_meta,
-                            "screen_moire_meta": res.screen_moire_meta,
-                            "params": res.params,
-                            "image_base64": base64.b64encode(res.jpeg_bytes).decode("ascii"),
-                        },
-                    }
-                )
+                upload_url = it.get("uploadUrl")
+                staged_key = it.get("stagedObjectKey")
+                payload_obj: dict[str, Any] = {
+                    "engine_version": res.params.get("engine_version", ENGINE_VERSION),
+                    "width": res.width,
+                    "height": res.height,
+                    "jpeg_bytes": len(res.jpeg_bytes),
+                    "timing_ms": res.timing_ms,
+                    "qc": res.qc,
+                    "brand_meta": res.brand_meta,
+                    "skin_retouch_meta": res.skin_retouch_meta,
+                    "screen_moire_meta": res.screen_moire_meta,
+                    "params": res.params,
+                }
+                if upload_url and staged_key:
+                    t_up = time.perf_counter()
+                    _upload_staged_jpeg(str(upload_url), res.jpeg_bytes)
+                    up_ms = (time.perf_counter() - t_up) * 1000
+                    payload_obj["staged_object_key"] = str(staged_key)
+                    print(
+                        f"    ↳ 已直传 R2 ({len(res.jpeg_bytes) / 1024:.0f} KB, {up_ms:.0f} ms)",
+                        flush=True,
+                    )
+                else:
+                    payload_obj["image_base64"] = base64.b64encode(res.jpeg_bytes).decode("ascii")
+
+                retouched_photos.append({"photoId": pid, "payload": payload_obj})
             except Exception as exc:
                 print(f"  [修图失败] {fname}: {exc}", flush=True)
                 failed_ids.append(pid)

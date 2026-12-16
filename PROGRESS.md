@@ -302,3 +302,11 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
   - 新增 `getCandidateLocalPaths` 单元测试（[tests/aiRetouch.test.mts](file:///Users/yuki/filmstein_album/tests/aiRetouch.test.mts)）。
 - **上传接口去本地盘、全量直传 R2**（[app/api/upload/route.ts](file:///Users/yuki/filmstein_album/app/api/upload/route.ts)）：
   - 与网页直传（[uploadDirect.ts](file:///Users/yuki/filmstein_album/src/lib/uploadDirect.ts)）保持完全一致：`original`、`thumb`、`display` 全部直接上传 Cloudflare R2（`${projectId}/${photoId}/original/...`），不再写入 VPS 本地磁盘，避免 1 GB VPS 占盘或发版切 release 目录丢原图，iOS / PC Remote / FTP 均无需改动即可生效。
+
+
+### 2026-12-16（Mac Worker 精修图直传 R2 暂存，彻底消除 Nginx 413 限制）
+- **根因**：线上 Nginx 默认 `client_max_body_size = 1m`，多张 1920px 精修图转 Base64 放进 `/api/retouch-worker/complete` JSON 时会超过 1 MB 触发 HTTP 413。
+- **架构升级**（[aiRetouch.ts](file:///Users/yuki/filmstein_album/src/lib/aiRetouch.ts)、[automaticRetouch.ts](file:///Users/yuki/filmstein_album/src/lib/automaticRetouch.ts)、[worker.py](file:///Users/yuki/filmstein_album/ai-lab/retouch_service/worker.py)）：
+  - `/claim` 下发任务时为每张待修照片签发 10 分钟有效的 R2 预签名 `PUT` 地址（`_retouch-worker-staging/{projectId}/{photoId}/{leaseId}.jpg`）；
+  - Mac Worker 修完图后直接 `PUT` 原始 JPEG 到 Cloudflare R2，随后仅向 `/complete` 回传 < 2 KB 的 JSON 元数据（`staged_object_key` + 质检指标 + 筛选结果），彻底绕开 Nginx 1 MB 限制与 1 GB VPS 上传带宽；
+  - 服务端入库校验 `staged_object_key` 严格归属当前 `projectId/photoId` 前缀，落库后自动清理 R2 暂存对象；同时修复 `persistRetouchedPhotoResult` 查询 `projects` 字段为 `id, project_assets, visual_settings` 以确保水印配置正确生效。
