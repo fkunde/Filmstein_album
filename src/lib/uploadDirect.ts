@@ -997,6 +997,9 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
       next_version_no: nextVersionNo,
       target_photo_id: targetPhotoId,
       reason: warnings.length > 0 ? `completed with ${warnings.length} warning(s)` : session.reason,
+    }).catch((statusError) => {
+      console.error('[upload-direct] post-commit session completion update failed', statusError)
+      warnings.push('Could not finalize upload session log')
     })
 
     if(session.upload_source!=='customer_qr')enqueueBlink(targetProjectId,createdFileIds.display)

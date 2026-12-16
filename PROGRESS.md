@@ -322,3 +322,10 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
   - **连拍标记去歧义（P1-A）**：区分单张正常拍摄（`single_clean_shot`，不误标连拍优选）与真正连拍胜出（明确标「本组推荐 · N」），不做虚假叠图；
   - **非破坏性 AI 识别筛选**：相册新增「全部 / 连拍优选 / 闭眼 / 重复（+模糊）」胶囊筛选，点闭眼/重复自动切出仅已发布视图、从大图返回完整保留筛选状态，并接入 Active Filter Chips。
 - **验证**：补全 `zh.json` / `de.json`，新增 [tests/photoDownloadAndCull.test.mts](file:///Users/yuki/filmstein_album/tests/photoDownloadAndCull.test.mts)。
+
+
+### 2026-12-16（根治直传上传收尾 401 跳过 AI 入队队列）
+- **根因**：`upload_sessions` 上的触发器函数 `public.log_completed_upload()` 使用了 `SECURITY INVOKER`，而 `project_events` / `admin_users` 开启了 RLS 并收回了 `anon/authenticated` 权限。导致任何走 R2 直传（网页/iOS/PC Remote 新接口）的照片在落盘提交后，执行 `status = 'completed'` 时被触发器报 401 打断并跳入 `catch`，直接跳过 `enqueuePhoto(...)` 未进入 AI 挑图与修图队列。
+- **修复**：
+  - 已在线上 Supabase 应用迁移 [20261216230000_fix_log_completed_upload_security_definer.sql](file:///Users/yuki/filmstein_album/supabase/migrations/20261216230000_fix_log_completed_upload_security_definer.sql)，将 `public.log_completed_upload()` 升级为 `SECURITY DEFINER SET search_path = ''`（立刻生效）；
+  - 在 [src/lib/uploadDirect.ts](file:///Users/yuki/filmstein_album/src/lib/uploadDirect.ts#L987-L1005) 对落盘后的 `setUploadSessionStatus` 增加异常兜底，确保已提交照片永远不会因会话日志异常而跳过 AI 入队。
