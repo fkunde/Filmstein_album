@@ -3,7 +3,7 @@
 import { useTranslator } from "@/i18n/client";
 import {Stars,reviewKey,type EditReview} from "./BridgeTools";
 import { useEffect,useRef,useState, useMemo } from "react";
-import { AlertCircle, Heart, Loader2 } from "lucide-react";
+import { AlertCircle, Check, Heart, Loader2, Maximize2 } from "lucide-react";
 import type { Photo, Album, Project } from "@/data/mockData";
 import { colorLabelMap } from "@/data/mockData";
 import PhotoCard from "@/components/PhotoCard";
@@ -88,6 +88,7 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
   const [round,setRound]=useState<string[]|null>(null);
   const focus=useRef("");
   const origin=useRef("");
+  const draggedAtRef = useRef(0);
   const visible=round?reviewPhotos.filter(p=>round.includes(p.id)):reviewPhotos;
   const startReview=()=>{
     const chosen=reviewPhotos.filter(p=>!selectedIds.length||selectedIds.includes(p.id));
@@ -150,11 +151,11 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
     window.addEventListener("keydown",handle);
     return ()=>window.removeEventListener("keydown",handle);
   });
-  const reviewBar=(selectionControl || (review&&reviewPhotos.length>0)) && <div className="mb-2 flex items-center justify-between gap-3 text-xs text-muted-foreground">
+  const reviewBar=(selectionControl || (review&&reviewPhotos.length>0)) && <div className="mb-2.5 flex items-center justify-between gap-3 text-[13px] text-gallery-stone">
     {selectionControl}
-    {review&&reviewPhotos.length>0&&<button type="button" className="rounded px-2 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
+    {review&&reviewPhotos.length>0&&<button type="button" className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-sm px-2.5 text-[13px] font-medium text-gallery-ink transition-colors hover:bg-gallery-paper-deep focus-visible:outline-2 focus-visible:outline-tech-blue"
       title={tr("Space to preview · 0–5 rating · 6–9 labels · Alt + Delete to reject")} aria-keyshortcuts="Meta+b Control+b"
-      onClick={startReview}>{tr("Review mode")}</button>}
+      onClick={startReview}><Maximize2 size={14} strokeWidth={1.7} aria-hidden="true"/>{tr("Review mode")}</button>}
   </div>;
   const isPhotoSelected = (photoId: string) => selectedIds.includes(photoId);
   const interactions = (id: string) => onDragPhoto ? {
@@ -182,6 +183,7 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
         document.removeEventListener("pointercancel",finish);
         window.removeEventListener("blur",finish);
         if (!dragging) return;
+        draggedAtRef.current = Date.now();
         card.style.opacity = "";
         card.style.cursor = "";
         target?.removeAttribute("data-dragover");
@@ -193,14 +195,23 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
       window.addEventListener("blur",finish);
     },
     onClickCapture: (e: React.MouseEvent) => {
-      if ((e.target as Element).closest("a,button,input")||window.matchMedia("(pointer: coarse)").matches)return;
-      focus.current=id;
-      if(!e.shiftKey)origin.current=id;
-      e.preventDefault();
-      e.stopPropagation();
-      if(e.shiftKey)onToggleSelect?.(id,true,true);
-      else if(e.ctrlKey||e.metaKey)onToggleSelect?.(id,!selectedIds.includes(id),false);
-      else replaceSelection?.([id]);
+      if (Date.now() - draggedAtRef.current < 250) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if ((e.target as Element).closest("a,button,input")) return;
+      focus.current = id;
+      if (!e.shiftKey) origin.current = id;
+      if (e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleSelect?.(id, true, true);
+      } else if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleSelect?.(id, !selectedIds.includes(id), false);
+      }
     },
   } : {};
   const selectionActive = Boolean(onToggleSelect);
@@ -210,68 +221,73 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
     const isEmpty = photos.length === 0;
     return (
       <>{reviewBar}
-        <div className="flex flex-col gap-1">
+        <div className="divide-y divide-gallery-line border-y border-gallery-line bg-gallery-surface">
           {photos.map((photo) => {
             const listThumbSrc = ((photo as Photo & { thumbUrl?: string }).thumbUrl || photo.url || "").trim();
             const isStillProcessing = Boolean(photo.processingState) && photo.processingState !== "failed";
             const isProcessingPlaceholder = isStillProcessing || (photo.processingState === "failed" && (!listThumbSrc || photo.isPlaceholder));
             const isPreviewUnavailable = isProcessingPlaceholder || !listThumbSrc;
+            const isSelected = isPhotoSelected(photo.id);
             return (
               <div
                 key={photo.id} {...interactions(photo.id)}
                 onDoubleClick={e=>{if(review && !isPreviewUnavailable && !(e.target as Element).closest("button,a")) preview(photo.id)}}
-                className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors ${
-                  isPhotoSelected(photo.id) ? "border-sky-400 bg-sky-50/50" : "border-border bg-card hover:bg-accent/50"
+                className={`flex cursor-pointer items-center gap-3 px-3 py-2.5 text-left transition-colors ${
+                  isSelected ? "bg-tech-blue-soft/65" : "hover:bg-gallery-paper-deep/65"
                 }`}
-                onClick={() => {
-                  if (!isPreviewUnavailable && (!review || window.matchMedia("(pointer: coarse)").matches)) preview(photo.id);
+                onClick={(e) => {
+                  if (Date.now() - draggedAtRef.current < 250) return;
+                  if ((e.target as Element).closest("a,button,input")) return;
+                  if (!isPreviewUnavailable) preview(photo.id);
                 }}
               >
                 {selectionActive && (
                   <button
-                    type="button" aria-label={photo.fileName} aria-pressed={isPhotoSelected(photo.id)}
+                    type="button" aria-label={photo.fileName} aria-pressed={isSelected}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onToggleSelect?.(photo.id, !isPhotoSelected(photo.id), e.shiftKey);
+                      onToggleSelect?.(photo.id, !isSelected, e.shiftKey);
                     }}
-                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 transition-all ${
-                      isPhotoSelected(photo.id) ? "border-sky-600 bg-sky-600" : "border-muted-foreground"
+                    className={`grid size-6 shrink-0 cursor-pointer place-items-center rounded-sm border transition-colors ${
+                      isSelected ? "border-tech-blue bg-tech-blue text-white" : "border-gallery-line bg-gallery-surface hover:border-gallery-ink/30"
                     }`}
                   >
-                    {isPhotoSelected(photo.id) && <span className="text-xs text-white">✓</span>}
+                    {isSelected && <Check size={14} strokeWidth={3} aria-hidden="true" />}
                   </button>
                 )}
                 <div className="relative shrink-0">
                   {isPreviewUnavailable ? (
-                    <div className="flex h-10 w-10 items-center justify-center rounded bg-muted text-muted-foreground">
-                      {photo.processingState === "failed" ? <AlertCircle className="h-4 w-4 text-destructive" /> : <Loader2 className="h-4 w-4 animate-spin text-primary" />}
+                    <div className="flex h-10 w-14 items-center justify-center rounded-sm bg-gallery-paper-deep text-gallery-stone">
+                      {photo.processingState === "failed" ? <AlertCircle className="h-4 w-4 text-destructive" /> : <Loader2 className="h-4 w-4 animate-spin text-tech-blue" />}
                     </div>
                   ) : (
-                    <img src={listThumbSrc} alt={photo.fileName} className="h-10 w-10 rounded object-cover" />
+                    <img src={listThumbSrc} alt={photo.fileName} className="h-10 w-14 rounded-sm object-cover ring-1 ring-black/[0.08]" />
                   )}
-                  {!!photo.submissionCount&&<span className="absolute -bottom-1 -right-1 rounded bg-black/70 px-1 text-xs text-white">♥ {photo.submissionCount}</span>}
+                  {!!photo.submissionCount&&<span className="absolute -bottom-1 -right-1 rounded-sm bg-gallery-night/85 px-1 text-[10px] font-medium text-white tabular-nums">♥ {photo.submissionCount}</span>}
                   {photo.clientMarked && (
-                    <span className="absolute -right-1 -top-1 rounded-full bg-black/70 p-0.5 text-white shadow-sm">
+                    <span className="absolute -right-1 -top-1 rounded-full bg-gallery-night/80 p-0.5 text-white shadow-sm">
                       <Heart className="h-2.5 w-2.5 fill-current text-rose-400" />
                     </span>
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    {!hiddenNames&&<p className="truncate text-sm font-medium text-foreground">{photo.fileName}</p>}{editReview&&<Stars photo={photo} edit={editReview}/>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!hiddenNames&&<p className="truncate text-sm font-medium text-gallery-ink tabular-nums">{photo.fileName}</p>}
+                    {photo.isPublished === false && <span className="rounded-sm bg-gallery-paper-deep px-1.5 py-0.5 text-[11px] font-medium text-gallery-stone">{tr("Unpublished")}</span>}
+                    {editReview&&<Stars photo={photo} edit={editReview}/>}
                     {(photo.adminColorTags ?? []).length > 0 && (
-                      <div className="flex items-center gap-1 rounded-full bg-muted px-1.5 py-0.5">
+                      <div className="flex items-center gap-1 rounded-sm bg-gallery-paper-deep px-1.5 py-0.5">
                         {(photo.adminColorTags ?? []).map((tag) => (
                           <span key={tag} className={`h-2 w-2 rounded-full ${colorLabelMap[tag].bg}`} />
                         ))}
                       </div>
                     )}
                   </div>
-                  <p className="text-xs text-muted-foreground">
+                  <p className="mt-0.5 text-xs text-gallery-stone">
                     {photo.processingMessage || (isStillProcessing ? "Processing in background…" : !listThumbSrc ? "Preview not ready yet" : photo.tag)}
                   </p>
                 </div>
-                <p className="hidden text-xs text-muted-foreground sm:block">{photo.uploadedAt}</p>
+                <p className="hidden text-xs text-gallery-stone tabular-nums sm:block">{photo.uploadedAt}</p>
               </div>
             );
           })}
@@ -314,7 +330,7 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
               pick={clientDownloadMode&&project?.clientSelectionEnabled&&onToggleClientMark?()=>void onToggleClientMark(photo):undefined}
               review={review} editReview={editReview} hiddenNames={hiddenNames}
               onDoubleClick={()=>preview(photo.id)}
-              onClick={() => {if(!review || window.matchMedia("(pointer: coarse)").matches) preview(photo.id)}}
+              onClick={() => preview(photo.id)}
               selected={selectionActive ? isPhotoSelected(photo.id) : undefined}
               selectionMode={selectionMode}
               onSelect={selectionActive ? (s, range) => onToggleSelect?.(photo.id, s, range) : undefined}

@@ -7,7 +7,7 @@ import QRCode from "qrcode";
 import AlbumCreator from "./AlbumCreator";
 import Navbar from "@/components/Navbar";
 import {
-  Palette, SlidersHorizontal, PanelLeft, ArrowLeft,
+  Palette, SlidersHorizontal, PanelLeft, ChevronLeft,
   Upload,
   Share2,
   Eye,
@@ -15,17 +15,17 @@ import {
   RefreshCw,
   ChevronDown,
   ChevronRight,
-  Pencil,
   Folder,
   Plus,
   X,
   Move,
   Search,
-  ArrowUpDown,
+  ArrowUpNarrowWide,
+  ArrowDownWideNarrow,
   LayoutGrid,
   List,
-  Paintbrush,
   Settings,
+  Settings2,
   Download,
   Loader2,
   Copy,
@@ -1264,208 +1264,481 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const heading = loading
     ? tr("Loading…")
     : error
-      ? "Could not load project"
+      ? tr("Could not load project")
       : notFound
-        ? "Project not found"
+        ? tr("Project not found")
         : (project?.name?.trim() || "Untitled project");
-  const [sidebarOpen,setSidebarOpen]=useState(false);
-  const [toolsOpen,setToolsOpen]=useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const showMeta = Boolean(project) && !notFound && !error && !loading;
 
+  const isProjectPaused = Boolean(project?.visual_settings?.share_access?.paused);
+  const isProjectLive = !isProjectPaused && (project?.publishedCount ?? publishedCount) > 0;
+  const activeAlbumTitle =
+    albumBreadcrumb.length > 0 ? albumBreadcrumb[albumBreadcrumb.length - 1].name : tr("All Photos");
+
+  const toggleSidebar = () => {
+    if (typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches) {
+      setSidebarCollapsed((v) => !v);
+    } else {
+      setSidebarOpen((v) => !v);
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (sidebarOpen) {
+        setSidebarOpen(false);
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest("input, textarea, select, dialog, [role='dialog']")) return;
+      if (
+        selectedPhotoIds.size > 0 &&
+        !editSection &&
+        !shareOpen &&
+        !manageFoldersOpen &&
+        !deleteConfirmOpen &&
+        !downloadChoiceOpen &&
+        !batchMoreOpen &&
+        !pendingMove &&
+        !uploadOpen
+      ) {
+        clearSelection();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    sidebarOpen,
+    selectedPhotoIds.size,
+    editSection,
+    shareOpen,
+    manageFoldersOpen,
+    deleteConfirmOpen,
+    downloadChoiceOpen,
+    batchMoreOpen,
+    pendingMove,
+    uploadOpen,
+    clearSelection,
+  ]);
+
   return (
-    <div className="sf-work min-h-screen bg-background">
+    <div className="sf-work flex min-h-dvh flex-col bg-gallery-paper text-gallery-ink">
       <Navbar
+        compactHeight
         breadcrumb={
           <div className="flex min-w-0 items-center gap-2 text-sm">
+            <button
+              type="button"
+              aria-controls="project-sidebar"
+              aria-expanded={sidebarOpen || !sidebarCollapsed}
+              aria-label={tr("Toggle sidebar")}
+              title={tr("Toggle sidebar")}
+              onClick={toggleSidebar}
+              className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink active:scale-[0.96]"
+            >
+              <PanelLeft size={18} strokeWidth={1.6} aria-hidden="true" />
+            </button>
             <Link
               href="/dashboard"
-              className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
-             aria-label={tr("Projects")}><span className="hidden sm:inline">← {tr("Projects")}</span><ArrowLeft className="size-4 sm:hidden"/></Link>
-            <span className="text-muted-foreground">/</span>
-            <span className="truncate font-medium text-foreground">{heading}</span>
-
+              className="inline-flex shrink-0 items-center gap-1 rounded-sm py-1 pr-1 text-gallery-stone transition-colors hover:text-gallery-ink"
+              aria-label={tr("Projects")}
+            >
+              <ChevronLeft size={16} aria-hidden="true" />
+              <span className="hidden sm:inline">{tr("Projects")}</span>
+            </Link>
+            <span className="text-gallery-line" aria-hidden="true">/</span>
+            <h1 className="truncate font-semibold tracking-[-0.015em] text-gallery-ink">{heading}</h1>
+            {showMeta ? (
+              <span
+                className={`hidden shrink-0 items-center gap-1.5 rounded-sm px-2 py-0.5 text-xs font-medium md:inline-flex ${
+                  isProjectPaused
+                    ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
+                    : isProjectLive
+                      ? "bg-tech-blue-soft text-tech-blue"
+                      : "bg-gallery-paper-deep text-gallery-stone"
+                }`}
+              >
+                <span
+                  className={`size-1.5 rounded-full ${
+                    isProjectPaused
+                      ? "bg-amber-500"
+                      : isProjectLive
+                        ? "bg-tech-blue"
+                        : "bg-gallery-stone/40"
+                  }`}
+                  aria-hidden="true"
+                />
+                {isProjectPaused ? tr("Access paused") : isProjectLive ? tr("Published") : tr("Draft")}
+              </span>
+            ) : null}
           </div>
         }
         actions={
-          <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
-
-            <Button
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
               type="button"
-              variant="ghost"
-              size="icon"
-              className="hidden lg:inline-flex h-9 w-9"
+              className="hidden size-9 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink active:scale-[0.96] disabled:opacity-40 sm:grid"
               title={tr("Refresh")}
+              aria-label={tr("Refresh")}
               onClick={handleRefresh}
               disabled={loading || Boolean(error) || notFound}
             >
-              <RefreshCw className="h-4 w-4" />
-            </Button>
-            <Button variant="outline" size="sm" className="size-9 p-0 sm:h-9 sm:w-auto sm:px-3" asChild>
-              <Link
-                aria-label={tr("Preview")} title={tr("Preview")} href={`/projects/${projectId}/preview`}
-                className={loading || error || notFound ? "pointer-events-none opacity-50" : undefined}
-                onClick={(e) => {
-                  if (loading || error || notFound) e.preventDefault();
-                }}
-              >
-                <Eye className="size-4 sm:mr-1.5" /><span className="hidden sm:inline">{tr("Preview")}</span></Link>
-            </Button>
-            <Button
+              <RefreshCw size={16} aria-hidden="true" />
+            </button>
+            <Link
+              aria-label={tr("Preview")}
+              title={tr("Preview")}
+              href={`/projects/${projectId}/preview`}
+              className={`studio-tool ${loading || error || notFound ? "pointer-events-none opacity-45" : ""}`}
+              onClick={(e) => {
+                if (loading || error || notFound) e.preventDefault();
+              }}
+            >
+              <Eye size={15} aria-hidden="true" />
+              <span className="hidden md:inline">{tr("Preview")}</span>
+            </Link>
+            <button
               type="button"
-              size="sm"
-              className="px-2.5 sm:px-3"
+              className="studio-tool"
               onClick={() => setShareOpen(true)}
               disabled={loading || Boolean(error) || notFound}
             >
-              <Share2 className="mr-1.5 h-3.5 w-3.5" />{tr("Share")}</Button>
+              <Share2 size={15} aria-hidden="true" />
+              <span className="hidden md:inline">{tr("Share")}</span>
+            </button>
           </div>
         }
       />
 
-      <main className="mx-auto max-w-[1680px] px-4 py-3 lg:px-9 lg:py-5">
-        {error && (
-          <p className="mb-4 text-sm text-destructive" role="alert">
-            {error}
-          </p>
-        )}
+      <div className="flex min-h-0 flex-1">
+        {sidebarOpen ? (
+          <button
+            type="button"
+            aria-label={tr("Close")}
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-40 bg-gallery-night/40 backdrop-blur-[1px] lg:hidden"
+          />
+        ) : null}
 
-        {polling.paused&&<div role="status" className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
-          {tr("Automatic photo updates paused. Your uploads have not been cancelled.")}
-          <Button size="sm" variant="outline" onClick={handleRefresh}>{tr("Refresh")}</Button>
-        </div>}
-        <div className="flex flex-col gap-3 lg:flex-row lg:gap-6">
+        <aside
+          id="project-sidebar"
+          aria-label={tr("Workspace")}
+          className={`fixed inset-y-0 left-0 z-50 flex w-72 shrink-0 flex-col gap-5 overflow-y-auto border-r border-gallery-line bg-gallery-paper p-3.5 transition-transform duration-200 ease-studio-drawer lg:sticky lg:top-14 lg:z-auto lg:h-[calc(100dvh-3.5rem)] lg:w-64 lg:translate-x-0 ${
+            sidebarOpen ? "translate-x-0 shadow-float" : "-translate-x-full"
+          } ${sidebarCollapsed ? "lg:hidden" : ""}`}
+        >
+          <div className="flex items-center justify-between border-b border-gallery-line pb-2.5 lg:hidden">
+            <p className="truncate px-1 text-sm font-semibold text-gallery-ink">{heading}</p>
+            <button
+              type="button"
+              aria-label={tr("Close")}
+              onClick={() => setSidebarOpen(false)}
+              className="grid size-8 place-items-center rounded-sm text-gallery-stone hover:bg-gallery-paper-deep hover:text-gallery-ink"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
 
-            <aside id="project-sidebar" className={`${sidebarOpen?"block":"hidden"} w-full shrink-0 border-b pb-3 lg:sticky lg:top-4 lg:block lg:max-h-[94vh] lg:w-56 lg:self-start lg:overflow-auto lg:border-b-0 lg:border-r lg:pr-5`}>
-              <p className="mb-1.5 hidden px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80 lg:block">
-                {tr("Workspace")}
+          <nav aria-label={tr("Workspace")} className="space-y-0.5">
+            <p className="px-2.5 pb-1.5 text-xs font-medium text-gallery-stone">{tr("Workspace")}</p>
+            {(
+              [
+                [
+                  LayoutGrid,
+                  "Photo library",
+                  () => {
+                    document.getElementById("library")?.scrollIntoView({ block: "start" });
+                    setSidebarOpen(false);
+                  },
+                ],
+                [
+                  Palette,
+                  "Gallery appearance",
+                  () => {
+                    setEditSection("appearance");
+                    setSidebarOpen(false);
+                  },
+                ],
+                [
+                  Settings,
+                  "Project Settings",
+                  () => {
+                    setEditSection("settings");
+                    setSidebarOpen(false);
+                  },
+                ],
+              ] as const
+            ).map(([Icon, label, action]) => (
+              <button
+                key={label}
+                type="button"
+                disabled={!showMeta}
+                onClick={action}
+                aria-current={label === "Photo library" ? "page" : undefined}
+                className="flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 text-left text-sm font-medium text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink disabled:opacity-45 aria-[current=page]:bg-tech-blue-soft aria-[current=page]:text-tech-blue"
+              >
+                <Icon size={16} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
+                <span className="truncate">{tr(label)}</span>
+              </button>
+            ))}
+          </nav>
+
+          {project && sections.length > 0 ? (
+            <nav aria-label={tr("Operations")} className="space-y-0.5 border-t border-gallery-line pt-4">
+              <p className="px-2.5 pb-1.5 text-xs font-medium text-gallery-stone">
+                {tr("Operations")}
               </p>
-              <nav className="grid grid-cols-2 gap-0.5 text-sm sm:grid-cols-3 lg:grid-cols-1">
-                {([
-                  [LayoutGrid, "Photo library", () => document.getElementById("library")?.scrollIntoView({block:"start"})],
-                  [Palette, "Gallery appearance", () => setEditSection("appearance")],
-                  [Settings, "Project Settings", () => setEditSection("settings")],
-                ] as const).map(([Icon, label, action]) => (
-                  <button key={label} disabled={!showMeta} onClick={action} aria-current={label==="Photo library"?"page":undefined}
-                    className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-muted-foreground transition-colors hover:bg-muted aria-[current=page]:bg-muted aria-[current=page]:font-medium aria-[current=page]:text-foreground">
-                    <Icon size={16} className="shrink-0"/>{tr(label)}
-                  </button>
-                ))}
-              </nav>
-              {project && sections.length > 0 && (
-                <div className="mt-3 border-t pt-3">
-                  <p className="mb-1.5 hidden px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80 lg:block">
-                    {tr("Operations")}
-                  </p>
-                  <nav className="grid grid-cols-2 gap-0.5 text-sm sm:grid-cols-3 lg:grid-cols-1">
-                    {sections.map(([key,label,Icon])=><Link key={key} href={"/projects/"+projectId+"/operations/"+key}
-                      className="flex items-center gap-2 rounded-md px-2.5 py-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><Icon size={16} className="shrink-0"/>{tr(label)}</Link>)}
-                  </nav>
-                </div>
-              )}
-              <div className="mt-3 border-y py-2 px-2">
-        {project&&!loading&&!error&&<LivePanel key={"live-"+projectId} project={project} refresh={polling.sync}
-          sync={(auto_publish)=>setProject(prev=>prev?{...prev,visual_settings:{...prev.visual_settings,auto_publish}}:prev)}/>}
-              {project&&<PicksPanel key={"picks-"+projectId} projectId={projectId} enabled={!!project.clientSelectionEnabled}
-                setEnabled={value=>setProject(prev=>prev?{...prev,clientSelectionEnabled:value}:prev)}
-                deliver={list=>{if(uploadOpen){document.getElementById("resume-upload")?.click();return}setDelivery(list);setUploadOpen(true)}}
-                lists={lists} setLists={setLists} active={activeClient} photos={photos} refresh={picksRefresh}
-                choose={value=>{handleAlbumClick("all");setActiveClient(value)}}/>}
+              {sections.map(([key, label, Icon]) => (
+                <Link
+                  key={key}
+                  href={"/projects/" + projectId + "/operations/" + key}
+                  onClick={() => setSidebarOpen(false)}
+                  className="flex min-h-9 items-center gap-2.5 rounded-sm px-2.5 text-sm font-medium text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
+                >
+                  <Icon size={16} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
+                  <span className="truncate">{tr(label)}</span>
+                </Link>
+              ))}
+              <div className="mt-2.5 grid gap-2 pt-1">
+                {!loading && !error ? (
+                  <LivePanel
+                    key={"live-" + projectId}
+                    project={project}
+                    refresh={polling.sync}
+                    sync={(auto_publish) =>
+                      setProject((prev) =>
+                        prev
+                          ? { ...prev, visual_settings: { ...prev.visual_settings, auto_publish } }
+                          : prev,
+                      )
+                    }
+                  />
+                ) : null}
+                <PicksPanel
+                  key={"picks-" + projectId}
+                  projectId={projectId}
+                  enabled={!!project.clientSelectionEnabled}
+                  setEnabled={(value) =>
+                    setProject((prev) =>
+                      prev ? { ...prev, clientSelectionEnabled: value } : prev,
+                    )
+                  }
+                  deliver={(list) => {
+                    if (uploadOpen) {
+                      document.getElementById("resume-upload")?.click();
+                      return;
+                    }
+                    setDelivery(list);
+                    setUploadOpen(true);
+                  }}
+                  lists={lists}
+                  setLists={setLists}
+                  active={activeClient}
+                  photos={photos}
+                  refresh={picksRefresh}
+                  choose={(value) => {
+                    handleAlbumClick("all");
+                    setActiveClient(value);
+                  }}
+                />
               </div>
-              <div className="w-full overflow-hidden px-2 py-4">
-                <div className="flex items-start justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setAlbumsOpen((prev) => !prev)}
-                    className="flex min-w-0 flex-1 items-start gap-2 text-left"
-                  >
-                    {albumsOpen ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />}
-                    <div className="min-w-0">
-                      <h2 className="text-sm font-medium">{tr("Albums")}</h2>
-                    </div>
-                  </button>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setManageFoldersOpen(true)}
-                      className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                      title={tr("Manage albums")}
-                    >
-                      <Settings className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAlbumsOpen(true);
-                        setShowNewFolder(true);
-                      }}
-                      className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                      title={tr("New album")}
-                    >
-                      <Plus className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-                {showNewFolder && project && <div className="mt-3"><AlbumCreator
-                  type={project.type} projectId={projectId} folders={folders}
-                  parentId={activeAlbum==="all"?undefined:activeAlbum}
-                  onCreated={album=>{void refreshFolders();handleAlbumClick(album.id)}}
-                  onCancel={()=>setShowNewFolder(false)} /></div>}
-                {albumsOpen && folders.length>0 && (
-                  <div className="mt-3">
-                    <AlbumTree
-                      albums={albumsForUi}
-                      activeAlbumId={activeAlbum}
-                      onSelect={handleAlbumClick}
-                      expandedIds={expandedAlbums}
-                      onToggle={toggleExpand}
-                    />
-                  </div>
-                )}
-              </div>
-            </aside>
+            </nav>
+          ) : null}
 
-          <div id="library" className="min-w-0 flex-1 scroll-mt-5 space-y-3 pb-32">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5 text-lg font-semibold text-muted-foreground break-all">
-                  <button aria-controls="project-sidebar" aria-expanded={sidebarOpen} aria-label={tr("More actions")} className="grid size-9 place-items-center rounded-md border lg:hidden" onClick={()=>setSidebarOpen(v=>!v)}><PanelLeft size={17}/></button>
+          <nav aria-label={tr("Albums")} className="border-t border-gallery-line pt-4">
+            <div className="mb-1.5 flex items-center justify-between gap-2 pl-2.5 pr-0.5">
+              <button
+                type="button"
+                onClick={() => setAlbumsOpen((prev) => !prev)}
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-xs font-medium text-gallery-stone hover:text-gallery-ink"
+              >
+                {albumsOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="truncate">{tr("Albums")}</span>
+              </button>
+              <div className="flex shrink-0 items-center">
+                <button
+                  type="button"
+                  onClick={() => setManageFoldersOpen(true)}
+                  className="grid size-7 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
+                  title={tr("Manage albums")}
+                  aria-label={tr("Manage albums")}
+                >
+                  <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlbumsOpen(true);
+                    setShowNewFolder(true);
+                  }}
+                  className="grid size-7 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
+                  title={tr("New album")}
+                  aria-label={tr("New album")}
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {showNewFolder && project ? (
+              <div className="mb-2.5">
+                <AlbumCreator
+                  type={project.type}
+                  projectId={projectId}
+                  folders={folders}
+                  parentId={activeAlbum === "all" ? undefined : activeAlbum}
+                  onCreated={(album) => {
+                    void refreshFolders();
+                    handleAlbumClick(album.id);
+                  }}
+                  onCancel={() => setShowNewFolder(false)}
+                />
+              </div>
+            ) : null}
+
+            {albumsOpen && folders.length > 0 ? (
+              <AlbumTree
+                albums={albumsForUi}
+                activeAlbumId={activeAlbum}
+                onSelect={(id) => {
+                  handleAlbumClick(id);
+                  setSidebarOpen(false);
+                }}
+                expandedIds={expandedAlbums}
+                onToggle={toggleExpand}
+              />
+            ) : null}
+          </nav>
+        </aside>
+
+        <main id="library" className="min-w-0 flex-1 scroll-mt-14 px-4 pt-5 pb-32 sm:px-6 lg:px-8">
+          <div className="mx-auto max-w-[1440px] space-y-4">
+            {polling.paused ? (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900"
+              >
+                <span>
+                  {tr("Automatic photo updates paused. Your uploads have not been cancelled.")}
+                </span>
+                <Button size="sm" variant="outline" onClick={handleRefresh}>
+                  {tr("Refresh")}
+                </Button>
+              </div>
+            ) : null}
+
+            {/* Library heading + primary Upload CTA */}
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1 text-[13px] text-gallery-stone">
                   <button
                     type="button"
                     onClick={() => handleAlbumClick("all")}
-                    className={`hover:text-foreground ${activeAlbum === "all" ? "font-medium text-foreground" : ""}`}
-                  >{tr("All Photos")}</button>
-                  {albumBreadcrumb.map((crumb) => (
-                    <span key={crumb.id} className="flex items-center gap-1.5">
-                      <span>/</span>
-                      <button
-                        type="button"
-                        onClick={() => handleAlbumClick(crumb.id)}
-                        className="hover:text-foreground"
-                      >
-                        {crumb.name}
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => uploadOpen ? document.getElementById("resume-upload")?.click() : setUploadOpen(true)}
-                    disabled={loading || Boolean(error) || notFound}
+                    className="cursor-pointer transition-colors hover:text-gallery-ink"
                   >
-                    <Upload className="mr-1.5 h-3.5 w-3.5" />{tr("Upload photos")}</Button>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b">
-              <div className="flex flex-wrap gap-x-4 sm:gap-x-6">
-                {(["all","unpublished","published"] as const).map(key=>(
-                  <button key={key} aria-pressed={key===publishFilter} onClick={()=>setPublishFilter(key)}
-                    className="border-b-2 border-transparent py-3 text-sm text-muted-foreground aria-pressed:border-primary aria-pressed:font-semibold aria-pressed:text-primary">
-                    {tr(key==="all"?"All":key==="published"?"Published":"Unpublished")}
-                    <span className="ml-2 text-xs tabular-nums">{key==="all"?filteredPhotos.length:key==="published"?publishedCount:filteredPhotos.length-publishedCount}</span>
+                    {tr("Photo library")}
                   </button>
-                ))}
+                  {albumBreadcrumb.length > 0 ? (
+                    albumBreadcrumb.map((crumb) => (
+                      <span key={crumb.id} className="inline-flex items-center gap-1">
+                        <ChevronRight size={13} aria-hidden="true" />
+                        <button
+                          type="button"
+                          onClick={() => handleAlbumClick(crumb.id)}
+                          className="cursor-pointer truncate transition-colors hover:text-gallery-ink"
+                        >
+                          {crumb.name}
+                        </button>
+                      </span>
+                    ))
+                  ) : (
+                    <>
+                      <ChevronRight size={13} aria-hidden="true" />
+                      <span className="truncate text-gallery-ink">{tr("All Photos")}</span>
+                    </>
+                  )}
+                </div>
+                <h2 className="mt-1 truncate text-2xl font-semibold leading-tight tracking-[-0.03em] text-gallery-ink sm:text-[1.75rem]">
+                  {activeAlbumTitle}
+                </h2>
               </div>
-              {(hasAnyAiCullResults || aiCullFilter !== "all") && (
-                <div className="flex flex-wrap items-center gap-1.5 py-2" role="group" aria-label={tr("AI review filter")}>
+
+              <button
+                type="button"
+                onClick={() =>
+                  uploadOpen
+                    ? document.getElementById("resume-upload")?.click()
+                    : setUploadOpen(true)
+                }
+                disabled={loading || Boolean(error) || notFound}
+                className="landing-button landing-button-sm"
+              >
+                <Upload size={15} aria-hidden="true" />
+                <span className="hidden sm:inline">{tr("Upload photos")}</span>
+              </button>
+            </div>
+
+            {/* Publish status tabs + AI cull filter pills */}
+            <div className="flex flex-wrap items-end justify-between gap-3 border-b border-gallery-line">
+              <div className="-mb-px flex gap-5 sm:gap-6" role="tablist" aria-label={tr("Published")}>
+                {(["all", "unpublished", "published"] as const).map((key) => {
+                  const isActive = key === publishFilter;
+                  const tabCount =
+                    key === "all"
+                      ? filteredPhotos.length
+                      : key === "published"
+                        ? publishedCount
+                        : filteredPhotos.length - publishedCount;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setPublishFilter(key)}
+                      className={`group inline-flex cursor-pointer items-center gap-2 border-b-2 pb-2.5 text-sm font-medium transition-colors ${
+                        isActive
+                          ? "border-tech-blue text-gallery-ink"
+                          : "border-transparent text-gallery-stone hover:text-gallery-ink"
+                      }`}
+                    >
+                      <span>
+                        {tr(
+                          key === "all"
+                            ? "All"
+                            : key === "published"
+                              ? "Published"
+                              : "Unpublished",
+                        )}
+                      </span>
+                      <span
+                        className={`rounded-sm px-1.5 py-0.5 text-xs tabular-nums ${
+                          isActive
+                            ? "bg-tech-blue-soft text-tech-blue"
+                            : "bg-gallery-paper-deep text-gallery-stone"
+                        }`}
+                      >
+                        {tabCount}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {hasAnyAiCullResults || aiCullFilter !== "all" ? (
+                <div
+                  className="mb-2 flex flex-wrap items-center gap-1.5"
+                  role="group"
+                  aria-label={tr("AI review filter")}
+                >
                   {(
                     [
                       ["all", "All", aiCullCounts.all],
@@ -1483,14 +1756,17 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       aria-pressed={aiCullFilter === key}
                       onClick={() => {
                         setAiCullFilter(key);
-                        if ((key === "blink" || key === "duplicate" || key === "blur") && publishFilter === "published") {
+                        if (
+                          (key === "blink" || key === "duplicate" || key === "blur") &&
+                          publishFilter === "published"
+                        ) {
                           setPublishFilter("all");
                         }
                       }}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium transition-colors ${
                         aiCullFilter === key
-                          ? "bg-foreground text-background shadow-sm"
-                          : "bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+                          ? "border-tech-blue bg-tech-blue-soft text-tech-blue"
+                          : "border-gallery-line bg-gallery-surface text-gallery-stone hover:text-gallery-ink"
                       }`}
                     >
                       <span>{tr(label)}</span>
@@ -1498,113 +1774,294 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     </button>
                   ))}
                 </div>
-              )}
+              ) : null}
             </div>
+
+            {/* Single-row PhotoToolbar */}
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-20 flex-1 sm:max-w-xs">
-                <Search className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"/>
-                <Input type="search" aria-label={tr("Search…")} placeholder={tr("Search…")} value={searchQuery} onChange={e=>setSearchQuery(e.target.value)} className="h-9 pl-8"/>
+              <div className="relative min-w-40 flex-1 sm:max-w-xs">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-gallery-stone"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  aria-label={tr("Search…")}
+                  placeholder={tr("Search…")}
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="studio-field !min-h-9 !pl-9 text-base sm:text-[13px]"
+                />
               </div>
-              <button type="button" aria-expanded={toolsOpen} aria-controls="photo-tools" title={tr("Filters and display")} aria-label={tr("Filters and display")}
-                className="relative inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-sm hover:bg-muted aria-expanded:bg-muted" onClick={()=>setToolsOpen(v=>!v)}>
-                <SlidersHorizontal size={16}/><span className="hidden sm:inline">{tr("Filters")}</span>
-                {(colorFilter.length>0 || clientMarkedFilter || ratingFilter!=="all" || versionFilter!=="all")&&<span className="size-1.5 rounded-full bg-primary"/>}
+
+              <button
+                type="button"
+                aria-expanded={toolsOpen}
+                aria-controls="photo-tools"
+                title={tr("Filters and display")}
+                aria-label={tr("Filters and display")}
+                className={`studio-tool ${
+                  toolsOpen ? "!border-tech-blue/40 !bg-tech-blue-soft/60" : ""
+                }`}
+                onClick={() => setToolsOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={15} aria-hidden="true" />
+                <span className="hidden sm:inline">{tr("Filters")}</span>
+                {(colorFilter.length > 0 ||
+                  clientMarkedFilter ||
+                  ratingFilter !== "all" ||
+                  versionFilter !== "all") ? (
+                  <span className="size-1.5 rounded-full bg-tech-blue" aria-hidden="true" />
+                ) : null}
               </button>
-              {showMeta&&<AiRetouchPanel key={`ai-${projectId}`} projectId={projectId} photos={photos} selectedIds={Array.from(selectedPhotoIds)} onRefresh={refreshPhotos} openTriggerRef={aiRetouchTriggerRef} canManageWorkerKey={isSuperAdmin}/>}
-              <div className="ml-auto flex items-center gap-0.5">
-                <select aria-label={tr("Sort")} value={sortKey} onChange={e=>setSortKey(e.target.value as "date"|"name")} className="h-9 max-w-16 rounded-md bg-background px-0 text-xs sm:max-w-24 sm:px-1 sm:text-sm">
-                  <option value="date">{tr("Date")}</option><option value="name">{tr("Name")}</option>
-                </select>
-                <button className="sf-icon" onClick={cycleSort} aria-label={tr("Sort")} title={tr(sortDir==="asc"?"Ascending":"Descending")}><ArrowUpDown size={16}/></button>
-                <span className="mx-1 h-4 w-px bg-border"/>
-                {(["grid","list"] as const).map(mode=><button key={mode} className="sf-icon" title={tr(mode==="grid"?"Grid":"List")} aria-label={tr(mode==="grid"?"Grid":"List")} aria-pressed={mode==="list"?viewMode==="list":viewMode!=="list"} onClick={()=>setViewMode(mode)}>
-                  {mode==="grid"?<LayoutGrid size={16}/>:<List size={17}/>}
-                </button>)}
+
+              {showMeta ? (
+                <AiRetouchPanel
+                  key={`ai-${projectId}`}
+                  projectId={projectId}
+                  photos={photos}
+                  selectedIds={Array.from(selectedPhotoIds)}
+                  onRefresh={refreshPhotos}
+                  openTriggerRef={aiRetouchTriggerRef}
+                  canManageWorkerKey={isSuperAdmin}
+                />
+              ) : null}
+
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                <label className="studio-tool !pr-1.5">
+                  <span className="hidden text-gallery-stone sm:inline">{tr("Sort")}</span>
+                  <select
+                    aria-label={tr("Sort")}
+                    value={sortKey}
+                    onChange={(e) => setSortKey(e.target.value as "date" | "name")}
+                    className="bg-transparent pr-1 font-medium text-gallery-ink focus:outline-none"
+                  >
+                    <option value="date">{tr("Date")}</option>
+                    <option value="name">{tr("Name")}</option>
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  className="studio-tool !px-2.5"
+                  onClick={cycleSort}
+                  aria-label={tr(sortDir === "asc" ? "Ascending" : "Descending")}
+                  title={tr(sortDir === "asc" ? "Ascending" : "Descending")}
+                >
+                  {sortDir === "asc" ? (
+                    <ArrowUpNarrowWide size={16} aria-hidden="true" />
+                  ) : (
+                    <ArrowDownWideNarrow size={16} aria-hidden="true" />
+                  )}
+                </button>
+
+                <div
+                  className="flex rounded-sm border border-gallery-line bg-gallery-surface p-0.5"
+                  role="group"
+                  aria-label={tr("View")}
+                >
+                  {(["grid", "list"] as const).map((mode) => {
+                    const active = mode === "list" ? viewMode === "list" : viewMode !== "list";
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        title={tr(mode === "grid" ? "Grid" : "List")}
+                        aria-label={tr(mode === "grid" ? "Grid" : "List")}
+                        aria-pressed={active}
+                        onClick={() => setViewMode(mode)}
+                        className={`grid size-8 cursor-pointer place-items-center rounded-sm transition-colors ${
+                          active
+                            ? "bg-tech-blue-soft text-tech-blue"
+                            : "text-gallery-stone hover:text-gallery-ink"
+                        }`}
+                      >
+                        {mode === "grid" ? (
+                          <LayoutGrid size={15} strokeWidth={1.7} aria-hidden="true" />
+                        ) : (
+                          <List size={16} strokeWidth={1.7} aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
-            {activeFilterChips.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5" role="region" aria-label={tr("Active filters")}>
+
+            {/* Active Filter Chips */}
+            {activeFilterChips.length > 0 ? (
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="region"
+                aria-label={tr("Active filters")}
+              >
                 {activeFilterChips.map((chip) => (
                   <button
                     key={chip.id}
                     type="button"
                     onClick={() => {
                       if (chip.kind === "search") setSearchQuery("");
-                      else if (chip.kind === "color" && chip.value) toggleColorFilter(chip.value as ColorLabel);
+                      else if (chip.kind === "color" && chip.value)
+                        toggleColorFilter(chip.value as ColorLabel);
                       else if (chip.kind === "clientMarked") setClientMarkedFilter(false);
                       else if (chip.kind === "rating") setRatingFilter("all");
                       else if (chip.kind === "version") setVersionFilter("all");
                       else if (chip.kind === "aiCull") setAiCullFilter("all");
                     }}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                    className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-sm border border-gallery-line bg-gallery-surface pr-2 pl-2.5 text-xs font-medium text-gallery-ink transition-colors hover:bg-gallery-paper-deep"
                   >
                     <span>{chip.label}</span>
-                    <X className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                    <X className="h-3 w-3 text-gallery-stone" aria-hidden="true" />
                   </button>
                 ))}
                 <button
                   type="button"
                   onClick={() => handleAlbumClick(activeAlbum)}
-                  className="cursor-pointer px-1.5 py-1 text-xs font-medium text-primary hover:underline"
+                  className="min-h-8 cursor-pointer px-2 text-xs font-medium text-tech-blue hover:underline"
                 >
                   {tr("Clear filters")}
                 </button>
               </div>
-            )}
+            ) : null}
+
+            {/* Collapsible Filter & Display Panel */}
             <div id="photo-tools" hidden={!toolsOpen}>
-              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-muted/50 p-3 text-sm">
-                <div className="flex w-full flex-wrap items-center gap-3">
-                    <ColorFilterBar names={names} active="all" onChange={() => undefined} selectedColors={colorFilter} onToggleColor={toggleColorFilter} />
+              <div className="grid gap-4 rounded-md border border-gallery-line bg-gallery-surface p-4 text-[13px]">
+                <div className="flex w-full flex-wrap items-center gap-2.5">
+                  <ColorFilterBar
+                    names={names}
+                    active="all"
+                    onChange={() => undefined}
+                    selectedColors={colorFilter}
+                    onToggleColor={toggleColorFilter}
+                  />
+                  <button
+                    type="button"
+                    aria-pressed={clientMarkedFilter}
+                    onClick={() => setClientMarkedFilter((prev) => !prev)}
+                    className={`inline-flex min-h-8 cursor-pointer items-center rounded-sm border px-3 text-xs font-medium transition-colors ${
+                      clientMarkedFilter
+                        ? "border-tech-blue bg-tech-blue-soft text-tech-blue"
+                        : "border-gallery-line bg-gallery-surface text-gallery-stone hover:text-gallery-ink"
+                    }`}
+                  >
+                    {tr(project?.clientSelectionEnabled ? "Submitted photos" : "Client Tagged")}
+                  </button>
+                  {showMeta ? (
+                    <div className="ml-auto flex items-center">
+                      <BlinkPanel key={projectId} projectId={projectId} photos={photos} />
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="flex flex-wrap items-end gap-x-5 gap-y-3 border-t border-gallery-line pt-3">
+                  <label className="grid gap-1 text-xs font-medium text-gallery-stone">
+                    {tr("Rating")}
+                    <select
+                      className="min-h-9 rounded-sm border border-gallery-line bg-gallery-surface px-2.5 text-[13px] text-gallery-ink"
+                      value={ratingFilter}
+                      onChange={(e) => setRatingFilter(e.target.value)}
+                    >
+                      <option value="all">{tr("All")}</option>
+                      <option value="0">{tr("Unrated")}</option>
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option key={n} value={n}>
+                          {"★".repeat(n)}
+                          {n < 5 ? " +" : ""}
+                        </option>
+                      ))}
+                      <option value="-1">{tr("Rejected")}</option>
+                    </select>
+                  </label>
+                  <label className="grid gap-1 text-xs font-medium text-gallery-stone">
+                    {tr("Photo version")}
+                    <select
+                      className="min-h-9 rounded-sm border border-gallery-line bg-gallery-surface px-2.5 text-[13px] text-gallery-ink"
+                      value={versionFilter}
+                      onChange={(e) => setVersionFilter(e.target.value)}
+                    >
+                      <option value="all">{tr("All")}</option>
+                      <option value="original">{tr("Original photo")}</option>
+                      <option value="edited">{tr("Retouched")}</option>
+                    </select>
+                  </label>
+
+                  <label className="flex min-h-9 cursor-pointer items-center gap-2 text-xs font-medium text-gallery-ink">
+                    <input
+                      type="checkbox"
+                      className="size-4 accent-tech-blue"
+                      checked={hiddenNames}
+                      onChange={(e) => setHiddenNames(e.target.checked)}
+                    />
+                    {tr("Hide filenames")}
+                  </label>
+
+                  <LabelNames
+                    names={names}
+                    save={(values) => {
+                      setNames(values);
+                      localStorage.setItem("snapflare:bridge:labels", JSON.stringify(values));
+                    }}
+                  />
+
+                  {viewMode !== "list" ? (
+                    <>
+                      <label className="flex min-h-9 items-center gap-2 text-xs font-medium text-gallery-stone">
+                        {tr("Thumbnail size")}
+                        <input
+                          type="range"
+                          min="112"
+                          max="312"
+                          step="8"
+                          value={thumbSize}
+                          onChange={(e) => setThumbSize(Number(e.target.value))}
+                          className="w-28 cursor-pointer accent-tech-blue"
+                        />
+                      </label>
+                      <div className="flex rounded-sm border border-gallery-line p-0.5" role="group">
+                        {[false, true].map((value) => (
+                          <button
+                            key={String(value)}
+                            type="button"
+                            aria-pressed={square === value}
+                            onClick={() => setSquare(value)}
+                            className={`min-h-7 cursor-pointer rounded-sm px-2.5 text-xs font-medium transition-colors ${
+                              square === value
+                                ? "bg-tech-blue-soft text-tech-blue"
+                                : "text-gallery-stone hover:text-gallery-ink"
+                            }`}
+                          >
+                            {tr(value ? "Square" : "Original ratio")}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  ) : null}
+
+                  {filtering ? (
                     <button
                       type="button"
-                      onClick={() => setClientMarkedFilter((prev) => !prev)}
-                      className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${clientMarkedFilter ? 'bg-foreground text-background' : 'bg-muted text-muted-foreground hover:text-foreground'}`}
-                    >{tr(project?.clientSelectionEnabled?"Submitted photos":"Client Tagged")}</button>
-                    {showMeta && (
-                      <div className="ml-auto flex items-center">
-                        <BlinkPanel key={projectId} projectId={projectId} photos={photos} />
-                      </div>
-                    )}
+                      className="ml-auto min-h-9 cursor-pointer text-xs font-medium text-tech-blue hover:underline"
+                      onClick={() => handleAlbumClick(activeAlbum)}
+                    >
+                      {tr("Clear filters")}
+                    </button>
+                  ) : null}
                 </div>
-                <label className="grid gap-1">{tr("Rating")}
-                  <select className="rounded border bg-card p-1.5" value={ratingFilter} onChange={e=>setRatingFilter(e.target.value)}>
-                    <option value="all">{tr("All")}</option>
-                    <option value="0">{tr("Unrated")}</option>
-                    {[1,2,3,4,5].map(n=><option key={n} value={n}>{"★".repeat(n)}{n<5?" +":""}</option>)}
-                    <option value="-1">{tr("Rejected")}</option>
-                  </select>
-                </label>
-                <label className="grid gap-1">{tr("Photo version")}
-                  <select className="rounded border bg-card p-1.5" value={versionFilter} onChange={e=>setVersionFilter(e.target.value)}>
-                    <option value="all">{tr("All")}</option><option value="original">{tr("Original photo")}</option><option value="edited">{tr("Retouched")}</option>
-                  </select>
-                </label>
-                <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={hiddenNames} onChange={e=>setHiddenNames(e.target.checked)}/>{tr("Hide filenames")}</label>
-                <LabelNames names={names} save={values=>{setNames(values);localStorage.setItem("snapflare:bridge:labels",JSON.stringify(values))}}/>
-                {filtering && <button className="text-xs text-primary" onClick={()=>handleAlbumClick(activeAlbum)}>{tr("Clear filters")}</button>}
-                  {viewMode!=="list" && <>
-                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                      {tr("Thumbnail size")}
-                      <input type="range" min="112" max="312" step="8" value={thumbSize} onChange={e=>setThumbSize(Number(e.target.value))} className="w-28 cursor-pointer accent-primary" />
-                    </label>
-                    <div className="flex rounded-lg border bg-card p-1">
-                      {[false,true].map(value=><button key={String(value)} aria-pressed={square===value} onClick={()=>setSquare(value)}
-                        className="rounded px-2 py-1 text-xs text-muted-foreground aria-pressed:bg-muted aria-pressed:text-foreground">{tr(value?"Square":"Original ratio")}</button>)}
-                    </div>
-                  </>}
               </div>
             </div>
-            {selectedPhotoIds.size > 0 && (
+
+            {/* Midnight-Navy Floating BatchDock */}
+            {selectedPhotoIds.size > 0 ? (
               <div
                 role="region"
                 aria-label={tr("Batch actions")}
-                className="sf-dock-in fixed inset-x-2 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-30 mx-auto flex w-fit max-w-[96vw] flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-card/95 px-3 py-2.5 shadow-2xl backdrop-blur-md sm:gap-2 sm:px-3.5"
+                className="sf-dock-in fixed inset-x-2 bottom-[max(0.85rem,env(safe-area-inset-bottom))] z-30 mx-auto flex w-fit max-w-[96vw] flex-wrap items-center justify-center gap-1 rounded-lg bg-gallery-night p-1.5 text-gallery-surface shadow-float ring-1 ring-white/15 sm:gap-1.5"
               >
-                <div className="flex items-center gap-1.5 pr-1">
-                  <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-primary px-2 text-xs font-semibold tabular-nums text-primary-foreground">
-                    {selectedPhotoIds.size}
+                <span className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-white/15 pr-1 pl-3 text-[13px] font-semibold whitespace-nowrap text-white tabular-nums">
+                  <span>
+                    {selectedPhotoIds.size} {tr("selected")}
                   </span>
-                  <span className="hidden text-xs font-medium text-muted-foreground sm:inline">{tr("selected")}</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -1612,58 +2069,55 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       setBatchMoreOpen(false);
                     }}
                     aria-label={tr("Clear")}
-                    title={tr("Clear")}
-                    className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    title={`${tr("Clear")} (Esc)`}
+                    className="grid size-7 cursor-pointer place-items-center rounded-sm text-white/75 transition-colors hover:bg-white/15 hover:text-white"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-                </div>
+                </span>
 
-                <span className="hidden h-5 w-px bg-border sm:inline-block" />
-
-                <Button
-                  size="sm"
+                <button
                   type="button"
                   onClick={() => void handleBatchPublish(true)}
                   disabled={deleting || moving || publishing || downloadingBatch}
+                  className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-3 text-[13px] font-medium whitespace-nowrap text-white transition-colors hover:bg-white/15 active:scale-[0.97] disabled:opacity-45"
                 >
-                  <Eye className="mr-1.5 h-3.5 w-3.5" />
-                  {publishing ? tr("Publishing…") : tr("Publish selection")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
+                  <Eye className="h-4 w-4" aria-hidden="true" />
+                  <span>{publishing ? tr("Publishing…") : tr("Publish selection")}</span>
+                </button>
+
+                <button
                   type="button"
                   onClick={() => void handleBatchPublish(false)}
                   disabled={deleting || moving || publishing || downloadingBatch}
+                  className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-3 text-[13px] font-medium whitespace-nowrap text-white/90 transition-colors hover:bg-white/15 active:scale-[0.97] disabled:opacity-45"
                 >
-                  <EyeOff className="mr-1.5 h-3.5 w-3.5" />
-                  {tr("Unpublish")}
-                </Button>
+                  <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  <span>{tr("Unpublish")}</span>
+                </button>
 
-                {showMeta && (
-                  <Button
-                    size="sm"
-                    variant="outline"
+                {showMeta ? (
+                  <button
                     type="button"
                     onClick={() => {
                       setBatchMoreOpen(false);
                       aiRetouchTriggerRef.current?.();
                     }}
                     disabled={deleting || moving || publishing || downloadingBatch}
+                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm bg-tech-blue px-3 text-[13px] font-medium whitespace-nowrap text-white transition-[filter,transform] hover:brightness-110 active:scale-[0.97] disabled:opacity-45"
                   >
-                    <Sparkles className="mr-1.5 h-3.5 w-3.5 text-primary" />
-                    {tr("Retouch & cull")}
-                  </Button>
-                )}
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>{tr("Retouch & cull")}</span>
+                  </button>
+                ) : null}
 
-                <div className="flex items-center gap-1 rounded-lg border border-input bg-background px-1.5 py-0.5">
-                  <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <div className="flex items-center gap-1 rounded-sm bg-white/10 px-2 py-0.5">
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-white/70" aria-hidden="true" />
                   <select
                     aria-label={tr("Move")}
                     value={moveTargetFolderId}
                     onChange={(e) => setMoveTargetFolderId(e.target.value)}
-                    className="h-7 max-w-28 bg-transparent text-xs focus:outline-none sm:max-w-36 sm:text-sm"
+                    className="h-8 max-w-28 bg-transparent text-xs text-white focus:outline-none sm:max-w-36 sm:text-[13px] [&>option]:text-gallery-ink"
                   >
                     <option value="">{tr("No album")}</option>
                     {folders.map((f) => (
@@ -1674,36 +2128,37 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   </select>
                   <button
                     type="button"
-                    onClick={() => void handleBatchMove(moveTargetFolderId, Array.from(selectedPhotoIds))}
+                    onClick={() =>
+                      void handleBatchMove(moveTargetFolderId, Array.from(selectedPhotoIds))
+                    }
                     disabled={moving || deleting || publishing}
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-secondary px-2 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary/80 disabled:opacity-50"
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-white/20 px-2 text-xs font-medium text-white transition-colors hover:bg-white/30 disabled:opacity-50"
                   >
-                    <Move className="h-3 w-3" />
+                    <Move className="h-3 w-3" aria-hidden="true" />
                     {moving ? tr("Moving…") : tr("Move")}
                   </button>
                 </div>
 
                 <div className="relative">
-                  <Button
-                    size="sm"
-                    variant="outline"
+                  <button
                     type="button"
                     aria-expanded={batchMoreOpen}
                     aria-label={tr("More actions")}
                     onClick={() => setBatchMoreOpen((v) => !v)}
                     disabled={deleting || moving || publishing || downloadingBatch}
+                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-2.5 text-[13px] font-medium text-white/90 transition-colors hover:bg-white/15 disabled:opacity-45"
                   >
                     {downloadingBatch ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                     ) : (
-                      <MoreHorizontal className="h-4 w-4" />
+                      <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
                     )}
-                    <span className="ml-1 hidden md:inline">{tr("More")}</span>
-                  </Button>
-                  {batchMoreOpen && (
+                    <span className="hidden md:inline">{tr("More")}</span>
+                  </button>
+                  {batchMoreOpen ? (
                     <div
                       role="menu"
-                      className="sf-dialog-in absolute right-0 bottom-full mb-2 w-48 rounded-xl border border-border bg-card p-1.5 shadow-xl"
+                      className="sf-dialog-in absolute right-0 bottom-full mb-2 w-52 rounded-md border border-gallery-line bg-gallery-surface p-1.5 text-gallery-ink shadow-float"
                     >
                       <button
                         type="button"
@@ -1712,9 +2167,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                           setBatchMoreOpen(false);
                           setDownloadChoiceOpen(true);
                         }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-muted"
+                        className="flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-sm transition-colors hover:bg-gallery-paper-deep"
                       >
-                        <Download className="h-4 w-4 text-muted-foreground" />
+                        <Download className="h-4 w-4 text-gallery-stone" aria-hidden="true" />
                         {tr("Download")}
                       </button>
                       <button
@@ -1722,15 +2177,18 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                         role="menuitem"
                         onClick={() => {
                           setBatchMoreOpen(false);
-                          void exportSidecars(displayPhotos.filter((p) => selectedPhotoIds.has(p.id)), names);
+                          void exportSidecars(
+                            displayPhotos.filter((p) => selectedPhotoIds.has(p.id)),
+                            names,
+                          );
                           toast({ variant: "success", title: tr("Exported XMP sidecars") });
                         }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-muted"
+                        className="flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-sm transition-colors hover:bg-gallery-paper-deep"
                       >
-                        <FileCode2 className="h-4 w-4 text-muted-foreground" />
+                        <FileCode2 className="h-4 w-4 text-gallery-stone" aria-hidden="true" />
                         {tr("Export XMP")}
                       </button>
-                      <div className="my-1 h-px bg-border" />
+                      <div className="my-1 h-px bg-gallery-line" />
                       <button
                         type="button"
                         role="menuitem"
@@ -1738,16 +2196,16 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                           setBatchMoreOpen(false);
                           setDeleteConfirmOpen(true);
                         }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-destructive transition-colors hover:bg-destructive/10"
+                        className="flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-sm text-destructive transition-colors hover:bg-destructive/10"
                       >
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
                         {tr("Delete")}
                       </button>
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
-            )}
+            ) : null}
 
             {activePrintFolder ? (
               <PrintQueuePanel
@@ -1763,46 +2221,96 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               <div
                 aria-busy="true"
                 aria-label={tr("Loading photos…")}
-                className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5"
+                className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5"
               >
                 {Array.from({ length: 15 }).map((_, i) => (
-                  <div key={i} className="overflow-hidden rounded-lg border border-border bg-card">
+                  <div
+                    key={i}
+                    className="overflow-hidden rounded-md bg-gallery-surface ring-1 ring-black/[0.06]"
+                  >
                     <div className="sf-skeleton aspect-[3/2] w-full" />
+                    <div className="space-y-1.5 p-2.5">
+                      <div className="sf-skeleton h-3.5 w-3/4 rounded-sm" />
+                    </div>
                   </div>
                 ))}
               </div>
             ) : notFound ? (
-              <p className="py-12 text-center text-sm text-muted-foreground">{tr("This project could not be found.")}</p>
+              <div className="mx-auto my-12 max-w-md rounded-lg border border-gallery-line bg-gallery-surface p-6 text-center">
+                <p className="text-base font-semibold text-gallery-ink">
+                  {tr("This project could not be found.")}
+                </p>
+                <Button asChild variant="outline" size="sm" className="mt-4">
+                  <Link href="/dashboard">{tr("Projects")}</Link>
+                </Button>
+              </div>
             ) : error ? (
-              <p className="py-12 text-center text-sm text-muted-foreground">{tr("Photos could not be loaded.")}</p>
+              <div
+                role="alert"
+                className="mx-auto my-12 max-w-md rounded-lg border border-destructive/25 bg-gallery-surface p-6 text-center"
+              >
+                <p className="text-base font-semibold text-gallery-ink">
+                  {tr("Photos could not be loaded.")}
+                </p>
+                <p className="mt-1 text-sm text-gallery-stone">{error}</p>
+                <Button type="button" variant="outline" size="sm" className="mt-4" onClick={handleRefresh}>
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  {tr("Retry")}
+                </Button>
+              </div>
             ) : displayPhotos.length > 0 || !filtering ? (
               <PhotoGrid
-                selectionControl={displayPhotos.length>0&&<label className="flex cursor-pointer items-center gap-2 hover:text-sky-600 transition-colors">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 rounded border-input"
-                    checked={allVisibleSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = someVisibleSelected && !allVisibleSelected;
-                    }}
-                    onChange={toggleSelectAllVisible}
-                  />{tr("Select visible photos")}</label>}
-                photos={displayPhotos} project={project}
+                selectionControl={
+                  displayPhotos.length > 0 ? (
+                    <label className="flex min-h-9 cursor-pointer items-center gap-2 text-[13px] text-gallery-stone transition-colors hover:text-gallery-ink">
+                      <input
+                        type="checkbox"
+                        className="size-4 rounded-sm border-gallery-line accent-tech-blue"
+                        checked={allVisibleSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = someVisibleSelected && !allVisibleSelected;
+                        }}
+                        onChange={toggleSelectAllVisible}
+                      />
+                      {tr("Select visible photos")}
+                    </label>
+                  ) : null
+                }
+                photos={displayPhotos}
+                project={project}
                 viewMode={viewMode === "browse" ? "grid" : viewMode}
                 albums={!filtering && viewMode !== "browse" ? childAlbums : []}
                 onAlbumClick={handleAlbumClick}
-                onDragPhoto={(id,albumId)=>{
-                  const folder = folders.find(f=>f.id===albumId);
-                  if(!folder && albumId!=="all") return;
+                onDragPhoto={(id, albumId) => {
+                  const folder = folders.find((f) => f.id === albumId);
+                  if (!folder && albumId !== "all") return;
                   const target = folder?.id ?? "";
-                  const ids = displayPhotos.filter(p=>(selectedPhotoIds.has(id) ? selectedPhotoIds.has(p.id) : p.id===id) && (p.folderId||"")!==target).map(p=>p.id);
-                  if(ids.length) setPendingMove({ids, target, destination:folder?.name ?? tr("No album")});
+                  const ids = displayPhotos
+                    .filter(
+                      (p) =>
+                        (selectedPhotoIds.has(id) ? selectedPhotoIds.has(p.id) : p.id === id) &&
+                        (p.folderId || "") !== target,
+                    )
+                    .map((p) => p.id);
+                  if (ids.length)
+                    setPendingMove({ ids, target, destination: folder?.name ?? tr("No album") });
                 }}
-                gridClassName="grid select-none gap-2"
+                gridClassName="grid select-none gap-3"
                 editReview={editReview}
                 hiddenNames={hiddenNames}
-                shortcutsDisabled={Boolean(editSection||shareOpen||manageFoldersOpen||deleteConfirmOpen||downloadChoiceOpen||pendingMove||showNewFolder)}
-                replaceSelection={ids=>{anchor.current=ids[0]??null;setSelectedPhotoIds(new Set(ids))}}
+                shortcutsDisabled={Boolean(
+                  editSection ||
+                    shareOpen ||
+                    manageFoldersOpen ||
+                    deleteConfirmOpen ||
+                    downloadChoiceOpen ||
+                    pendingMove ||
+                    showNewFolder,
+                )}
+                replaceSelection={(ids) => {
+                  anchor.current = ids[0] ?? null;
+                  setSelectedPhotoIds(new Set(ids));
+                }}
                 thumbnailSize={thumbSize}
                 forceSquareCards={square}
                 onToggleSelect={togglePhotoSelection}
@@ -1820,12 +2328,27 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 onAiRetouchChanged={refreshPhotos}
               />
             ) : (
-              <p className="py-12 text-center text-sm text-muted-foreground">{tr("No photos match the current filters.")}</p>
+              <div className="mx-auto my-12 max-w-md rounded-lg border border-dashed border-gallery-line bg-gallery-surface/60 px-6 py-12 text-center">
+                <p className="text-base font-semibold text-gallery-ink">
+                  {tr("No photos match the current filters.")}
+                </p>
+                <p className="mt-1 text-sm text-gallery-stone">
+                  {tr("Adjust the filters or clear them to view all photos in this album.")}
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-4"
+                  onClick={() => handleAlbumClick(activeAlbum)}
+                >
+                  {tr("Clear filters")}
+                </Button>
+              </div>
             )}
-
           </div>
-        </div>
-      </main>
+        </main>
+      </div>
 
       {pendingMove && (
         <dialog ref={el=>{if(el && !el.open) el.showModal()}} onCancel={()=>setPendingMove(null)}
@@ -1873,20 +2396,19 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             if (e.target === e.currentTarget && !deletingFolders) setManageFoldersOpen(false);
           }}
         >
-          <div className="sf-dialog-in flex w-full max-w-xl flex-col rounded-2xl border border-border bg-card shadow-2xl">
-            <div className="flex items-center justify-between border-b border-border px-6 py-4">
+          <div className="sf-dialog-in flex w-full max-w-2xl flex-col rounded-lg border border-gallery-line bg-gallery-surface shadow-float">
+            <div className="flex items-center justify-between border-b border-gallery-line px-6 py-4">
               <div>
-                <h2 className="text-base font-semibold text-foreground">{tr("Manage Albums")}</h2>
-
+                <h2 className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">{tr("Manage Albums")}</h2>
               </div>
               <Button variant="ghost" size="sm" onClick={() => setManageFoldersOpen(false)}>{tr("Close")}</Button>
             </div>
-            <div className="max-h-[calc(100vh-8rem)] space-y-4 overflow-y-auto p-4 sm:p-6">
+            <div className="max-h-[calc(100dvh-8rem)] space-y-4 overflow-y-auto p-4 sm:p-6">
               <div className="space-y-2">
                 {folders.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">{tr("No albums yet.")}</p>
+                  <p className="text-sm text-gallery-stone">{tr("No albums yet.")}</p>
                 ) : (
-                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                  <div className="max-h-[54dvh] space-y-3 overflow-y-auto pr-1">
                     {folders.map((folder) => {
                       const configDraft = getFolderConfigDraft(folder)
                       return (

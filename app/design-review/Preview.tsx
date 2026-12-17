@@ -4,7 +4,7 @@ import {useEffect,useState} from "react"
 import ProjectsHomePage from "@/components/ProjectsHomePage"
 import ProjectDetailView from "@/components/ProjectDetailView"
 
-const pictures=["gaf-clickz-dIe78CeOsiE.webp","event-delivery.webp","pexels-15598204.jpg","snapflare-hero-field.jpg","snapflare-hero-studio.png"].map(f=>"/landing/"+f)
+const pictures=["conferences.webp","brands.webp","studios.webp","weddings.webp","parties.webp","galleries.webp","prints.webp","teams.webp"].map(f=>"/landing/gallery/"+f)
 const projects=["Berlin Design Week","Sommerfest","Studio Sessions","Messe Berlin","Open Air"].map((name,i)=>({
   id:"demo-"+i, name, clientName:"Studio",type:"Event",date:"2026-12-0"+(9-i),created_at:"2026-12-0"+(9-i),
   cover_url:pictures[i], photoCount:12,publishedCount:8,storage_used_bytes:86402654,

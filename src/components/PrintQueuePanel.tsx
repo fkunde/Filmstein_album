@@ -7,6 +7,7 @@ import { AlertTriangle, CheckCircle2, Loader2, Pause, Play, Printer, RefreshCw, 
 import type { Photo } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useToast } from "@/components/ui/ToastProvider";
 
 type QueueStatus = "queued" | "printing" | "completed" | "cancelled" | "failed";
 type QueueSourceMode = "manual" | "semi_auto" | "auto";
@@ -91,6 +92,7 @@ function normalizeCopies(value: string | number | undefined) {
 
 export default function PrintQueuePanel({ projectId, folder, photos, onFolderChanged, onPhotoPrinted }: PrintQueuePanelProps) {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [items, setItems] = useState<PrintQueueItem[]>([]);
   const [nodes, setNodes] = useState<PrintClientNode[]>([]);
   const [loading, setLoading] = useState(true);
@@ -152,7 +154,7 @@ export default function PrintQueuePanel({ projectId, folder, photos, onFolderCha
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || body.success !== true) {
-        alert(body.error || "Could not update print settings");
+        toast({ variant: "error", title: body.error || tr("Could not update print settings") });
         return;
       }
       await onFolderChanged?.();
@@ -160,7 +162,7 @@ export default function PrintQueuePanel({ projectId, folder, photos, onFolderCha
     } finally {
       setSavingMode(false);
     }
-  }, [folder.id, loadQueue, onFolderChanged, projectId]);
+  }, [folder.id, loadQueue, onFolderChanged, projectId, toast, tr]);
 
   const handleAddToQueue = useCallback(async (photoId: string) => {
     const requestedCopies = Math.max(1, Number(copiesByPhotoId[photoId]) || 1);
@@ -177,16 +179,17 @@ export default function PrintQueuePanel({ projectId, folder, photos, onFolderCha
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || body.success !== true) {
-        alert(body.error || "Could not add queue item");
+        toast({ variant: "error", title: body.error || tr("Could not add queue item") });
         return;
       }
       const item = body.data as PrintQueueItem;
       setItems((prev) => [item, ...prev]);
       setCopiesByItemId((prev) => ({ ...prev, [item.id]: normalizeCopies(item.requestedCopies) }));
+      toast({ variant: "success", title: tr("Added to print queue") });
     } finally {
       setBusyKey(null);
     }
-  }, [copiesByPhotoId, folder.id, projectId]);
+  }, [copiesByPhotoId, folder.id, projectId, toast, tr]);
 
   const handlePatchQueueItem = useCallback(async (item: PrintQueueItem, patch: Record<string, unknown>) => {
     setBusyKey(`${item.id}:${String(patch.status || "update")}`);
@@ -198,7 +201,7 @@ export default function PrintQueuePanel({ projectId, folder, photos, onFolderCha
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || body.success !== true) {
-        alert(body.error || "Could not update queue item");
+        toast({ variant: "error", title: body.error || tr("Could not update queue item") });
         return;
       }
       const nextItem = body.data?.item as PrintQueueItem;

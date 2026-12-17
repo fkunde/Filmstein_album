@@ -6,15 +6,19 @@ import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { getLatestVersionFiles, type PhotoFileRow } from '@/lib/photoVersions'
 import {
-  buildCompressedCoverBuffer,
+  buildAlbumAssetBuffer,
   COVER_INPUT_MAX_BYTES,
+  parseCropRect,
+  type AlbumPickableAssetType,
 } from '@/lib/projectCover'
 import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 import { resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
 
+const ALBUM_PICKABLE_ASSET_TYPES = new Set<AlbumPickableAssetType>(['cover', 'banner', 'splash_poster'])
+
 const ASSET_RULES: Record<string, { maxBytes: number; mime: RegExp }> = {
   cover: { maxBytes: COVER_INPUT_MAX_BYTES, mime: /^image\/(jpeg|jpg|png|webp)$/i },
-  banner: { maxBytes: 1024 * 1024, mime: /^image\/(jpeg|jpg|png|webp)$/i },
+  banner: { maxBytes: 3 * 1024 * 1024, mime: /^image\/(jpeg|jpg|png|webp)$/i },
   splash_poster: { maxBytes: 5 * 1024 * 1024, mime: /^image\/(jpeg|jpg|png|webp)$/i },
   loading_gif: { maxBytes: 10 * 1024 * 1024, mime: /^image\/gif$/i },
   watermark_logo: { maxBytes: 5 * 1024 * 1024, mime: /^(image\/png|image\/svg\+xml)$/i },
@@ -165,13 +169,63 @@ export async function POST(req: Request, context: RouteContext) {
 
     const contentTypeHeader = (req.headers.get('content-type') || '').toLowerCase()
 
-    // Mode 1: Pick an existing photo inside the album as cover (auto-compressed to 500x500 JPEG)
+    // Mode 1: Pick an existing photo inside the album (or recrop current asset) as cover, banner, or splash poster
     if (contentTypeHeader.includes('application/json')) {
       const body = (await req.json().catch(() => ({}))) as Record<string, unknown>
-      const assetType = String(body.assetType || 'cover')
+      const assetType = String(body.assetType || 'cover') as AlbumPickableAssetType
       const photoId = String(body.photoId || '').trim()
-      if (assetType !== 'cover' || !photoId) {
-        return Response.json({ success: false, error: 'Invalid album cover selection request' }, { status: 400 })
+      const recropCurrent = body.recropCurrent === true
+      const crop = parseCropRect(body.crop)
+
+      if (!ALBUM_PICKABLE_ASSET_TYPES.has(assetType) || (!photoId && !recropCurrent)) {
+        return Response.json({ success: false, error: 'Invalid album asset selection request' }, { status: 400 })
+      }
+
+      if (recropCurrent && !photoId) {
+        if (!crop) {
+          return Response.json({ success: false, error: 'Missing crop coordinates' }, { status: 400 })
+        }
+        const { data: projectRow, error: projectErr } = await supabase
+          .from('projects')
+          .select('project_assets')
+          .eq('id', id)
+          .maybeSingle()
+        if (projectErr) {
+          return Response.json({ success: false, error: projectErr.message }, { status: 500 })
+        }
+        const assetsMap =
+          projectRow?.project_assets && typeof projectRow.project_assets === 'object'
+            ? (projectRow.project_assets as Record<string, Record<string, unknown>>)
+            : {}
+        const existingAsset = assetsMap[assetType]
+        const rawUrl = typeof existingAsset?.url === 'string' ? existingAsset.url.trim() : ''
+        if (!rawUrl) {
+          return Response.json({ success: false, error: 'Existing asset not found' }, { status: 404 })
+        }
+
+        const publicBase = (process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/, '')
+        const key = publicBase && rawUrl.startsWith(`${publicBase}/`)
+          ? rawUrl.slice(publicBase.length + 1)
+          : `projects/${id}/assets/${assetType}${String(existingAsset?.file_name || '').includes('.') ? String(existingAsset.file_name).slice(String(existingAsset.file_name).lastIndexOf('.')) : '.jpg'}`
+
+        const obj = await r2.send(new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: key }))
+        if (!obj.Body) {
+          return Response.json({ success: false, error: 'Existing asset body missing' }, { status: 404 })
+        }
+        const rawBuffer = Buffer.from(await obj.Body.transformToByteArray())
+        const compressed = await buildAlbumAssetBuffer(rawBuffer, assetType, crop)
+        const prevFileName = typeof existingAsset?.file_name === 'string' && existingAsset.file_name.trim()
+          ? existingAsset.file_name.replace(/\.[^.]+$/, '')
+          : assetType
+        const data = await saveProjectAssetRecord({
+          projectId: id,
+          assetType,
+          buffer: compressed.buffer,
+          contentType: compressed.mimeType,
+          ext: '.jpg',
+          fileName: `${prevFileName}.jpg`,
+        })
+        return Response.json({ success: true, data: { ...data, width: compressed.width, height: compressed.height } })
       }
 
       const [{ data: photoRow, error: photoErr }, { data: fileRows, error: filesErr }] = await Promise.all([
@@ -208,32 +262,46 @@ export async function POST(req: Request, context: RouteContext) {
       }
 
       const rawBuffer = await readPhotoFileBuffer(sourceFile)
-      const compressed = await buildCompressedCoverBuffer(rawBuffer)
+      const compressed = await buildAlbumAssetBuffer(rawBuffer, assetType, crop)
       const baseName = String(sourceFile.original_file_name || sourceFile.file_name || photoId).replace(/\.[^.]+$/, '')
       const data = await saveProjectAssetRecord({
         projectId: id,
-        assetType: 'cover',
+        assetType,
         buffer: compressed.buffer,
         contentType: compressed.mimeType,
         ext: '.jpg',
-        fileName: `${baseName}_cover.jpg`,
+        fileName: `${baseName}_${assetType}.jpg`,
         sourcePhotoId: photoId,
       })
 
       return Response.json({ success: true, data: { ...data, width: compressed.width, height: compressed.height } })
     }
 
-    // Mode 2: Standard file upload (cover images are automatically compressed to 500x500 JPEG)
+    // Mode 2: Standard file upload (cover, banner, and splash_poster support optional user crop)
     const form = await req.formData()
     const file = form.get('file') as File | null
     const assetType = String(form.get('assetType') || '')
+    const rawCropField = form.get('crop')
+    let parsedCrop = null
+    if (typeof rawCropField === 'string' && rawCropField.trim()) {
+      try {
+        parsedCrop = parseCropRect(JSON.parse(rawCropField))
+      } catch {
+        parsedCrop = null
+      }
+    }
 
     if (!file || !ASSET_RULES[assetType]) {
       return Response.json({ success: false, error: 'Invalid asset upload request' }, { status: 400 })
     }
 
     const rule = ASSET_RULES[assetType]
-    if (file.size > rule.maxBytes) {
+    // Allow larger source images when cropping server-side so photographers can upload camera JPEGs directly
+    const effectiveMaxBytes =
+      parsedCrop && ALBUM_PICKABLE_ASSET_TYPES.has(assetType as AlbumPickableAssetType)
+        ? COVER_INPUT_MAX_BYTES
+        : rule.maxBytes
+    if (file.size > effectiveMaxBytes) {
       return Response.json({ success: false, error: 'File too large' }, { status: 400 })
     }
     if (!rule.mime.test(file.type || '')) {
@@ -242,12 +310,15 @@ export async function POST(req: Request, context: RouteContext) {
 
     const rawBuffer = Buffer.from(await file.arrayBuffer())
 
-    if (assetType === 'cover') {
-      const compressed = await buildCompressedCoverBuffer(rawBuffer)
-      const baseName = (file.name || 'cover').replace(/\.[^.]+$/, '')
+    if (
+      assetType === 'cover' ||
+      (parsedCrop && ALBUM_PICKABLE_ASSET_TYPES.has(assetType as AlbumPickableAssetType))
+    ) {
+      const compressed = await buildAlbumAssetBuffer(rawBuffer, assetType as AlbumPickableAssetType, parsedCrop)
+      const baseName = (file.name || assetType).replace(/\.[^.]+$/, '')
       const data = await saveProjectAssetRecord({
         projectId: id,
-        assetType: 'cover',
+        assetType,
         buffer: compressed.buffer,
         contentType: compressed.mimeType,
         ext: '.jpg',

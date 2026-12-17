@@ -1,6 +1,15 @@
 "use client";
 
-import { FolderOpen, ChevronRight, ChevronDown, Image as ImageIcon, EyeOff, Lock, Printer, Upload } from "lucide-react";
+import {
+  FolderOpen,
+  ChevronRight,
+  ChevronDown,
+  Image as ImageIcon,
+  EyeOff,
+  Lock,
+  Printer,
+  Upload,
+} from "lucide-react";
 import { useTranslator } from "@/i18n/client";
 import type { Album } from "@/data/mockData";
 
@@ -13,10 +22,17 @@ interface AlbumTreeProps {
   onToggle?: (id: string) => void;
 }
 
-const AlbumTree = ({ albums, activeAlbumId, onSelect, depth = 0, expandedIds, onToggle }: AlbumTreeProps) => {
+const AlbumTree = ({
+  albums,
+  activeAlbumId,
+  onSelect,
+  depth = 0,
+  expandedIds,
+  onToggle,
+}: AlbumTreeProps) => {
   const tr = useTranslator();
   return (
-    <div className="space-y-0.5">
+    <div className={depth > 0 ? "ml-3.5 space-y-0.5 border-l border-gallery-line pl-1.5" : "space-y-0.5"}>
       {albums.map((album) => {
         const hasChildren = album.children && album.children.length > 0;
         const isExpanded = expandedIds?.has(album.id);
@@ -26,8 +42,11 @@ const AlbumTree = ({ albums, activeAlbumId, onSelect, depth = 0, expandedIds, on
           <div key={album.id}>
             <div
               data-drop-album={album.id}
-              className={`flex w-full items-center gap-1 rounded-md pr-2 text-sm transition-colors data-[dragover=true]:bg-blue-100 data-[dragover=true]:text-blue-800 data-[dragover=true]:ring-2 data-[dragover=true]:ring-inset data-[dragover=true]:ring-blue-500 ${isActive ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"}`}
-              style={{ paddingLeft: 8 + depth * 16 }}
+              className={`flex min-h-9 w-full items-center gap-1 rounded-sm px-1.5 text-[13px] transition-colors data-[dragover=true]:bg-tech-blue-soft data-[dragover=true]:text-tech-blue data-[dragover=true]:ring-2 data-[dragover=true]:ring-inset data-[dragover=true]:ring-tech-blue ${
+                isActive
+                  ? "bg-tech-blue-soft font-medium text-tech-blue"
+                  : "font-medium text-gallery-stone hover:bg-gallery-paper-deep hover:text-gallery-ink"
+              }`}
             >
               {hasChildren ? (
                 <button
@@ -36,33 +55,59 @@ const AlbumTree = ({ albums, activeAlbumId, onSelect, depth = 0, expandedIds, on
                     e.stopPropagation();
                     onToggle?.(album.id);
                   }}
-                  aria-expanded={!!isExpanded} aria-label={album.name} className="shrink-0"
+                  aria-expanded={!!isExpanded}
+                  aria-label={album.name}
+                  className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-sm hover:bg-black/5"
                 >
                   {isExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                   ) : (
-                    <ChevronRight className="h-3.5 w-3.5" />
+                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                 </button>
               ) : (
-                <span className="w-3.5" />
+                <span className="w-2 shrink-0" />
               )}
-              <button type="button" className="flex min-w-0 flex-1 items-center gap-2 py-2 text-left" onClick={()=>onSelect(album.id)}>
-              {album.id === "all" ? (
-                <ImageIcon className="h-3.5 w-3.5 shrink-0" />
-              ) : album.kind === 'print' ? (
-                <Printer className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span className="truncate">{album.id==="all"?tr("All Photos"):album.name}</span>
-              {album.id !== 'all' && album.customerUploadEnabled ? <Upload className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : null}
-              {album.id !== 'all' && album.accessMode === 'password_protected' ? <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : null}
-              {album.id !== 'all' && album.accessMode === 'hidden' ? <EyeOff className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : null}
-              <span className="ml-auto text-xs text-muted-foreground">{album.photoCount}</span>
+
+              <button
+                type="button"
+                aria-current={isActive ? "true" : undefined}
+                className="flex min-h-9 min-w-0 flex-1 cursor-pointer items-center gap-2 py-1.5 pr-1 text-left"
+                onClick={() => onSelect(album.id)}
+              >
+                {album.id === "all" ? (
+                  <ImageIcon className="h-4 w-4 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                ) : album.kind === "print" ? (
+                  <Printer className="h-4 w-4 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                ) : (
+                  <FolderOpen className="h-4 w-4 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                )}
+                <span className="truncate">{album.id === "all" ? tr("All Photos") : album.name}</span>
+                {album.id !== "all" && album.customerUploadEnabled ? (
+                  <Upload
+                    className="h-3.5 w-3.5 shrink-0 opacity-70"
+                    aria-label={tr("Allow customer upload")}
+                  />
+                ) : null}
+                {album.id !== "all" && album.accessMode === "password_protected" ? (
+                  <Lock
+                    className="h-3.5 w-3.5 shrink-0 opacity-70"
+                    aria-label={tr("Password required")}
+                  />
+                ) : null}
+                {album.id !== "all" && album.accessMode === "hidden" ? (
+                  <EyeOff
+                    className="h-3.5 w-3.5 shrink-0 opacity-70"
+                    aria-label={tr("hidden")}
+                  />
+                ) : null}
+                <span className="ml-auto shrink-0 text-xs tabular-nums opacity-75">
+                  {album.photoCount}
+                </span>
               </button>
             </div>
-            {hasChildren && isExpanded && (
+
+            {hasChildren && isExpanded ? (
               <AlbumTree
                 albums={album.children!}
                 activeAlbumId={activeAlbumId}
@@ -71,7 +116,7 @@ const AlbumTree = ({ albums, activeAlbumId, onSelect, depth = 0, expandedIds, on
                 expandedIds={expandedIds}
                 onToggle={onToggle}
               />
-            )}
+            ) : null}
           </div>
         );
       })}

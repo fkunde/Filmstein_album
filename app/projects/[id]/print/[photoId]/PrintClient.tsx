@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/ToastProvider";
 
 type PrintClientProps = {
   photoId: string;
@@ -31,6 +32,7 @@ export default function PrintClient({
   initialLastPrintedAt,
 }: PrintClientProps) {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [imageLoaded, setImageLoaded] = useState(false);
   const [didAutoPrint, setDidAutoPrint] = useState(false);
   const [markingPrinted, setMarkingPrinted] = useState(false);
@@ -65,24 +67,26 @@ export default function PrintClient({
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || body.success !== true) {
-        alert(body.error || "Could not update print status");
+        toast({ title: body.error || tr("Could not update print status"), variant: "error" });
         return;
       }
 
-      setPrintCount(Number(body.data?.printCount) || 0);
+      const nextCount = Number(body.data?.printCount) || 0;
+      setPrintCount(nextCount);
       setLastPrintedAt(typeof body.data?.lastPrintedAt === "string" ? body.data.lastPrintedAt : undefined);
+      toast({ title: tr("Marked as printed"), variant: "success" });
     } finally {
       setMarkingPrinted(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-neutral-950 text-white">
+    <div className="min-h-screen bg-gallery-night text-white">
       <style>{`@media print { .screen-only { display: none !important; } body { background: white !important; } }`}</style>
-      <div className="screen-only mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-6 py-4">
+      <div className="screen-only mx-auto flex w-full max-w-6xl items-center justify-between gap-4 border-b border-white/10 px-6 py-4">
         <div className="min-w-0">
           <p className="truncate text-sm font-medium">{photoName}</p>
-          <p className="mt-1 text-xs text-white/60">
+          <p className="mt-1 text-xs tabular-nums text-white/65">
             {printCode ? `Print code: ${printCode}` : tr("Print preview")}
             {printCount > 0 ? ` · Printed ${printCount} time${printCount === 1 ? "" : "s"}` : tr("· Not printed yet")}
             {lastPrintedAt ? ` · Last printed: ${formatLastPrinted(lastPrintedAt)}` : ""}

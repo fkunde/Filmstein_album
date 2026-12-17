@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { Check, Copy, Download, Loader2, MessageCircle, QrCode, Share2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/ToastProvider";
 
 interface PublicShareDialogProps {
   open: boolean;
@@ -20,6 +21,7 @@ export default function PublicShareDialog({
   title,
 }: PublicShareDialogProps) {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [qrCodeUrl, setQrCodeUrl] = useState("");
   const [qrLoading, setQrLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -111,7 +113,10 @@ export default function PublicShareDialog({
     }
 
     await handleCopy();
-    alert(tr("Link copied. Open WeChat and paste it to forward the share card."));
+    toast({
+      variant: "info",
+      title: tr("Link copied. Open WeChat and paste it to forward the share card."),
+    });
   };
 
   if (!open) return null;

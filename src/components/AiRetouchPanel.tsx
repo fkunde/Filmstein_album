@@ -313,16 +313,22 @@ export default function AiRetouchPanel({
     <>
       <button
         type="button"
-        className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-sm font-medium transition-colors hover:bg-muted"
+        className="studio-tool !border-tech-blue/30 !bg-tech-blue-soft !text-tech-blue hover:!bg-tech-blue-soft/80"
         title={tr("Retouch & cull")}
         aria-label={tr("Retouch & cull")}
         onClick={openModal}
       >
-        <Sparkles size={15} className="text-primary" />
+        <Sparkles size={15} aria-hidden="true" />
         <span className="hidden sm:inline">{tr("Retouch & cull")}</span>
         {selectedIds.length > 0 && (
-          <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-primary">
+          <span className="rounded-sm bg-tech-blue px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums text-gallery-surface">
             {selectedIds.length}
+          </span>
+        )}
+        {online && (
+          <span className="ml-0.5 hidden items-center gap-1.5 border-l border-tech-blue/20 pl-2 text-xs font-normal text-gallery-stone md:inline-flex">
+            <span className="size-1.5 rounded-full bg-status-online" aria-hidden="true" />
+            {tr("Mac Worker")}
           </span>
         )}
       </button>
@@ -333,15 +339,15 @@ export default function AiRetouchPanel({
           if (e.target === dialog.current) dialog.current?.close();
         }}
         aria-label={tr("Retouch & cull")}
-        className="sf-dialog-in m-auto max-h-[92dvh] w-[min(94vw,540px)] overflow-y-auto rounded-2xl border bg-card p-0 text-sm text-foreground shadow-2xl backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
+        className="sf-dialog-in m-auto max-h-[92dvh] w-[min(94vw,540px)] overflow-y-auto rounded-lg border border-gallery-line bg-gallery-surface p-0 text-sm text-gallery-ink shadow-float backdrop:bg-gallery-night/45 backdrop:backdrop-blur-[2px]"
       >
-        <header className="sticky top-0 z-10 bg-card px-5 pt-4 sm:px-6">
+        <header className="sticky top-0 z-10 bg-gallery-surface px-5 pt-5 sm:px-6">
           <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold">{tr("Retouch & cull")}</h2>
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-lg font-semibold tracking-[-0.02em] text-gallery-ink">{tr("Retouch & cull")}</h2>
               {online && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                  <span className="size-1.5 rounded-full bg-emerald-500" />
+                <span className="inline-flex items-center gap-1.5 rounded-sm bg-status-online/15 px-2 py-0.5 text-xs font-medium text-emerald-800">
+                  <span className="size-1.5 rounded-full bg-status-online" aria-hidden="true" />
                   {workerLabel || tr("Online")}
                 </span>
               )}
@@ -352,10 +358,10 @@ export default function AiRetouchPanel({
               aria-label={tr("Close")}
               onClick={() => dialog.current?.close()}
             >
-              <X size={18} />
+              <X size={18} aria-hidden="true" />
             </button>
           </div>
-          <nav className="mt-2 flex gap-6 border-b">
+          <nav className="mt-3 flex gap-6 border-b border-gallery-line" role="tablist">
             {(
               [
                 ["settings", tr("Settings")],
@@ -365,10 +371,15 @@ export default function AiRetouchPanel({
             ).map(([key, label]) => (
               <button
                 type="button"
+                role="tab"
                 key={key}
-                aria-pressed={tab === key}
+                aria-selected={tab === key}
                 onClick={() => setTab(key)}
-                className="border-b-2 border-transparent py-2.5 text-muted-foreground aria-pressed:border-foreground aria-pressed:font-medium aria-pressed:text-foreground"
+                className={`-mb-px cursor-pointer border-b-2 py-2.5 text-sm font-medium transition-colors ${
+                  tab === key
+                    ? "border-tech-blue text-gallery-ink"
+                    : "border-transparent text-gallery-stone hover:text-gallery-ink"
+                }`}
               >
                 {label}
               </button>
@@ -675,14 +686,14 @@ export default function AiRetouchPanel({
                     )}
                     <button
                       type="button"
-                      className="rounded-md px-3 py-2 hover:bg-muted"
+                      className="landing-button-ghost landing-button-sm"
                       onClick={() => dialog.current?.close()}
                     >
                       {tr("Done")}
                     </button>
                     <button
                       type="button"
-                      className="rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-40"
+                      className="landing-button landing-button-sm"
                       onClick={() =>
                         void submit(mode === "edit" ? "retouch_photos" : "cull_and_retouch", {
                           background: true,

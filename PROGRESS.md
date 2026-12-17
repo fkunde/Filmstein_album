@@ -329,3 +329,27 @@ Colab CLI 授权成功，标准 CPU 云端测试已通过（SNAPFLARE_OK 0.10.32
 - **修复**：
   - 已在线上 Supabase 应用迁移 [20261216230000_fix_log_completed_upload_security_definer.sql](file:///Users/yuki/filmstein_album/supabase/migrations/20261216230000_fix_log_completed_upload_security_definer.sql)，将 `public.log_completed_upload()` 升级为 `SECURITY DEFINER SET search_path = ''`（立刻生效）；
   - 在 [src/lib/uploadDirect.ts](file:///Users/yuki/filmstein_album/src/lib/uploadDirect.ts#L987-L1005) 对落盘后的 `setUploadSessionStatus` 增加异常兜底，确保已提交照片永远不会因会话日志异常而跳过 AI 入队。
+
+
+### 2026-12-17（Snapflare Studio 视觉与人机交互全面重构 — 已推送至 GitHub `main`）
+- **统一设计系统与原子组件**（[tailwind.config.ts](file:///Users/yuki/filmstein_album/tailwind.config.ts)、[app/globals.css](file:///Users/yuki/filmstein_album/app/globals.css)、[Navbar.tsx](file:///Users/yuki/filmstein_album/src/components/Navbar.tsx)、[ConfirmDialog.tsx](file:///Users/yuki/filmstein_album/src/components/ui/ConfirmDialog.tsx)、[ToastProvider.tsx](file:///Users/yuki/filmstein_album/src/components/ui/ToastProvider.tsx)）：
+  - 借鉴 Lovable `snapflare-studio` 干净工程画廊美学，以 OKLCH 通道变量（支持 Tailwind v3 透明度修饰）建立 `gallery-paper` / `gallery-surface` / `gallery-ink` / `gallery-stone` / `gallery-line` / `gallery-night` / `tech-blue` 令牌体系；补全 `shadow-xs`、`shadow-float`、触感按压态、`prefers-reduced-motion` 及 `16px` 移动端表单字号防 iOS 自动缩放；
+  - 全面移除后台及弹窗中的原生浏览器 `alert()`（改用深蓝工作室 Toast 与 `ConfirmDialog`），统一全局粘性毛玻璃导航、面包屑、角色标签、Short ID 一键复制与 ESC 关闭。
+- **首页与登录/注册对齐**（[app/page.tsx](file:///Users/yuki/filmstein_album/app/page.tsx)、[app/Solutions.tsx](file:///Users/yuki/filmstein_album/app/Solutions.tsx)、[LoginForm.tsx](file:///Users/yuki/filmstein_album/src/components/LoginForm.tsx)）：
+  - 重建首页（毛玻璃吸顶顶栏 + Solutions 分组浮层与移动端抽屉、Hero + 3 栏重叠亮点条、14 场景交互式 Showcase、深色 `night-panel` 三步工作流、双栏原生 `<details>` FAQ、Closing CTA），导入 15 张画廊展示图至 `public/landing/gallery/`，完整保留中/英/德三语及真实登录态切换；
+  - 重构分屏式 Studio 登录/邀请注册页，保留全部真实校验、隐私同意政策与 `data-testid`。
+- **摄影师工作台体验重构**（[ProjectsHomePage.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectsHomePage.tsx)、[ProjectListRow.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectListRow.tsx)、[ProjectDetailView.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectDetailView.tsx)、[PhotoCard.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoCard.tsx)、[PhotoGrid.tsx](file:///Users/yuki/filmstein_album/src/components/PhotoGrid.tsx)、[ProjectOperations.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectOperations.tsx)）：
+  - **项目首页**：顶栏实时搜索 + `/` 快捷键、动态汇总数字（`tabular-nums`）、下划线状态标签、网格/列表分段切换、骨架屏、失败 Retry 与可操作空状态；项目卡片升级为 3:2 画廊封面、左上角 Live/Paused/Draft 状态徽标、收藏切换与无阻塞删除确认。
+  - **项目相册工作台**：新增桌面端可折叠侧边栏 + 移动端抽屉与遮罩、顶部状态胶囊、`Escape` 快速清空多选、单行工具栏与方向排序图标、深蓝悬浮 `BatchDock`、更宽敞的相册树与管理区；**移除未发布照片卡片上遮挡曝光判断的 `brightness-50` 压暗蒙版**，改为非破坏性角标 + 细边轮廓，让摄影师准确评判曝光与色彩；突出 AI 修图入口及 Mac Worker 在线绿点。
+  - **运维页 & 弹窗**：[ProjectOperations.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectOperations.tsx) 接入统一面包屑导航与 KPI 卡片；升级 [ProjectStorageManagementPanel.tsx](file:///Users/yuki/filmstein_album/src/components/ProjectStorageManagementPanel.tsx)（新增「全选三分支」快捷按钮、取消卡住任务二次确认、Toast 反馈）、[ShareModal.tsx](file:///Users/yuki/filmstein_album/src/components/ShareModal.tsx)、[UploadPanel.tsx](file:///Users/yuki/filmstein_album/src/components/UploadPanel.tsx)、[PrintQueuePanel.tsx](file:///Users/yuki/filmstein_album/src/components/PrintQueuePanel.tsx) 与 [PrintClient.tsx](file:///Users/yuki/filmstein_album/app/projects/[id]/print/[photoId]/PrintClient.tsx)。
+- **管理员工作台体验重构**（[AdminUsersPage.tsx](file:///Users/yuki/filmstein_album/src/components/AdminUsersPage.tsx)、[AccountDeletionRequestPanel.tsx](file:///Users/yuki/filmstein_album/src/components/AccountDeletionRequestPanel.tsx)）：
+  - 新增面包屑导航、4 卡 KPI 概览（`tabular-nums`）、邀请码状态筛选（All/Open/Disabled/Used up）与新生成邀请码高亮横幅（一键复制邀请码与注册链接）；用户表新增实时搜索与状态/角色筛选、Short ID 一键复制，为**停用账号 / 修改角色增加防误触 `ConfirmDialog`**；账户设置页补全完整三语与 Danger Zone 样式。
+- **验证（本地生产构建 + 3 轮真实浏览器巡检）**：
+  - 补全 [i18n/zh.json](file:///Users/yuki/filmstein_album/i18n/zh.json) 与 [i18n/de.json](file:///Users/yuki/filmstein_album/i18n/de.json)（各 1,162 条）；
+  - `npx tsc --noEmit` 0 错误、`npx eslint` 核心重构文件 0 错误、`npm test` **89/89 通过**、`npx next build --webpack` **46/46 路由构建成功**；
+  - 在 `http://localhost:3099` 完成 3 轮桌面（`1440×900`）与移动端（`390×844`）浏览器视觉与交互验收，定位并根治了 Tailwind v3 自定义颜色透明度通道及非 5 倍数透明度（`/92` 等）失效问题，最终 `/`、`/login`、`/solutions/global` 全部 PASS（0 控制台错误、0 断图、0 横向溢出）。
+- **晨间验收后精修（已合并推送）**：
+  - 重构 [app/solutions/global/page.tsx](file:///Users/yuki/filmstein_album/app/solutions/global/page.tsx) 与 [app/design-review/Preview.tsx](file:///Users/yuki/filmstein_album/app/design-review/Preview.tsx)，全面替换为 Lovable `public/landing/gallery/` 原版实拍图并统一为浅色画廊风格；
+  - 项目列表改为正方形（`aspect-square`）封面 + 网页端 5 列并排（`lg:grid-cols-5`，移动端 2 列自适应、每页 15 条）；
+  - 工作台网格/列表视图支持单击缩略图直接放大预览（保留勾选、`Shift/Cmd` 多选与拖拽防误触）；
+  - 相册装修封面（1:1）/ 横幅（16:9）/ 开屏海报（9:16）全部支持**从相册选图**与**中性灰构图弹窗拖动/缩放裁剪**（[AssetCropDialog.tsx](file:///Users/yuki/filmstein_album/src/components/AssetCropDialog.tsx)、[projectCover.ts](file:///Users/yuki/filmstein_album/src/lib/projectCover.ts)、[assets/route.ts](file:///Users/yuki/filmstein_album/app/api/projects/[id]/assets/route.ts)），补齐卡片内绿色更新反馈、弹窗内报错与顶部居中 Toast，新增像素级裁剪单测（`npm test` **91/91 通过**，i18n 各 1,183 条）。

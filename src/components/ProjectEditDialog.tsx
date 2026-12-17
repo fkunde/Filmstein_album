@@ -2,10 +2,12 @@
 
 import { useTranslator } from "@/i18n/client";
 import { useState, useEffect, useMemo } from "react";
-import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight, Images, SlidersHorizontal, ShieldCheck, Palette, Stamp, HardDrive, Radio } from "lucide-react";
+import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight, Images, Crop, CheckCircle2, SlidersHorizontal, ShieldCheck, Palette, Stamp, HardDrive, Radio } from "lucide-react";
 import type { Photo, Project, ProjectType } from "@/data/mockData";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/ToastProvider";
+import AssetCropDialog from "@/components/AssetCropDialog";
+import type { AlbumPickableAssetType, NormalizedCropRect } from "@/lib/projectCover";
 import { buildProjectAssetApiUrl, type ProjectAssetKey } from '@/lib/projectAssetUrl'
 import { clampWatermarkOpacity, clampWatermarkScale, getClientWatermarkConfig, getWatermarkStyle } from '@/lib/clientWatermark'
 import type { ProjectStorageSummary, StorageBranchSummary } from '@/lib/storageManagement'
@@ -50,8 +52,14 @@ type StorageMigrationStatusPayload = {
 }
 
 type AssetKey = 'cover' | 'banner' | 'splash_poster' | 'loading_gif' | 'watermark_logo'
-type AssetValue = { url?: string; file_name?: string; mime_type?: string; file_size_bytes?: number; duration_seconds?: number; version_token?: string }
+type AssetValue = { url?: string; file_name?: string; mime_type?: string; file_size_bytes?: number; duration_seconds?: number; version_token?: string; source_photo_id?: string }
 type ProjectAssetsState = NonNullable<Project['project_assets']>
+
+type AlbumCandidate = { id: string; fileName: string; thumbUrl: string; displayUrl: string }
+type CropSession =
+  | { mode: 'album'; assetType: AlbumPickableAssetType; photoId: string; imageSrc: string; fileName: string }
+  | { mode: 'upload'; assetType: AlbumPickableAssetType; file: File; objectUrl: string; fileName: string }
+  | { mode: 'recrop'; assetType: AlbumPickableAssetType; photoId?: string; imageSrc: string; fileName: string }
 
 const PROJECT_TYPES: ProjectType[] = ["Wedding", "Event", "Campaign"];
 
@@ -118,17 +126,26 @@ function formatNodeModeLabel(locationMode?: 'r2' | 'node_local' | null) {
   return 'R2'
 }
 
-function AssetPreview({ asset, label, previewUrl, square }: { square: boolean; asset?: AssetValue; label: string; previewUrl?: string }) {
+function AssetPreview({ assetKey, asset, label, previewUrl }: { assetKey: AssetKey; asset?: AssetValue; label: string; previewUrl?: string }) {
   const tr = useTranslator();
+  const frameClass =
+    assetKey === "cover"
+      ? "aspect-square w-24"
+      : assetKey === "banner"
+        ? "aspect-[16/9] w-40"
+        : assetKey === "splash_poster"
+          ? "aspect-[9/16] w-20"
+          : "aspect-[4/3] w-28";
+
   if (!asset?.url && !previewUrl) {
     return (
-      <div className={`flex ${square?"aspect-square":"aspect-[4/3]"} w-28 items-center justify-center rounded-md border border-dashed border-border bg-muted text-[11px] text-muted-foreground`}>{tr("No preview")}</div>
+      <div className={`flex ${frameClass} shrink-0 items-center justify-center rounded-md border border-dashed border-border bg-muted px-2 text-center text-[11px] text-muted-foreground`}>{tr("No preview")}</div>
     )
   }
 
   return (
-    <div className="overflow-hidden rounded-md border border-border bg-muted">
-      <img src={previewUrl || asset?.url || ''} alt={label} className={`${square?"aspect-square":"aspect-[4/3]"} w-28 object-cover`} />
+    <div className="shrink-0 overflow-hidden rounded-md border border-border bg-muted">
+      <img src={previewUrl || asset?.url || ''} alt={label} className={`${frameClass} object-cover`} />
     </div>
   )
 }
@@ -212,7 +229,7 @@ function AssetSection({
       {showContent && expanded ? (
         <div className="border-t border-border px-4 py-4">
           <div className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-start">
-            <AssetPreview square={assetKey==="cover"} asset={asset} label={title} previewUrl={previewUrl} />
+            <AssetPreview assetKey={assetKey} asset={asset} label={title} previewUrl={previewUrl} />
             <div className="min-w-0 flex-1 space-y-2 text-xs text-muted-foreground sm:min-w-[180px]">
               <p>{asset?.url ? tr("Uploaded and linked to project assets.") : tr("No file uploaded yet.")}</p>
               {asset?.url ? <p className="break-all">{asset.url}</p> : null}
@@ -256,11 +273,13 @@ export default function ProjectEditDialog({
     setActiveTab(section === "appearance" ? "branding" : "general");
   }, [open, section]);
 
-  const [coverPickerOpen, setCoverPickerOpen] = useState(false);
-  const [coverSearch, setCoverSearch] = useState("");
-  const [coverCandidates, setCoverCandidates] = useState<Array<{ id: string; fileName: string; thumbUrl: string }>>([]);
-  const [coverLoadingList, setCoverLoadingList] = useState(false);
-  const [selectedCoverPhotoId, setSelectedCoverPhotoId] = useState<string | null>(null);
+  const [albumPickerAsset, setAlbumPickerAsset] = useState<AlbumPickableAssetType | null>(null);
+  const [albumPickerSearch, setAlbumPickerSearch] = useState("");
+  const [albumPhotoCandidates, setAlbumPhotoCandidates] = useState<AlbumCandidate[]>([]);
+  const [albumPhotosLoading, setAlbumPhotosLoading] = useState(false);
+  const [cropSession, setCropSession] = useState<CropSession | null>(null);
+  const [cropError, setCropError] = useState<string | null>(null);
+  const [assetSuccessNotice, setAssetSuccessNotice] = useState<{ assetType: AssetKey; message: string } | null>(null);
   const [name, setName] = useState(project.name);
   const [clientName, setClientName] = useState(project.clientName);
   const [description, setDescription] = useState(project.description || '');
@@ -329,13 +348,34 @@ export default function ProjectEditDialog({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving && !assetUploading && !cleaningOrphans) {
+      if (e.key === "Escape" && !saving && !assetUploading && !cleaningOrphans && !cropSession) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, saving, assetUploading, cleaningOrphans, onClose]);
+  }, [open, saving, assetUploading, cleaningOrphans, cropSession, onClose]);
+
+  const closeCropSession = () => {
+    setCropError(null);
+    setCropSession((prev) => {
+      if (prev?.mode === "upload") {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return null;
+    });
+  };
+
+  const flashAssetSuccess = (assetType: AssetKey, message: string) => {
+    setAssetSuccessNotice({ assetType, message });
+    toast({ variant: "success", title: message });
+  };
+
+  useEffect(() => {
+    if (!assetSuccessNotice) return;
+    const timer = window.setTimeout(() => setAssetSuccessNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [assetSuccessNotice]);
 
   const handleScanOrphans = async () => {
     setScanningOrphans(true);
@@ -590,62 +630,87 @@ export default function ProjectEditDialog({
     img.src = previewUrl
   }, [project.id, projectAssets.watermark_logo?.url, projectAssets.watermark_logo?.version_token, projectAssets.watermark_logo?.file_name, projectAssets.watermark_logo?.file_size_bytes])
 
-  const handleAssetUpload = async (assetType: AssetKey, file: File | null) => {
-    if (!file) return;
+  const uploadAssetFile = async (
+    assetType: AssetKey,
+    file: File,
+    crop?: NormalizedCropRect,
+  ) => {
     setAssetUploading(assetType);
     setError(null);
     try {
-      const maxBytes = ASSET_SPECS[assetType].maxMb * 1024 * 1024
-      if (file.size > maxBytes) {
-        setError(`${ASSET_SPECS[assetType].label} must be smaller than ${ASSET_SPECS[assetType].maxMb} MB`)
-        return
-      }
-
-      if (['cover', 'banner', 'splash_poster'].includes(assetType)) {
-        const size = await new Promise<{ width: number; height: number } | null>((resolve) => {
-          const img = new Image()
-          img.onload = () => resolve({ width: img.width, height: img.height })
-          img.onerror = () => resolve(null)
-          img.src = URL.createObjectURL(file)
-        })
-        if (!size) {
-          setError(`Could not read ${ASSET_SPECS[assetType].label} image dimensions`)
-          return
-        }
-      }
-
       const form = new FormData();
       form.append('assetType', assetType);
       form.append('file', file);
+      if (crop) {
+        form.append('crop', JSON.stringify(crop));
+      }
       const res = await fetch(`/api/projects/${project.id}/assets`, { method: 'POST', body: form });
       const body = await res.json().catch(() => null);
       if (!res.ok || body?.success !== true) {
-        setError(body?.error ?? 'Asset upload failed');
-        return;
+        const msg = body?.error ?? 'Asset upload failed';
+        setError(msg);
+        setCropError(msg);
+        return false;
       }
-      setProjectAssets((prev) => {
-        const next = {
-          ...prev,
-          [assetType]: {
-            ...(prev?.[assetType] || {}),
-            url: body.data.url,
-            file_name: body.data.fileName,
-            mime_type: file.type || undefined,
-            file_size_bytes: body.data.size,
-            version_token: body.data.versionToken,
-          },
-        }
-        return next
-      });
-      if (assetType === 'banner') setBannerEnabled(true)
-      if (assetType === 'splash_poster') setPosterEnabled(true)
-      if (assetType === 'loading_gif') setGifEnabled(true)
-      if (assetType === 'watermark_logo') setWatermarkSectionEnabled(true)
+      setProjectAssets((prev) => ({
+        ...prev,
+        [assetType]: {
+          ...(prev?.[assetType] || {}),
+          url: body.data.url,
+          file_name: body.data.fileName,
+          mime_type: body.data.mimeType || file.type || undefined,
+          file_size_bytes: body.data.size,
+          version_token: body.data.versionToken,
+          source_photo_id: undefined,
+        },
+      }));
+      if (assetType === 'banner') {
+        setBannerEnabled(true);
+        setBannerExpanded(true);
+      }
+      if (assetType === 'splash_poster') {
+        setPosterEnabled(true);
+        setPosterExpanded(true);
+      }
+      if (assetType === 'loading_gif') setGifEnabled(true);
+      if (assetType === 'watermark_logo') setWatermarkSectionEnabled(true);
+      return true;
     } catch {
       setError(tr("Asset upload failed. Please try again."));
+      return false;
     } finally {
       setAssetUploading(null);
     }
+  };
+
+  const handleAssetUpload = async (assetType: AssetKey, file: File | null) => {
+    if (!file) return;
+    setError(null);
+
+    if (assetType === 'cover' || assetType === 'banner' || assetType === 'splash_poster') {
+      const maxUploadBytes = 25 * 1024 * 1024;
+      if (file.size > maxUploadBytes) {
+        setError(`${ASSET_SPECS[assetType].label} must be smaller than 25 MB`);
+        return;
+      }
+      const objectUrl = URL.createObjectURL(file);
+      setCropSession({
+        mode: 'upload',
+        assetType,
+        file,
+        objectUrl,
+        fileName: file.name,
+      });
+      return;
+    }
+
+    const maxBytes = ASSET_SPECS[assetType].maxMb * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setError(`${ASSET_SPECS[assetType].label} must be smaller than ${ASSET_SPECS[assetType].maxMb} MB`);
+      return;
+    }
+
+    await uploadAssetFile(assetType, file);
   };
 
   const handleDeleteAsset = (assetType: AssetKey) => {
@@ -661,85 +726,241 @@ export default function ProjectEditDialog({
     if (assetType === 'watermark_logo') setWatermarkSectionEnabled(watermarkEnabled)
   }
 
-  const openAlbumCoverPicker = async () => {
-    if (coverPickerOpen) {
-      setCoverPickerOpen(false)
-      return
-    }
-    setCoverPickerOpen(true)
-    setCoverSearch("")
+  const loadAlbumCandidates = async (): Promise<AlbumCandidate[]> => {
+    if (albumPhotoCandidates.length > 0) return albumPhotoCandidates;
+
     if (passedPhotos && passedPhotos.length > 0) {
       const list = passedPhotos
         .filter((p) => !p.isPlaceholder && (p.thumbUrl || p.displayUrl || p.url))
         .map((p) => ({
           id: p.id,
           fileName: p.fileName || p.id,
-          thumbUrl: p.thumbUrl || p.displayUrl || p.url,
-        }))
-      setCoverCandidates(list)
-      return
+          thumbUrl: p.thumbUrl || p.displayUrl || p.url || "",
+          displayUrl: p.displayUrl || p.url || p.thumbUrl || "",
+        }));
+      setAlbumPhotoCandidates(list);
+      return list;
     }
-    setCoverLoadingList(true)
+
+    setAlbumPhotosLoading(true);
     try {
-      const res = await fetch(`/api/projects/${project.id}`, { cache: 'no-store' })
-      const body = await res.json().catch(() => null)
-      const rows = Array.isArray(body?.data?.photos) ? body.data.photos : []
+      const res = await fetch(`/api/projects/${project.id}`, { cache: 'no-store' });
+      const body = await res.json().catch(() => null);
+      const rows = Array.isArray(body?.data?.photos) ? body.data.photos : [];
       const list = rows
         .filter((r: Record<string, unknown>) => !r.isPlaceholder && (r.thumbUrl || r.displayUrl || r.url))
         .map((r: Record<string, unknown>) => ({
           id: String(r.id || r.global_photo_id || ''),
           fileName: String(r.fileName || r.file_name || r.id || ''),
           thumbUrl: String(r.thumbUrl || r.displayUrl || r.url || ''),
+          displayUrl: String(r.displayUrl || r.url || r.thumbUrl || ''),
         }))
-        .filter((item: { id: string; thumbUrl: string }) => item.id && item.thumbUrl)
-      setCoverCandidates(list)
+        .filter((item: AlbumCandidate) => item.id && item.thumbUrl);
+      setAlbumPhotoCandidates(list);
+      return list;
     } catch {
-      setCoverCandidates([])
+      setAlbumPhotoCandidates([]);
+      return [];
     } finally {
-      setCoverLoadingList(false)
+      setAlbumPhotosLoading(false);
     }
-  }
+  };
 
-  const handleSelectAlbumCover = async (photoId: string) => {
-    setAssetUploading('cover')
-    setSelectedCoverPhotoId(photoId)
-    setError(null)
+  const openAlbumAssetPicker = async (targetAsset: AlbumPickableAssetType) => {
+    if (albumPickerAsset === targetAsset) {
+      setAlbumPickerAsset(null);
+      return;
+    }
+    setAlbumPickerAsset(targetAsset);
+    setAlbumPickerSearch("");
+    if (targetAsset === 'banner') {
+      setBannerEnabled(true);
+      setBannerExpanded(true);
+    } else if (targetAsset === 'splash_poster') {
+      setPosterEnabled(true);
+      setPosterExpanded(true);
+    }
+    await loadAlbumCandidates();
+  };
+
+  const openRecropForExistingAsset = async (targetAsset: AlbumPickableAssetType) => {
+    const existing = projectAssets[targetAsset] as AssetValue | undefined;
+    if (!existing?.url) return;
+
+    const sourcePhotoId = existing.source_photo_id;
+    if (sourcePhotoId) {
+      const list = await loadAlbumCandidates();
+      const matched = list.find((item) => item.id === sourcePhotoId);
+      if (matched) {
+        setCropSession({
+          mode: 'recrop',
+          assetType: targetAsset,
+          photoId: matched.id,
+          imageSrc: matched.displayUrl || matched.thumbUrl,
+          fileName: matched.fileName,
+        });
+        return;
+      }
+    }
+
+    const preview = getAssetPreviewUrl(targetAsset, existing) || existing.url;
+    setCropSession({
+      mode: 'recrop',
+      assetType: targetAsset,
+      imageSrc: preview,
+      fileName: existing.file_name || ASSET_SPECS[targetAsset].label,
+    });
+  };
+
+  const handleConfirmCrop = async (crop: NormalizedCropRect) => {
+    if (!cropSession) return;
+    const session = cropSession;
+
+    if (session.mode === 'upload') {
+      setCropError(null);
+      const ok = await uploadAssetFile(session.assetType, session.file, crop);
+      if (ok) {
+        closeCropSession();
+        flashAssetSuccess(
+          session.assetType,
+          session.assetType === 'cover'
+            ? tr("Cover updated")
+            : session.assetType === 'banner'
+              ? tr("Banner updated")
+              : tr("Splash poster updated"),
+        );
+      }
+      return;
+    }
+
+    setAssetUploading(session.assetType);
+    setError(null);
+    setCropError(null);
     try {
+      const payload = session.photoId
+        ? { assetType: session.assetType, photoId: session.photoId, crop }
+        : { assetType: session.assetType, recropCurrent: true, crop };
+
       const res = await fetch(`/api/projects/${project.id}/assets`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assetType: 'cover', photoId }),
-      })
-      const body = await res.json().catch(() => null)
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => null);
       if (!res.ok || body?.success !== true) {
-        setError(body?.error ?? tr("Failed to set album photo as cover."))
-        return
+        const msg = body?.error ?? tr("Failed to set album photo.");
+        setError(msg);
+        setCropError(msg);
+        return;
       }
       setProjectAssets((prev) => ({
         ...prev,
-        cover: {
-          ...(prev?.cover || {}),
+        [session.assetType]: {
+          ...(prev?.[session.assetType] || {}),
           url: body.data.url,
           file_name: body.data.fileName,
           mime_type: body.data.mimeType || 'image/jpeg',
           file_size_bytes: body.data.size,
           version_token: body.data.versionToken,
+          ...(body.data.sourcePhotoId ? { source_photo_id: body.data.sourcePhotoId } : {}),
         },
-      }))
-      setCoverPickerOpen(false)
+      }));
+      if (session.assetType === 'banner') {
+        setBannerEnabled(true);
+        setBannerExpanded(true);
+      }
+      if (session.assetType === 'splash_poster') {
+        setPosterEnabled(true);
+        setPosterExpanded(true);
+      }
+      setAlbumPickerAsset(null);
+      closeCropSession();
+      flashAssetSuccess(
+        session.assetType,
+        session.assetType === 'cover'
+          ? tr("Cover updated from album")
+          : session.assetType === 'banner'
+            ? tr("Banner updated from album")
+            : tr("Splash poster updated from album"),
+      );
     } catch {
-      setError(tr("Failed to set album photo as cover."))
+      const msg = tr("Failed to set album photo.");
+      setError(msg);
+      setCropError(msg);
     } finally {
-      setAssetUploading(null)
-      setSelectedCoverPhotoId(null)
+      setAssetUploading(null);
     }
-  }
+  };
 
-  const filteredCoverCandidates = useMemo(() => {
-    const q = coverSearch.trim().toLowerCase()
-    if (!q) return coverCandidates
-    return coverCandidates.filter((item) => item.fileName.toLowerCase().includes(q) || item.id.toLowerCase().includes(q))
-  }, [coverCandidates, coverSearch])
+  const filteredAlbumCandidates = useMemo(() => {
+    const q = albumPickerSearch.trim().toLowerCase()
+    if (!q) return albumPhotoCandidates
+    return albumPhotoCandidates.filter((item) => item.fileName.toLowerCase().includes(q) || item.id.toLowerCase().includes(q))
+  }, [albumPhotoCandidates, albumPickerSearch])
+
+  const renderAlbumAssetPicker = (targetAsset: AlbumPickableAssetType) => {
+    if (albumPickerAsset !== targetAsset) return null
+    const isBusy = assetUploading === targetAsset
+    return (
+      <div className="mt-3 space-y-2.5 rounded-lg border border-gallery-line bg-gallery-paper p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-gallery-ink">{tr("Select a photo from this album")}</span>
+          <div className="flex items-center gap-2">
+            <input
+              type="search"
+              value={albumPickerSearch}
+              onChange={(e) => setAlbumPickerSearch(e.target.value)}
+              placeholder={tr("Search filename…")}
+              className="h-7 w-44 rounded-sm border border-gallery-line bg-gallery-surface px-2 text-xs text-gallery-ink focus:border-tech-blue focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => setAlbumPickerAsset(null)}
+              aria-label={tr("Close")}
+              className="grid size-7 cursor-pointer place-items-center rounded-sm text-gallery-stone hover:bg-gallery-paper-deep hover:text-gallery-ink"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+        {albumPhotosLoading ? (
+          <div className="flex items-center justify-center py-6 text-xs text-gallery-stone">
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            {tr("Loading photos…")}
+          </div>
+        ) : filteredAlbumCandidates.length === 0 ? (
+          <p className="py-5 text-center text-xs text-gallery-stone">{tr("No photos available in this album.")}</p>
+        ) : (
+          <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-5">
+            {filteredAlbumCandidates.slice(0, 120).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                disabled={isBusy}
+                onClick={() =>
+                  setCropSession({
+                    mode: 'album',
+                    assetType: targetAsset,
+                    photoId: item.id,
+                    imageSrc: item.displayUrl || item.thumbUrl,
+                    fileName: item.fileName,
+                  })
+                }
+                title={item.fileName}
+                className="group relative aspect-square cursor-pointer overflow-hidden rounded-sm border border-gallery-line bg-gallery-paper-deep transition-shadow hover:ring-2 hover:ring-tech-blue disabled:opacity-60"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={item.thumbUrl} alt={item.fileName} loading="lazy" className="h-full w-full object-cover transition-transform group-hover:scale-105" />
+                <span className="absolute inset-x-0 bottom-0 truncate bg-black/60 px-1 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                  {item.fileName}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
 
   const handleRunFtpIngest = async () => {
     setIngesting(true);
@@ -1114,31 +1335,37 @@ export default function ProjectEditDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px] sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-gallery-night/45 p-3 backdrop-blur-[2px] sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving && !assetUploading && !cleaningOrphans) onClose();
       }}
     >
-      <div className="sf-dialog-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl sm:max-h-[calc(100dvh-2.5rem)]">
-        <div className="flex items-center justify-between border-b border-border px-4 py-3.5 sm:px-6">
-          <div>
-            <h2 className="text-base font-semibold text-foreground">{tr(section==="appearance" ? "Gallery appearance" : "Edit Project")}</h2>
-            <p className="text-xs text-muted-foreground">{project.name}</p>
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="sf-dialog-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-gallery-line bg-gallery-surface text-gallery-ink shadow-float sm:max-h-[calc(100dvh-2.5rem)]"
+      >
+        <div className="flex items-center justify-between border-b border-gallery-line px-4 py-3.5 sm:px-6">
+          <div className="min-w-0">
+            <h2 className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">
+              {tr(section === "appearance" ? "Gallery appearance" : "Edit Project")}
+            </h2>
+            <p className="truncate text-xs text-gallery-stone">{project.name}</p>
           </div>
           <button
             type="button"
             aria-label={tr("Close")}
             onClick={onClose}
-            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <nav
             aria-label={tr("Project Settings")}
-            className="flex shrink-0 gap-1 overflow-x-auto border-b border-border bg-muted/25 p-2 md:w-52 md:flex-col md:overflow-y-auto md:border-r md:border-b-0 md:p-3"
+            className="flex shrink-0 gap-1 overflow-x-auto border-b border-gallery-line bg-gallery-paper p-2 md:w-52 md:flex-col md:overflow-y-auto md:border-r md:border-b-0 md:p-3"
           >
             {availableTabs.map((item) => {
               const Icon = item.icon;
@@ -1152,13 +1379,13 @@ export default function ProjectEditDialog({
                     if (item.id === "watermark") setWatermarkExpanded(true);
                   }}
                   aria-current={isActive ? "page" : undefined}
-                  className={`flex shrink-0 cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                  className={`flex min-h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-[13px] font-medium transition-colors ${
                     isActive
-                      ? "bg-card font-medium text-foreground shadow-sm ring-1 ring-border"
-                      : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                      ? "bg-tech-blue-soft text-tech-blue"
+                      : "text-gallery-stone hover:bg-gallery-paper-deep hover:text-gallery-ink"
                   }`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" />
+                  <Icon className="h-4 w-4 shrink-0" strokeWidth={1.6} aria-hidden="true" />
                   <span className="whitespace-nowrap">{item.label}</span>
                 </button>
               );
@@ -1339,71 +1566,42 @@ export default function ProjectEditDialog({
               alwaysVisible
               previewUrl={getAssetPreviewUrl('cover', projectAssets.cover)}
               extraActions={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={assetUploading === 'cover'}
-                  onClick={() => void openAlbumCoverPicker()}
-                >
-                  <Images className="mr-1.5 h-3.5 w-3.5" />
-                  {tr("Choose from album")}
-                </Button>
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={assetUploading === 'cover'}
+                    onClick={() => void openAlbumAssetPicker('cover')}
+                  >
+                    <Images className="mr-1.5 h-3.5 w-3.5" />
+                    {tr("Choose from album")}
+                  </Button>
+                  {projectAssets.cover?.url ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={assetUploading === 'cover'}
+                      onClick={() => void openRecropForExistingAsset('cover')}
+                    >
+                      <Crop className="mr-1.5 h-3.5 w-3.5" />
+                      {tr("Adjust framing")}
+                    </Button>
+                  ) : null}
+                </>
               }
             >
+              {assetSuccessNotice?.assetType === 'cover' ? (
+                <div role="status" className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {assetSuccessNotice.message}
+                </div>
+              ) : null}
               <p className="text-[11px] text-muted-foreground">
                 {tr("Uploaded files and chosen album photos are automatically compressed to 500 × 500 px.")}
               </p>
-              {coverPickerOpen && (
-                <div className="mt-3 space-y-2.5 rounded-lg border border-border bg-muted/30 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-foreground">{tr("Select a photo from this album")}</span>
-                    <input
-                      type="search"
-                      value={coverSearch}
-                      onChange={(e) => setCoverSearch(e.target.value)}
-                      placeholder={tr("Search filename…")}
-                      className="h-7 w-44 rounded-md border border-border bg-background px-2 text-xs text-foreground"
-                    />
-                  </div>
-                  {coverLoadingList ? (
-                    <div className="flex items-center justify-center py-6 text-xs text-muted-foreground">
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      {tr("Loading photos…")}
-                    </div>
-                  ) : filteredCoverCandidates.length === 0 ? (
-                    <p className="py-5 text-center text-xs text-muted-foreground">{tr("No photos available in this album.")}</p>
-                  ) : (
-                    <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-5">
-                      {filteredCoverCandidates.slice(0, 120).map((item) => {
-                        const isPicking = selectedCoverPhotoId === item.id && assetUploading === 'cover'
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            disabled={assetUploading === 'cover'}
-                            onClick={() => void handleSelectAlbumCover(item.id)}
-                            title={item.fileName}
-                            className="group relative aspect-square overflow-hidden rounded-md border border-border bg-muted hover:ring-2 hover:ring-primary disabled:opacity-60"
-                          >
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img src={item.thumbUrl} alt={item.fileName} loading="lazy" className="h-full w-full object-cover transition-transform group-hover:scale-105" />
-                            {isPicking ? (
-                              <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-white">
-                                <Loader2 className="h-4 w-4 animate-spin" />
-                              </span>
-                            ) : (
-                              <span className="absolute inset-x-0 bottom-0 truncate bg-black/60 px-1 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
-                                {item.fileName}
-                              </span>
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
+              {renderAlbumAssetPicker('cover')}
             </AssetSection>
 
             <AssetSection
@@ -1418,7 +1616,41 @@ export default function ProjectEditDialog({
               onDelete={handleDeleteAsset}
               uploading={assetUploading === 'banner'}
               previewUrl={getAssetPreviewUrl('banner', projectAssets.banner)}
-            />
+              extraActions={
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={assetUploading === 'banner'}
+                    onClick={() => void openAlbumAssetPicker('banner')}
+                  >
+                    <Images className="mr-1.5 h-3.5 w-3.5" />
+                    {tr("Choose from album")}
+                  </Button>
+                  {projectAssets.banner?.url ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={assetUploading === 'banner'}
+                      onClick={() => void openRecropForExistingAsset('banner')}
+                    >
+                      <Crop className="mr-1.5 h-3.5 w-3.5" />
+                      {tr("Adjust framing")}
+                    </Button>
+                  ) : null}
+                </>
+              }
+            >
+              {assetSuccessNotice?.assetType === 'banner' ? (
+                <div role="status" className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {assetSuccessNotice.message}
+                </div>
+              ) : null}
+              {renderAlbumAssetPicker('banner')}
+            </AssetSection>
 
             <AssetSection
               title={tr("Splash Poster")}
@@ -1432,7 +1664,39 @@ export default function ProjectEditDialog({
               onDelete={handleDeleteAsset}
               uploading={assetUploading === 'splash_poster'}
               previewUrl={getAssetPreviewUrl('splash_poster', projectAssets.splash_poster)}
+              extraActions={
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={assetUploading === 'splash_poster'}
+                    onClick={() => void openAlbumAssetPicker('splash_poster')}
+                  >
+                    <Images className="mr-1.5 h-3.5 w-3.5" />
+                    {tr("Choose from album")}
+                  </Button>
+                  {projectAssets.splash_poster?.url ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={assetUploading === 'splash_poster'}
+                      onClick={() => void openRecropForExistingAsset('splash_poster')}
+                    >
+                      <Crop className="mr-1.5 h-3.5 w-3.5" />
+                      {tr("Adjust framing")}
+                    </Button>
+                  ) : null}
+                </>
+              }
             >
+              {assetSuccessNotice?.assetType === 'splash_poster' ? (
+                <div role="status" className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {assetSuccessNotice.message}
+                </div>
+              ) : null}
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-foreground">{tr("Display Duration (seconds)")}</label>
                 <input
@@ -1443,6 +1707,7 @@ export default function ProjectEditDialog({
                   className="flex h-9 w-32 rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground"
                 />
               </div>
+              {renderAlbumAssetPicker('splash_poster')}
             </AssetSection>
 
             <AssetSection
@@ -1699,6 +1964,19 @@ export default function ProjectEditDialog({
             {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}{tr("Save Changes")}</Button>
         </div>
       </div>
+
+      {cropSession ? (
+        <AssetCropDialog
+          open
+          assetType={cropSession.assetType}
+          imageSrc={cropSession.mode === 'upload' ? cropSession.objectUrl : cropSession.imageSrc}
+          fileName={cropSession.fileName}
+          busy={assetUploading === cropSession.assetType}
+          error={cropError}
+          onCancel={closeCropSession}
+          onConfirm={(crop) => void handleConfirmCrop(crop)}
+        />
+      ) : null}
     </div>
   );
 }

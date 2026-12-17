@@ -477,12 +477,12 @@ const UploadPanelContent = ({delivery,
     <div className="flex h-full flex-col">
       <header className="flex items-center justify-between gap-3 border-b px-6 py-5">
         <div className="min-w-0"><h2 className="text-xl font-semibold">{tr("Upload photos")}</h2><p className="mt-1 truncate text-sm text-muted-foreground">{projectName}</p></div>
-        <button onClick={close} aria-label={tr(busy?"Minimize":"Close")} className="rounded-full p-2 hover:bg-muted"><X size={20}/></button>
+        <button onClick={close} aria-label={tr(busy?"Minimize":"Close")} className="grid size-8 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"><X size={18} aria-hidden="true"/></button>
       </header>
       <div className="flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
-        {delivery?<p className="rounded-lg bg-muted p-3 text-sm">{tr("Client selections")} · {delivery.client_name} · {delivery.items.length}</p>:<div className="flex rounded-lg bg-muted p-1">
+        {delivery?<p className="rounded-md bg-gallery-paper-deep p-3 text-sm tabular-nums">{tr("Client selections")} · {delivery.client_name} · {delivery.items.length}</p>:<div className="flex rounded-md bg-gallery-paper-deep p-1 ring-1 ring-gallery-line/70">
           {(["new","version"] as const).map(m=><button key={m} disabled={busy} aria-pressed={mode===m} onClick={()=>{setMode(m);setShowNewFolder(false)}}
-            className="flex-1 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-sm">{tr(m==="new"?"New photos":"Retouched versions")}</button>)}
+            className="flex-1 cursor-pointer rounded-sm px-2 py-2 text-[13px] font-medium text-gallery-stone transition-colors hover:text-gallery-ink aria-pressed:bg-gallery-surface aria-pressed:text-tech-blue aria-pressed:shadow-xs">{tr(m==="new"?"New photos":"Retouched versions")}</button>)}
         </div>}
         {mode==="new"?<section className="space-y-2">
           <div className="flex items-center justify-between gap-2">
@@ -502,8 +502,8 @@ const UploadPanelContent = ({delivery,
         <input ref={inputRef} type="file" multiple accept="image/*,.xmp,.dng,.cr2,.cr3,.nef,.arw,.raw" className="hidden" onChange={handleFileInput}/>
         <input ref={folderInput} type="file" multiple {...{webkitdirectory:""}} className="hidden" onChange={handleFileInput}/>
         {!busy && <div onDragOver={e=>{e.preventDefault();setIsDragging(true)}} onDragLeave={()=>setIsDragging(false)} onDrop={handleDrop}
-          className={`rounded-xl border border-dashed px-3 text-center ${files.length?"py-3":"py-8"} ${isDragging?"border-primary bg-blue-50":"border-slate-300 bg-slate-50"}`}>
-          {!files.length && <><Upload className="mx-auto mb-3 text-primary" size={27}/><p className="mb-4 text-sm font-medium">{tr("Drag & drop photos here")}</p></>}
+          className={`rounded-md border border-dashed px-3 text-center transition-colors ${files.length?"py-3.5":"py-9"} ${isDragging?"border-tech-blue bg-tech-blue-soft/65":"border-gallery-line bg-gallery-paper-deep/55"}`}>
+          {!files.length && <><div className="mx-auto mb-3 grid size-11 place-items-center rounded-md bg-tech-blue-soft text-tech-blue"><Upload size={20} strokeWidth={1.6} aria-hidden="true"/></div><p className="mb-4 text-sm font-medium text-gallery-ink">{tr("Drag & drop photos here")}</p></>}
           <div className="flex flex-wrap justify-center gap-2">
             <Button size="sm" onClick={async()=>mobilePicker?addFiles(await mobilePicker()):inputRef.current?.click()}>{tr(files.length?"Add photos":"Choose photos")}</Button>
             {!mobilePicker && <Button variant="outline" size="sm" onClick={()=>folderInput.current?.click()}>{tr("Choose folder")}</Button>}
@@ -571,10 +571,10 @@ const UploadPanelContent = ({delivery,
           </details>
         </section>}
         {mode==="new" && <fieldset className="space-y-2" disabled={busy}>
-          <legend className="mb-2 text-sm font-semibold">{tr("Publishing")}</legend>
-          {[false,true].map(value=><label key={String(value)} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${publish===value?"border-blue-500 bg-blue-50/50":""}`}>
-            <input type="radio" name="publish" checked={publish===value} onChange={()=>setPublish(value)} className="mt-1 accent-blue-600"/>
-            <span className="text-sm font-medium">{tr(value?"Publish immediately":"Publish manually")}<span className="mt-1 block text-xs font-normal text-muted-foreground">{tr(value?"Publish each new photo after processing. Album access rules still apply.":"Only your team can see these photos until you publish them.")}</span></span>
+          <legend className="mb-2 text-sm font-semibold text-gallery-ink">{tr("Publishing")}</legend>
+          {[false,true].map(value=><label key={String(value)} className={`flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors ${publish===value?"border-tech-blue bg-tech-blue-soft/55":"border-gallery-line bg-gallery-surface hover:bg-gallery-paper-deep/50"}`}>
+            <input type="radio" name="publish" checked={publish===value} onChange={()=>setPublish(value)} className="mt-1 accent-tech-blue"/>
+            <span className="text-sm font-medium text-gallery-ink">{tr(value?"Publish immediately":"Publish manually")}<span className="mt-1 block text-xs font-normal text-gallery-stone">{tr(value?"Publish each new photo after processing. Album access rules still apply.":"Only your team can see these photos until you publish them.")}</span></span>
           </label>)}
           <details className="pt-2 text-sm"><summary className="cursor-pointer">{tr("More settings")}</summary>
             <label className="mt-3 flex items-center justify-between gap-2">{tr("Display version")}

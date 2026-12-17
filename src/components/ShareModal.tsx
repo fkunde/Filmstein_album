@@ -6,6 +6,7 @@ import QRCode from "qrcode";
 import { X, Copy, ExternalLink, Check, Download, Loader2, MessageCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useToast } from "@/components/ui/ToastProvider";
 
 interface ShareModalProps {
   open: boolean;
@@ -44,6 +45,7 @@ export default function ShareModal({
   onSaved,
 }: ShareModalProps) {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [copied, setCopied] = useState(false);
   const [shareUrl, setShareUrl] = useState(`/share/${projectId}`);
   const [qrCodeUrl, setQrCodeUrl] = useState("");
@@ -75,12 +77,17 @@ export default function ShareModal({
     const originalHtmlOverflow = document.documentElement.style.overflow;
     document.body.style.overflow = "hidden";
     document.documentElement.style.overflow = "hidden";
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
 
     return () => {
       document.body.style.overflow = originalBodyOverflow;
       document.documentElement.style.overflow = originalHtmlOverflow;
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!open || !shareUrl) return;
@@ -174,7 +181,10 @@ export default function ShareModal({
     }
 
     await handleCopy();
-    alert(tr("Link copied. Open WeChat and paste it to forward the share card."));
+    toast({
+      variant: "info",
+      title: tr("Link copied. Open WeChat and paste it to forward the share card."),
+    });
   };
 
   const handleSaveShareCard = async () => {
@@ -204,6 +214,7 @@ export default function ShareModal({
       }
 
       onSaved?.(nextShareCard);
+      toast({ variant: "success", title: tr("Saved") });
     } catch {
       setSaveError("Could not save share card settings");
     } finally {
@@ -215,26 +226,34 @@ export default function ShareModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-gallery-night/45 p-4 backdrop-blur-[2px]"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[calc(100vh-2rem)] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="share-modal-title"
+        className="sf-dialog-in flex max-h-[calc(100dvh-2rem)] w-full max-w-xl flex-col overflow-hidden rounded-lg border border-gallery-line bg-gallery-surface text-gallery-ink shadow-float"
+      >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-border px-6 py-4">
-          <div>
-            <h2 className="text-base font-semibold text-foreground">{tr("Share Album")}</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground truncate max-w-[240px]">
+        <div className="flex shrink-0 items-center justify-between border-b border-gallery-line px-6 py-4">
+          <div className="min-w-0">
+            <h2 id="share-modal-title" className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">
+              {tr("Share Album")}
+            </h2>
+            <p className="mt-0.5 max-w-[280px] truncate text-xs text-gallery-stone">
               {projectName}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="text-muted-foreground hover:text-foreground transition-colors"
+            aria-label={tr("Close")}
+            className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 

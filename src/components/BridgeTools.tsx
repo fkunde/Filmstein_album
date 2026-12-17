@@ -3,6 +3,7 @@ import {useTranslator} from "@/i18n/client";
 import {colors,defaultNames,xmpSidecar,type EditReview} from "@/lib/bridge";
 import {colorLabelMap,type Photo} from "@/data/mockData";
 import {Star} from "lucide-react";
+import {useToast} from "@/components/ui/ToastProvider";
 
 export {reviewKey,type EditReview} from "@/lib/bridge";
 export function Stars({photo,edit}:{photo:Photo;edit:EditReview}){
@@ -17,13 +18,15 @@ export function Stars({photo,edit}:{photo:Photo;edit:EditReview}){
 }
 export function LabelNames({names,save}:{names:string[];save:(names:string[])=>void}){
   const tr=useTranslator();
-  return <details className="text-xs"><summary className="cursor-pointer">{tr("Color label names")}</summary>
+  const {toast}=useToast();
+  return <details className="text-xs"><summary className="cursor-pointer font-medium text-gallery-stone hover:text-gallery-ink">{tr("Color label names")}</summary>
     <form className="mt-2 space-y-2" key={names.join("|")} onSubmit={e=>{
       e.preventDefault();
       const form=new FormData(e.currentTarget);
       const values=colors.map(c=>String(form.get(c)).trim());
-      if(values.some(v=>!v)||new Set(values.map(v=>v.toLowerCase())).size!==5){alert(tr("Use five different label names."));return}
+      if(values.some(v=>!v)||new Set(values.map(v=>v.toLowerCase())).size!==5){toast({variant:"error",title:tr("Use five different label names.")});return}
       save(values);
+      toast({variant:"success",title:tr("Saved")});
     }}>
       {colors.map((c,i)=><label key={c} className="flex items-center gap-2"><span className={`size-3 rounded-full ${colorLabelMap[c].bg}`}/>
         <input aria-label={tr(colorLabelMap[c].label)} required name={c} defaultValue={names[i]} maxLength={50} className="min-w-0 flex-1 rounded border p-1.5"/></label>)}

@@ -4,6 +4,7 @@ import { useTranslator } from "@/i18n/client";
 import { useState, useRef, useEffect } from "react";
 import { X, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/ToastProvider";
 
 interface CreateProjectDialogProps {
   open: boolean;
@@ -11,8 +12,13 @@ interface CreateProjectDialogProps {
   onSuccess: () => void;
 }
 
-export default function CreateProjectDialog({ open, onClose, onSuccess }: CreateProjectDialogProps) {
+export default function CreateProjectDialog({
+  open,
+  onClose,
+  onSuccess,
+}: CreateProjectDialogProps) {
   const tr = useTranslator();
+  const { toast } = useToast();
   const [name, setName] = useState("");
   const [clientName, setClientName] = useState("");
   const [type, setType] = useState<"Wedding" | "Event" | "Campaign">("Campaign");
@@ -21,7 +27,6 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
 
   const nameRef = useRef<HTMLInputElement>(null);
 
-  // Auto-focus name field when dialog opens
   useEffect(() => {
     if (open) {
       setName("");
@@ -33,14 +38,13 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
     }
   }, [open]);
 
-  // Close on Escape
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !submitting) onClose();
     };
     if (open) document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [open, onClose]);
+  }, [open, submitting, onClose]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,6 +70,7 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
         return;
       }
 
+      toast({ variant: "success", title: tr("Project created") });
       onSuccess();
       onClose();
     } catch {
@@ -79,28 +84,44 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-gallery-night/45 p-4 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose();
+      }}
     >
-      <div className="w-full max-w-md rounded-xl border border-border bg-card shadow-xl">
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-6 py-4">
-          <h2 className="text-base font-semibold text-foreground">{tr("Create New Project")}</h2>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="create-project-title"
+        className="sf-dialog-in w-full max-w-md rounded-lg border border-gallery-line bg-gallery-surface shadow-float"
+      >
+        <div className="flex items-start justify-between border-b border-gallery-line px-6 py-4">
+          <div>
+            <h2
+              id="create-project-title"
+              className="text-lg font-semibold tracking-[-0.02em] text-gallery-ink"
+            >
+              {tr("Create New Project")}
+            </h2>
+            <p className="mt-0.5 text-xs text-gallery-stone">
+              {tr("Starts unpublished so you can upload and curate before sharing.")}
+            </p>
+          </div>
           <button
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+            aria-label={tr("Close")}
+            className="grid size-8 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink disabled:opacity-40"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        {/* Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {/* name */}
+        <form onSubmit={handleSubmit} className="space-y-4 p-6">
           <div className="space-y-1.5">
-            <label htmlFor="proj-name" className="text-sm font-medium text-foreground">{tr("Project Name")} <span className="text-destructive">*</span>
+            <label htmlFor="proj-name" className="text-sm font-medium text-gallery-ink">
+              {tr("Project Name")}
             </label>
             <input
               ref={nameRef}
@@ -111,19 +132,20 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
               placeholder={tr("e.g. Summer Campaign 2026")}
               required
               disabled={submitting}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              className="studio-field"
             />
           </div>
 
-          {/* type */}
           <div className="space-y-1.5">
-            <label htmlFor="proj-type" className="text-sm font-medium text-foreground">{tr("Type")}</label>
+            <label htmlFor="proj-type" className="text-sm font-medium text-gallery-ink">
+              {tr("Type")}
+            </label>
             <select
               id="proj-type"
               value={type}
               onChange={(e) => setType(e.target.value as "Wedding" | "Event" | "Campaign")}
               disabled={submitting}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              className="studio-field"
             >
               <option value="Campaign">{tr("Campaign")}</option>
               <option value="Wedding">{tr("Wedding")}</option>
@@ -131,9 +153,11 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
             </select>
           </div>
 
-          {/* clientName */}
           <div className="space-y-1.5">
-            <label htmlFor="proj-client" className="text-sm font-medium text-foreground">{tr("Client Name")}</label>
+            <label htmlFor="proj-client" className="flex items-center justify-between text-sm font-medium text-gallery-ink">
+              <span>{tr("Client Name")}</span>
+              <span className="text-xs font-normal text-gallery-stone">{tr("Optional")}</span>
+            </label>
             <input
               id="proj-client"
               type="text"
@@ -141,21 +165,29 @@ export default function CreateProjectDialog({ open, onClose, onSuccess }: Create
               onChange={(e) => setClientName(e.target.value)}
               placeholder={tr("e.g. Acme Co.")}
               disabled={submitting}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              className="studio-field"
             />
           </div>
 
-          {error && (
-            <p role="alert" className="text-sm text-destructive">{error}</p>
-          )}
+          {error ? (
+            <p
+              role="alert"
+              className="rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+            >
+              {error}
+            </p>
+          ) : null}
 
-          {/* Actions */}
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>{tr("Cancel")}</Button>
+            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+              {tr("Cancel")}
+            </Button>
             <Button type="submit" disabled={submitting || !name.trim()}>
               {submitting ? (
                 <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />{tr("Creating…")}</>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  {tr("Creating…")}
+                </>
               ) : (
                 tr("Create Project")
               )}

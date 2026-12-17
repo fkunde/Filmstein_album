@@ -55,25 +55,25 @@ export default function ConfirmDialog({
       }}
       aria-modal="true"
       aria-labelledby="sf-confirm-title"
-      className="sf-dialog-in fixed inset-0 m-auto w-[min(92vw,420px)] rounded-2xl border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
+      className="sf-dialog-in fixed inset-0 m-auto w-[min(92vw,440px)] rounded-lg border border-gallery-line bg-gallery-surface p-0 text-gallery-ink shadow-float backdrop:bg-gallery-night/45 backdrop:backdrop-blur-[2px]"
     >
       <div className="p-5 sm:p-6">
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-3.5">
           {destructive ? (
-            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-destructive/10 text-destructive">
               <AlertTriangle className="h-4 w-4" aria-hidden="true" />
             </div>
           ) : null}
           <div className="min-w-0 flex-1">
-            <h2 id="sf-confirm-title" className="text-base font-semibold leading-snug text-foreground">
+            <h2 id="sf-confirm-title" className="text-base font-semibold leading-snug tracking-[-0.015em] text-gallery-ink">
               {title}
             </h2>
             {description ? (
-              <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">{description}</p>
+              <p className="mt-1.5 text-sm leading-relaxed text-gallery-stone">{description}</p>
             ) : null}
           </div>
         </div>
-        <div className="mt-5 flex items-center justify-end gap-2">
+        <div className="mt-6 flex items-center justify-end gap-2">
           <Button
             ref={cancelBtnRef}
             type="button"

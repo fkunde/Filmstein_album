@@ -17,6 +17,27 @@ export default {
       },
     },
     extend: {
+      fontFamily: {
+        sans: [
+          "Inter",
+          "-apple-system",
+          "BlinkMacSystemFont",
+          '"Helvetica Neue"',
+          '"PingFang SC"',
+          '"Hiragino Sans GB"',
+          "Arial",
+          "sans-serif",
+        ],
+        mono: [
+          '"SFMono-Regular"',
+          "ui-monospace",
+          "SFMono-Regular",
+          "Menlo",
+          "Monaco",
+          "Consolas",
+          "monospace",
+        ],
+      },
       colors: {
         border: "hsl(var(--border))",
         input: "hsl(var(--input))",
@@ -65,11 +86,44 @@ export default {
           border: "hsl(var(--sidebar-border))",
           ring: "hsl(var(--sidebar-ring))",
         },
+        /* Snapflare Studio clean-engineering tokens (OKLCH channels for full Tailwind v3 /opacity support) */
+        gallery: {
+          paper: "oklch(var(--gallery-paper-ch) / <alpha-value>)",
+          "paper-deep": "oklch(var(--gallery-paper-deep-ch) / <alpha-value>)",
+          surface: "oklch(var(--gallery-surface-ch) / <alpha-value>)",
+          ink: "oklch(var(--gallery-ink-ch) / <alpha-value>)",
+          stone: "oklch(var(--gallery-stone-ch) / <alpha-value>)",
+          line: "oklch(var(--gallery-line-ch) / <alpha-value>)",
+          "dark-line": "var(--gallery-dark-line)",
+          night: "oklch(var(--gallery-night-ch) / <alpha-value>)",
+          charcoal: "oklch(var(--gallery-charcoal-ch) / <alpha-value>)",
+        },
+        "tech-blue": {
+          DEFAULT: "oklch(var(--tech-blue-ch) / <alpha-value>)",
+          glow: "oklch(var(--tech-blue-glow-ch) / <alpha-value>)",
+          soft: "oklch(var(--tech-blue-soft-ch) / <alpha-value>)",
+        },
+        "status-online": "oklch(var(--status-online-ch) / <alpha-value>)",
+        label: {
+          red: "oklch(var(--label-red-ch) / <alpha-value>)",
+          yellow: "oklch(var(--label-yellow-ch) / <alpha-value>)",
+          green: "oklch(var(--label-green-ch) / <alpha-value>)",
+          blue: "oklch(var(--label-blue-ch) / <alpha-value>)",
+          purple: "oklch(var(--label-purple-ch) / <alpha-value>)",
+        },
+      },
+      boxShadow: {
+        xs: "0 1px 2px 0 oklch(0.22 0.05 265 / 0.06)",
+        float: "var(--shadow-float)",
       },
       borderRadius: {
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
+      },
+      transitionTimingFunction: {
+        "studio-out": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "studio-drawer": "cubic-bezier(0.32, 0.72, 0, 1)",
       },
       keyframes: {
         "accordion-down": {

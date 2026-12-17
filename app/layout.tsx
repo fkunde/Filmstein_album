@@ -40,7 +40,7 @@ export default async function RootLayout({
         <LanguageProvider {...settings} messages={messages}>
         <ToastProvider>
         <div className="flex-1">{children}</div>
-        <footer className="border-t border-border bg-background/90 px-4 py-3 text-center text-xs text-muted-foreground backdrop-blur">
+        <footer className="border-t border-gallery-line bg-gallery-paper/90 px-4 py-3 text-center text-xs text-gallery-stone tabular-nums backdrop-blur">
           <LanguagePicker /> · Snapflare by filmstein.com · © 2026 · {SNAPFLARE_VERSION} · #{GIT_SHORT_HASH}
         </footer>
         </ToastProvider>
