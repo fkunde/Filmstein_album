@@ -5,20 +5,29 @@ import { mapRowToProject } from '@/lib/mapProject'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getAccessibleProjectIdsForAdmin } from '@/lib/auth/projectPermissions'
 
-function sumProjectStorageUsedBytes(fileRows: Array<{ file_size_bytes?: unknown }>) {
-  return fileRows.reduce((total, row) => total + (typeof row.file_size_bytes === 'number' ? row.file_size_bytes : 0), 0)
-}
+import {
+  addAlbumFiles,
+  buildOwnerUsage,
+  emptyAlbumUsage,
+  type AlbumUsageRow,
+} from '@/lib/albumUsage'
 
 const PROJECT_TYPES = new Set(['Wedding', 'Event', 'Campaign'])
 
-export async function GET() {
+export async function GET(req: Request) {
   const auth = await requireAdminApiAuth()
   if (auth instanceof Response) return auth
+
+  const includeUsage = new URL(req.url).searchParams.get('includeUsage') === '1'
 
   try {
     const accessibleProjectIds = await getAccessibleProjectIdsForAdmin(auth)
     if (Array.isArray(accessibleProjectIds) && accessibleProjectIds.length === 0) {
-      return Response.json({ success: true, data: [] })
+      return Response.json({
+        success: true,
+        data: [],
+        ...(includeUsage ? { usage: buildOwnerUsage(auth.id, []) } : {}),
+      }, includeUsage ? { headers: { 'Cache-Control': 'private, no-store' } } : undefined)
     }
 
     let projectsQuery = supabase
@@ -77,17 +86,24 @@ export async function GET() {
       }))
     }
 
+    const albumUsage: AlbumUsageRow[] = []
     const projectsWithStats = await Promise.all((data ?? []).map(async (row) => {
       const projectId = String(row.id ?? '')
 
       let photoCount = 0
       let publishedCount = 0
-      let storageBytes = 0
+      const usage = emptyAlbumUsage()
+      const isOwner = row.created_by_admin_user_id === auth.id
+      const usageForThisProject = includeUsage && isOwner
+      // Only ask for branch names on an explicit usage request, with no second query.
+      const photoCols = usageForThisProject
+        ? 'global_photo_id,is_published,updated_at,files:photo_files!photo_id(file_size_bytes,branch_type)'
+        : 'global_photo_id,is_published,updated_at,files:photo_files!photo_id(file_size_bytes)'
       let lastEdited = Date.parse(row.visual_settings?.last_edited_at ?? '') || 0
       const pageSize = 500
       while (true) {
         const { data: photos, error } = await supabase.from('photos')
-          .select('global_photo_id,is_published,updated_at,files:photo_files!photo_id(file_size_bytes)')
+          .select(photoCols)
           .is("metadata->>bin_id",null)
           .eq('project_id', projectId)
           .order('global_photo_id')
@@ -97,18 +113,22 @@ export async function GET() {
           photoCount++
           if (photo.is_published) publishedCount++
           lastEdited = Math.max(lastEdited, Date.parse(photo.updated_at) || 0)
-          storageBytes += sumProjectStorageUsedBytes(photo.files ?? [])
+          addAlbumFiles(usage, photo.files ?? [])
         }
         if (photos.length < pageSize) break
       }
 
-      const isOwner = typeof row.created_by_admin_user_id === 'string' && row.created_by_admin_user_id === auth.id
+      if (usageForThisProject) albumUsage.push({
+        albumId: projectId,
+        creatorId: row.created_by_admin_user_id,
+        ...usage,
+      })
       return mapRowToProject({
         ...(row as Record<string, unknown>),
         photo_count: photoCount,
         published_count: publishedCount,
         last_edited: lastEdited,
-        storage_used_bytes: storageBytes,
+        storage_used_bytes: usage.estimatedStoredBytes,
         permissions: {
           canDelete: auth.role === 'super_admin' || isOwner,
           canManageAssignments: auth.role === 'super_admin' || isOwner,
@@ -120,7 +140,8 @@ export async function GET() {
     return Response.json({
       success: true,
       data: projectsWithStats,
-    })
+      ...(includeUsage ? { usage: buildOwnerUsage(auth.id, albumUsage) } : {}),
+    }, includeUsage ? { headers: { 'Cache-Control': 'private, no-store' } } : undefined)
   } catch (error) {
     return Response.json({ success: false, error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })
   }
