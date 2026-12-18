@@ -13,6 +13,10 @@ import {
 } from '@/lib/projectCover'
 import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 import { resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
+import {
+  asAssetMap, mergeSplashPosterDuration, modifyProjectAssets, parseSplashPosterDuration, ProjectAssetMutationError,
+} from '@/lib/projectAssetMutation'
+
 
 const ALBUM_PICKABLE_ASSET_TYPES = new Set<AlbumPickableAssetType>(['cover', 'banner', 'splash_poster'])
 
@@ -71,6 +75,57 @@ async function readPhotoFileBuffer(fileRow: PhotoFileRow): Promise<Buffer> {
   throw new Error('Unable to read album photo source')
 }
 
+async function updateProjectAssets(
+  projectId: string,
+  change: (previous: Record<string, unknown>) => Record<string, unknown>,
+  additional: Record<string, unknown> = {},
+) {
+  await modifyProjectAssets(
+    async () => {
+      const { data, error } = await supabase.from('projects')
+        .select('project_assets').eq('id', projectId).maybeSingle()
+      if (error) throw new Error(error.message)
+      return data
+    },
+    async (previous, next) => {
+      const update = supabase.from('projects')
+        .update({ ...additional, project_assets: next }).eq('id', projectId)
+      // PostgreSQL compares JSONB structurally; encode rather than interpolating into raw SQL.
+      const guarded = previous === null
+        ? update.is('project_assets', null)
+        : update.eq('project_assets', JSON.stringify(previous))
+      const { data, error } = await guarded.select('id').maybeSingle()
+      if (error) throw new Error(error.message)
+      return data !== null
+    },
+    change,
+  )
+  invalidateProjectReadCaches(projectId)
+}
+
+export async function PATCH(req: Request, context: RouteContext) {
+  const auth = await requireAdminApiAuth()
+  if (auth instanceof Response) return auth
+  try {
+    const { id } = await context.params
+    const permission = await getProjectPermissionContext(auth, id)
+    if (!permission.exists) {
+      return Response.json({ success: false, error: 'Project not found' }, { status: 404 })
+    }
+    if (!permission.canManageProject) {
+      return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
+    }
+    const durationSeconds = parseSplashPosterDuration(await req.json().catch(() => null))
+    await updateProjectAssets(id, previous => mergeSplashPosterDuration(previous, durationSeconds))
+    return Response.json({ success: true, data: { assetType: 'splash_poster', durationSeconds } })
+  } catch (error) {
+    if (error instanceof ProjectAssetMutationError) {
+      return Response.json({ success: false, error: error.message }, { status: error.status })
+    }
+    return Response.json({ success: false, error: 'Unable to update poster duration' }, { status: 500 })
+  }
+}
+
 async function saveProjectAssetRecord(params: {
   projectId: string
   assetType: string
@@ -91,56 +146,23 @@ async function saveProjectAssetRecord(params: {
   const base = (process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/, '')
   const url = `${base}/${key}`
 
-  const { data: projectRow, error: projectError } = await supabase
-    .from('projects')
-    .select('project_assets')
-    .eq('id', params.projectId)
-    .maybeSingle()
-
-  if (projectError) throw new Error(projectError.message)
-
-  const projectAssets = typeof projectRow?.project_assets === 'object' && projectRow.project_assets !== null
-    ? projectRow.project_assets as Record<string, unknown>
-    : {}
-
-  const previousAsset = typeof projectAssets[params.assetType] === 'object' && projectAssets[params.assetType] !== null
-    ? projectAssets[params.assetType] as Record<string, unknown>
-    : {}
-
   const versionToken = new Date().toISOString()
-
-  const nextAsset: Record<string, unknown> = {
-    ...previousAsset,
-    url,
-    file_name: params.fileName,
-    mime_type: params.contentType || null,
-    file_size_bytes: params.buffer.length,
-    version_token: versionToken,
-  }
-  if (params.sourcePhotoId) {
-    nextAsset.source_photo_id = params.sourcePhotoId
-  } else {
-    delete nextAsset.source_photo_id
-  }
-
-  const nextProjectAssets = {
-    ...projectAssets,
-    [params.assetType]: nextAsset,
-  }
-
-  const updates: Record<string, unknown> = { project_assets: nextProjectAssets }
-  if (params.assetType === 'cover') {
-    updates.cover_url = url
-  }
-
-  const { error: updateError } = await supabase
-    .from('projects')
-    .update(updates)
-    .eq('id', params.projectId)
-
-  if (updateError) throw new Error(updateError.message)
-
-  invalidateProjectReadCaches(params.projectId)
+  await updateProjectAssets(params.projectId, projectAssets => {
+    const nextAsset: Record<string, unknown> = {
+      ...asAssetMap(projectAssets[params.assetType]),
+      url,
+      file_name: params.fileName,
+      mime_type: params.contentType || null,
+      file_size_bytes: params.buffer.length,
+      version_token: versionToken,
+    }
+    if (params.sourcePhotoId) {
+      nextAsset.source_photo_id = params.sourcePhotoId
+    } else {
+      delete nextAsset.source_photo_id
+    }
+    return { ...projectAssets, [params.assetType]: nextAsset }
+  }, params.assetType === 'cover' ? { cover_url: url } : {})
 
   return {
     assetType: params.assetType,
@@ -339,6 +361,9 @@ export async function POST(req: Request, context: RouteContext) {
 
     return Response.json({ success: true, data })
   } catch (error) {
+    if (error instanceof ProjectAssetMutationError) {
+      return Response.json({ success: false, error: error.message }, { status: error.status })
+    }
     return Response.json({ success: false, error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })
   }
 }
