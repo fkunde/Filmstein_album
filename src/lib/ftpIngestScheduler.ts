@@ -4,7 +4,8 @@ import { runProjectFtpIngest } from '@/lib/ftpIngest'
 const SCHEDULER_TICK_MS = 5_000
 const SCHEDULER_IDLE_MAX_MS = 60_000
 const projectLastRunAt = new Map<string, number>()
-let schedulerStarted = false
+// Instrumentation and the admin route can load separate bundles in one process.
+const runtime = globalThis as typeof globalThis & { snapflareFtpStarted?: boolean }
 let timer: NodeJS.Timeout | null = null
 let syncRoundRunning = false
 let consecutiveIdleRounds = 0
@@ -13,6 +14,7 @@ async function runFtpIngestSyncForEnabledProjectsOnce(origin: string): Promise<n
   const { data: projects, error } = await supabase
     .from('projects')
     .select('id, ftp_ingest')
+    .eq('ftp_ingest->>enabled', 'true')
 
   if (error) {
     console.error('[ftp-ingest:auto] failed to load projects:', error.message)
@@ -48,6 +50,8 @@ async function runFtpIngestSyncForEnabledProjectsOnce(origin: string): Promise<n
         .from('projects')
         .update({ ftp_ingest: { ...ftpIngest, last_sync_at: syncedAt, auto_sync_interval_seconds: intervalSeconds } })
         .eq('id', project.id)
+        // Do not undo a disable or configuration edit while an import was running.
+        .eq('ftp_ingest', JSON.stringify(ftpIngest))
       projectLastRunAt.set(project.id, new Date(syncedAt).getTime())
 
       console.log(`[ftp-ingest:auto] project=${project.id} interval=${intervalSeconds}s found=${summary.foundJobs} imported=${summary.importedSuccess} failed=${summary.failedCount} confirmFailed=${summary.confirmFailedCount}`)
@@ -81,8 +85,8 @@ function scheduleNextFtpIngestRound(origin: string) {
 }
 
 export function ensureFtpIngestAutoSync(origin: string) {
-  if (schedulerStarted) return
-  schedulerStarted = true
+  if (runtime.snapflareFtpStarted) return
+  runtime.snapflareFtpStarted = true
 
   syncRoundRunning = true
   void runFtpIngestSyncForEnabledProjectsOnce(origin)

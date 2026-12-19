@@ -7,5 +7,10 @@ export async function register() {
     startBlink();
     const { startPhotoQueue } = await import("./src/lib/automaticRetouch");
     startPhotoQueue();
+    if (process.env.NODE_ENV === "production" && process.env.FTP_INGEST_INTERNAL_TOKEN && !process.env.VERCEL) {
+      const { ensureFtpIngestAutoSync } = await import("./src/lib/ftpIngestScheduler");
+      const port = process.env.PORT || process.env.NEXT_PORT || "3000";
+      ensureFtpIngestAutoSync(`http://127.0.0.1:${port}`);
+    }
   }
 }
