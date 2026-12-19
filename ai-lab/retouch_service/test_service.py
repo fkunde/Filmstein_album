@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from retouch_service.pipeline import RetouchEngineAdapter
 from retouch_service.server import create_server
@@ -59,6 +59,8 @@ def main() -> None:
             method="POST",
             body={
                 "image_base64": b64_wood,
+                "max_edge": 0,
+                "jpeg_quality": 95,
                 "brand_preset": "dji",
                 "preset": "clean_tech_cool",
                 "return_mode": "json_b64",
@@ -71,7 +73,8 @@ def main() -> None:
         assert "screen_moire_meta" in res
         out_bytes = base64.b64decode(res["image_base64"])
         with Image.open(io.BytesIO(out_bytes)) as im:
-            assert max(im.size) == 1920, im.size
+            with Image.open(wood_path) as source:
+                assert im.size == ImageOps.exif_transpose(source).size, im.size
         print(
             f"PASS 2/5: POST /v1/retouch (JSON + CRX_7490 wood-door guard) -> "
             f"route={res['params']['scene_route']['route']}, T={res['params']['global']['temperature_shift']}, "

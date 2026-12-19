@@ -1,5 +1,7 @@
 "use client";
 
+import PublishStrategyField from "./PublishStrategyField"
+import {publishStrategy, type PublishStrategy} from "@/lib/publishStrategy"
 import { useEffect, useEffectEvent, useState } from "react";
 import { useTranslator } from "@/i18n/client";
 import type { Project } from "@/data/mockData";
@@ -11,11 +13,11 @@ export default function LivePanel({
   refresh,
 }: {
   project: Project;
-  sync: (auto: boolean) => void;
+  sync: (strategy: PublishStrategy) => void;
   refresh: () => void;
 }) {
   const tr = useTranslator();
-  const auto = !!project.visual_settings?.auto_publish;
+  const strategy = publishStrategy(project.visual_settings);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [offline, setOffline] = useState(false);
@@ -65,17 +67,17 @@ export default function LivePanel({
     };
   }, [project.id]);
 
-  async function change(enabled: boolean) {
+  async function change(value: PublishStrategy) {
     setBusy(true);
     setError(false);
     try {
       const res = await fetch("/api/projects/" + project.id, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ visual_settings: { auto_publish: enabled } }),
+        body: JSON.stringify({ visual_settings: { auto_publish: value !== "manual", publish_strategy: value } }),
       });
       if (!res.ok) throw Error();
-      sync(enabled);
+      sync(value);
     } catch {
       setError(true);
     } finally {
@@ -85,25 +87,7 @@ export default function LivePanel({
 
   return (
     <div className="space-y-1.5">
-      <label className="flex min-h-10 w-full cursor-pointer items-center justify-between gap-2.5 rounded-sm border border-gallery-line bg-gallery-surface px-3 text-[13px] font-medium text-gallery-ink transition-colors hover:border-gallery-ink/20">
-        <span className="flex min-w-0 items-center gap-2">
-          <span
-            className={`size-1.5 shrink-0 rounded-full transition-colors ${
-              auto ? "bg-status-online" : "bg-gallery-line"
-            }`}
-            aria-hidden="true"
-          />
-          <span className="truncate">{tr("Auto-publish")}</span>
-        </span>
-        <input
-          type="checkbox"
-          className="sf-switch"
-          role="switch"
-          checked={auto}
-          disabled={busy}
-          onChange={(e) => void change(e.target.checked)}
-        />
-      </label>
+      <PublishStrategyField value={strategy} onChange={change} disabled={busy} />
       {(error || offline) ? (
         <p role="alert" className="px-1 text-xs leading-5 text-destructive">
           {tr(

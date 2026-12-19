@@ -202,11 +202,14 @@ export function getLeasedPhotoKeys(now = Date.now()): Set<string> {
 
 export function createWorkerLease(jobs: PhotoJob[], workerName: string, now = Date.now()): ActiveLease {
   pruneExpiredLeases(now)
+  // Full-resolution batches are rendered serially. Stay within the staged upload URL lifetime.
+  const retouchCount = jobs.filter(job => job.retouch).length
+  const ttl = Math.max(LEASE_TTL_MS, Math.min(600_000, retouchCount * 40_000))
   const lease: ActiveLease = {
     leaseId: crypto.randomUUID(),
     jobs,
     claimedAt: now,
-    expiresAt: now + LEASE_TTL_MS,
+    expiresAt: now + ttl,
     workerName,
   }
   getLeasesMap().set(lease.leaseId, lease)

@@ -13,6 +13,7 @@ export type PhotoTarget = {
 type Actions = { cull: boolean; retouch: boolean }
 export type PhotoJob = PhotoTarget & Actions & {
   projectId: string
+  publishAfter?: import('./publishStrategy.ts').PublishStrategy
   runId?: string
   queuedAt: number
   retryAt: number

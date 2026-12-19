@@ -3,7 +3,7 @@
 Spins up a lightweight mock Snapflare server on localhost, verifies:
   1. Authenticated download via `/api/retouch-worker/file`
   2. Local burst culling + V5.1.2 retouch via `process_claimed_job`
-  3. Valid 1920px JPEG base64 + explainable params + QC pass returned
+  3. Valid full-resolution JPEG base64 + explainable params + QC pass returned
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from retouch_service.pipeline import RetouchEngineAdapter
 from retouch_service.worker import process_claimed_job
@@ -111,7 +111,8 @@ def main() -> None:
         assert payload["qc"]["passed"] is True
         jpg = base64.b64decode(payload["image_base64"])
         with Image.open(io.BytesIO(jpg)) as im:
-            assert 1600 <= max(im.size) <= 1920, im.size
+            with Image.open(io.BytesIO(sample_bytes)) as source:
+                assert im.size == ImageOps.exif_transpose(source).size, im.size
 
         print(
             f"PASS PULL WORKER E2E: 2 burst frames -> 1 winner retouched "

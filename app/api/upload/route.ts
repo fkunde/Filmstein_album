@@ -1,6 +1,6 @@
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
-import {canPublish} from "@/lib/liveGallery"
+import {publishStrategy} from "@/lib/publishStrategy"
 import {embeddedXmp,markFields,markMeta} from "@/lib/bridge"
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
@@ -842,7 +842,7 @@ export async function POST(req: Request) {
       Object.assign(photoUpdates,markFields(bridge),{metadata:markMeta(bridge)});
       const {data: settings} = await supabase.from('projects').select('visual_settings').eq('id',targetProjectId).maybeSingle();
       uploadSettings = settings?.visual_settings
-      if (canPublish(settings?.visual_settings)) photoUpdates.is_published = true;
+      if (publishStrategy(uploadSettings) === "immediate") photoUpdates.is_published = true;
     }
     if (createdFileIds.original) {
       photoUpdates.original_file_id = createdFileIds.original;
@@ -871,6 +871,7 @@ export async function POST(req: Request) {
         folderId: effectiveFolderId,
         originalId: createdFileIds.original,
         displayId: createdFileIds.display,
+        publishAfter: publishStrategy(uploadSettings),
       }, uploadSettings).catch(error => {
         console.error('[photo queue] enqueue failed', error)
         warnings.push('Could not queue automatic processing')

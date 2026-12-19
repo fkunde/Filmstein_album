@@ -83,6 +83,7 @@ export interface Project {
   };
   visual_settings?: {
     auto_publish?: boolean;
+    publish_strategy?: import('../lib/publishStrategy').PublishStrategy;
     watermark?: {
       enabled?: boolean;
       position?: string;
@@ -135,7 +136,9 @@ export interface AdminUserIdentity {
   role: "super_admin" | "admin";
 }
 
+export type PhotoSize = { width?: number; height?: number; bytes?: number }
 export interface Photo {
+  sizes?: { display: PhotoSize; full: PhotoSize; source: PhotoSize };
   revision?: string;
   projectId?: string;
   submissionCount?:number;
@@ -185,6 +188,7 @@ export interface Photo {
   processingState?: "uploading" | "uploaded" | "processing" | "failed";
   processingMessage?: string;
   uploadSessionId?: string;
+  aiPending?: boolean;
   aiRetouch?: PhotoAiRetouchMeta;
   aiCull?: PhotoAiCullMeta;
 }

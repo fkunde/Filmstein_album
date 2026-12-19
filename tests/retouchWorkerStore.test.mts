@@ -81,6 +81,12 @@ test('pull worker heartbeat tracks online window and leases exclude claimed jobs
     const secondClaim = await queue.claimBatch(getLeasedPhotoKeys(t0 + 1000), t0 + 1000)
     assert.equal(secondClaim.length, 0)
 
+    const largeBatch = Array.from({ length: 14 }, (_, i) => ({ ...firstClaim[0], photoId: 'large-' + i }))
+    const largeLease = createWorkerLease(largeBatch, 'Yuki-M4-Max', t0)
+    assert.ok(largeLease.expiresAt > t0 + 240_000)
+    assert.ok(largeLease.expiresAt <= t0 + 600_000)
+    releaseWorkerLease(largeLease.leaseId)
+
     // Once acknowledged and lease released, queue is empty
     await queue.acknowledgeBatch(firstClaim, { done: new Set(['photo-1']) }, t0 + 2000)
     releaseWorkerLease(lease.leaseId)

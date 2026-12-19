@@ -1,5 +1,6 @@
 "use client";
 
+import PhotoDownloads from "./PhotoDownloads";
 import { Stars, type EditReview } from "./BridgeTools";
 import { useTranslator } from "@/i18n/client";
 import { useEffect, useRef, useState } from "react";
@@ -87,7 +88,7 @@ const PhotoCard = ({
     const url = clientDownloadMode
       ? `/api/photos/${photo.id}/client-render?mode=${
           variantName === "client-display" ? "preview" : "download"
-        }&disposition=attachment`
+        }&disposition=attachment&v=${encodeURIComponent(photo.revision || String(photo.latestVersionNo ?? 1))}`
       : `/api/photos/${photo.id}/download?variant=${variantName}`;
     const check = await fetch(url, { method: "HEAD" });
     if (!check.ok) {
@@ -106,9 +107,7 @@ const PhotoCard = ({
   };
 
   const aiCullBadge = getAiCullBadge(photo.aiCull);
-  const hasRetouchedOriginal = Boolean(
-    photo.retouchedOriginalUrl && photo.retouchedOriginalUrl !== photo.originalUrl,
-  );
+
 
   const imageSrc = (
     (photo as Photo & { thumbUrl?: string; displayUrl?: string }).thumbUrl ||
@@ -337,14 +336,15 @@ const PhotoCard = ({
         </div>
 
         {/* Bottom-right AI badges */}
-        {!clientDownloadMode && (photo.aiRetouch || aiCullBadge) ? (
+        {!clientDownloadMode && (photo.aiPending || photo.aiRetouch || aiCullBadge) ? (
           <div className="pointer-events-none absolute right-2 bottom-2 z-20 flex flex-wrap justify-end gap-1">
-            {photo.aiRetouch ? (
-              <span className="rounded-sm bg-tech-blue/90 px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
-                {tr("AI Retouched")}
+            {photo.aiPending ? <span className="rounded-sm bg-gallery-night/80 px-1.5 py-0.5 text-[10px] text-white">{tr("AI processing")}</span> : photo.aiRetouch ? (
+              <span className={cn("rounded-sm px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm",
+                photo.aiRetouch.qcPassed === false ? "bg-amber-800" : "bg-tech-blue/90")}>
+                {tr(photo.aiRetouch.qcPassed === false ? "Review AI edit" : "AI Retouched")}
               </span>
             ) : null}
-            {aiCullBadge ? (
+            {!photo.aiPending && aiCullBadge ? (
               <span
                 className={`rounded-sm px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${getAiCullBadgeClass(
                   aiCullBadge.tone,
@@ -434,7 +434,7 @@ const PhotoCard = ({
                 {photo.fileName}
               </p>
             ) : null}
-            {(!review || isEdited || isPendingVisual) ? (
+            {(isPendingVisual || (!photo.aiRetouch && (!review || isEdited))) ? (
               <span
                 className={cn(
                   "inline-flex shrink-0 items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold",
@@ -459,7 +459,7 @@ const PhotoCard = ({
           </div>
 
           {editReview ? (
-            <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1">
+            <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1 opacity-70 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
               <Stars photo={photo} edit={editReview} />
               {!!photo.submissionCount && (
                 <span
@@ -513,68 +513,8 @@ const PhotoCard = ({
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
                 {showDownloadMenu ? (
-                  <div className="sf-dialog-in absolute right-0 top-8 z-50 min-w-44 rounded-md border border-gallery-line bg-gallery-surface p-1 text-gallery-ink shadow-float">
-                    {clientDownloadMode ? (
-                      <>
-                        <button
-                          type="button"
-                          className="block w-full cursor-pointer rounded-sm px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-gallery-paper-deep"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openDownload("client-display");
-                          }}
-                        >
-                          {tr("Download Preview")}
-                        </button>
-                        <button
-                          type="button"
-                          className="block w-full cursor-pointer rounded-sm px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-gallery-paper-deep"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openDownload("client-original");
-                          }}
-                        >
-                          {tr("Download Original")}
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="block w-full cursor-pointer rounded-sm px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-gallery-paper-deep"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openDownload("current");
-                          }}
-                        >
-                          {photo.aiRetouch
-                            ? tr("Download AI Retouched")
-                            : tr("Download Current Version")}
-                        </button>
-                        {hasRetouchedOriginal ? (
-                          <button
-                            type="button"
-                            className="block w-full cursor-pointer rounded-sm px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-gallery-paper-deep"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void openDownload("retouched-original");
-                            }}
-                          >
-                            {tr("Download Retouched Original")}
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="block w-full cursor-pointer rounded-sm px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-gallery-paper-deep"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openDownload("original");
-                          }}
-                        >
-                          {tr("Download Initial Original")}
-                        </button>
-                      </>
-                    )}
+                  <div className="sf-dialog-in absolute right-0 top-8 z-50 w-44 rounded-md border border-gallery-line bg-gallery-surface p-1 text-gallery-ink shadow-float">
+                    <PhotoDownloads photo={photo} client={clientDownloadMode} download={openDownload} />
                   </div>
                 ) : null}
               </div>

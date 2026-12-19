@@ -94,7 +94,10 @@ export function buildAlbumsFromPhotos(
   const sortAlbums = (albums: Album[]) => {
     albums.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     albums.forEach((album) => {
-      if (album.children?.length) sortAlbums(album.children);
+      if (album.children?.length) {
+        sortAlbums(album.children);
+        album.photoCount += album.children.reduce((sum, child) => sum + child.photoCount, 0);
+      }
       else delete album.children;
     });
   };

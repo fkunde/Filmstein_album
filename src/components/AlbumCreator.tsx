@@ -25,11 +25,12 @@ export function albumPath(folder:AlbumOption, folders:AlbumOption[]){
   return names.join(" / ");
 }
 
-export default function AlbumCreator({projectId,type,folders,parentId,onCreated,onCancel}:{
-  projectId:string; type:ProjectType; folders:AlbumOption[]; parentId?:string;
+export default function AlbumCreator({projectId,type,folders,parentId,onCreated,onCancel,sheet=false}:{
+  sheet?:boolean; projectId:string; type:ProjectType; folders:AlbumOption[]; parentId?:string;
   onCreated:(album:AlbumOption)=>void; onCancel:()=>void;
 }){
   const tr=useTranslator();
+  const [more,setMore]=useState(false);
   const [name,setName]=useState("");
   const [saving,setSaving]=useState(false);
   const [failed,setFailed]=useState(false);
@@ -38,7 +39,7 @@ export default function AlbumCreator({projectId,type,folders,parentId,onCreated,
   const taken=(value:string)=>siblings.some(f=>f.name.trim().toLowerCase()===value.trim().toLowerCase());
   const choices=suggestions[type].map(tr).filter(s=>!taken(s));
   const duplicate=taken(name);
-  return <form className="space-y-3 rounded-xl border bg-card p-3 text-sm" onSubmit={async e=>{
+  const form = <form className="space-y-3 rounded-xl border bg-card p-3 text-sm" onSubmit={async e=>{
     e.preventDefault();
     if(saving||duplicate||!name.trim()) return;
     setSaving(true);
@@ -50,21 +51,29 @@ export default function AlbumCreator({projectId,type,folders,parentId,onCreated,
       onCreated(result.data);
     } catch {setFailed(true);setSaving(false)}
   }}>
-    <div className="font-semibold">{tr("New album")}</div>
-    {parent && <p className="break-words text-xs text-muted-foreground">{tr("Parent album")} · {albumPath(parent,folders)}</p>}
-    <input autoFocus aria-label={tr("Album name")} disabled={saving} value={name} onChange={e=>setName(e.target.value)}
+    <div className="font-semibold">{tr(parent ? "New subgroup" : "New group")}</div>
+    {parent && <p className="break-words text-xs text-muted-foreground">{tr("Parent group")} · {albumPath(parent,folders)}</p>}
+    <input autoFocus aria-label={tr("Group name")} disabled={saving} value={name} onChange={e=>setName(e.target.value)}
       onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();onCancel()}}}
-      placeholder={tr("Album name")} className="h-10 w-full rounded-lg border bg-background px-3"/>
+      placeholder={tr("Group name")} className="h-10 w-full rounded-lg border bg-background px-3 text-base sm:text-sm"/>
     {choices.length>0 && <div>
       <p className="mb-2 text-xs text-muted-foreground">{tr(type)} · {tr("Suggested names")}</p>
-      <div className="flex flex-wrap gap-1.5">{choices.map(label=>
+      <div className="flex flex-wrap gap-1.5">{(more ? choices : choices.slice(0,6)).map(label=>
         <button key={label} type="button" disabled={saving} aria-pressed={name===label} onClick={()=>setName(label)}
-          className="rounded-full border px-2.5 py-1 text-xs hover:bg-muted aria-pressed:border-primary aria-pressed:text-primary">{label}</button>)}</div>
+          className="rounded-full border px-2.5 py-1 text-xs hover:bg-muted aria-pressed:border-primary aria-pressed:text-primary">{label}</button>)}
+        {choices.length>6 && <button type="button" className="px-2 text-xs text-tech-blue" onClick={()=>setMore(!more)}>{tr(more ? "Show less" : "Show more")}</button>}
+      </div>
     </div>}
     {(duplicate||failed) && <p role="alert" className="text-xs text-destructive">{tr(duplicate?"That album already exists.":"Could not create album. Please try again.")}</p>}
-    <div className="flex flex-wrap justify-end gap-2">
+    <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 bg-card py-2">
       <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={onCancel}>{tr("Cancel")}</Button>
       <Button type="submit" size="sm" disabled={saving||duplicate||!name.trim()}>{tr(saving?"Saving…":"Create")}</Button>
     </div>
   </form>
+  if (!sheet) return form;
+  return <dialog aria-label={tr("New group")} ref={el=>{if(el && !el.open) el.showModal()}}
+    onCancel={e=>{e.preventDefault(); if(!saving)onCancel()}}
+    className="fixed inset-x-0 bottom-0 top-auto m-0 max-h-[85dvh] w-full max-w-none overflow-y-auto rounded-t-xl bg-card pb-[env(safe-area-inset-bottom)] backdrop:bg-black/40">
+    {form}
+  </dialog>
 }

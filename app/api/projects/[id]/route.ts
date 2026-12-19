@@ -71,7 +71,7 @@ async function readFiles(photoIds:string[]) {
     for(let i=0;i<photoIds.length;i+=150){
       const { data: fileRows, error: filesError } = await pages((start,end)=>supabase
         .from('photo_files')
-        .select('id, photo_id, file_name, original_file_name, exif, object_key, storage_provider, created_at, branch_type, version_no, processing_meta')
+        .select('id, photo_id, file_name, original_file_name, exif, width, height, file_size_bytes, object_key, storage_provider, created_at, branch_type, version_no, processing_meta')
         .is("processing_meta->>bin_id",null)
         .in('photo_id', photoIds.slice(i,i+150)).order('id').range(start,end))
 

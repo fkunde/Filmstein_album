@@ -1,5 +1,6 @@
 "use client";
 
+import {strategyHints, strategyLabels, type PublishStrategy} from "@/lib/publishStrategy"
 import { useTranslator } from "@/i18n/client";
 import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, Clock, Folder, Plus } from "lucide-react";
@@ -78,7 +79,7 @@ interface UploadPanelProps {
   projectId: string;
   projectType?: ProjectType;
   projectName?: string;
-  autoPublish?: boolean;
+  strategy?: PublishStrategy;
   mobilePicker?: () => Promise<File[]>;
   initialFolderId?: string;
   folders?: AlbumOption[];
@@ -124,7 +125,7 @@ const putFileToSignedUrl = (url: string, file: File, contentType: string, onProg
 const UploadPanelContent = ({delivery,
   onClose,
   projectId,
-  projectName, projectType, autoPublish, mobilePicker,
+  projectName, projectType, strategy = "manual", mobilePicker,
   initialFolderId,
   folders = [],
   onUploadDone,
@@ -137,7 +138,8 @@ const UploadPanelContent = ({delivery,
   const [selectedFolderId, setSelectedFolderId] = useState<string>(initialFolderId ?? "");
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [mode,setMode]=useState<"new"|"version">(delivery?"version":"new");
-  const [publish,setPublish]=useState(autoPublish===true);
+  const [publish,setPublish]=useState(strategy !== "manual");
+  const publishMode = strategy === "manual" ? "immediate" : strategy;
   const [busy,setBusy]=useState(false);
   const [minimized,setMinimized]=useState(false);
   const [search,setSearch]=useState("");
@@ -347,6 +349,7 @@ const UploadPanelContent = ({delivery,
           expectedPhotoId:file.matchedPhotoId,
           bridge: newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
           publishAfterProcessing:newPhoto && publish,
+          publishMode: strategy,
         }),
       });
 
@@ -464,7 +467,7 @@ const UploadPanelContent = ({delivery,
     analyzeQueueRef.current=[];
     onClose();
   };
-  const title=versions>0&&versions===counts.ready.length?"Upload retouched versions":versions?"Upload selected files":mode==="version"?"Upload retouched versions":publish?"Upload and publish":"Upload photos";
+  const title=versions>0&&versions===counts.ready.length?"Upload retouched versions":versions?"Upload selected files":mode==="version"?"Upload retouched versions":publish && publishMode === "immediate" ? "Upload and publish" : "Upload photos";
   const problemSet=new Set(counts.problems);
   const sorted=[...counts.problems,...files.filter(f=>!problemSet.has(f)&&counts.conflicts.has(f.id)),...files.filter(f=>!problemSet.has(f)&&!counts.conflicts.has(f.id))];
   if(minimized) return <button id="resume-upload" className="fixed bottom-5 right-5 z-40 w-64 rounded-xl border bg-card p-4 text-left text-sm shadow-lg" onClick={()=>setMinimized(false)}>
@@ -574,7 +577,7 @@ const UploadPanelContent = ({delivery,
           <legend className="mb-2 text-sm font-semibold text-gallery-ink">{tr("Publishing")}</legend>
           {[false,true].map(value=><label key={String(value)} className={`flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors ${publish===value?"border-tech-blue bg-tech-blue-soft/55":"border-gallery-line bg-gallery-surface hover:bg-gallery-paper-deep/50"}`}>
             <input type="radio" name="publish" checked={publish===value} onChange={()=>setPublish(value)} className="mt-1 accent-tech-blue"/>
-            <span className="text-sm font-medium text-gallery-ink">{tr(value?"Publish immediately":"Publish manually")}<span className="mt-1 block text-xs font-normal text-gallery-stone">{tr(value?"Publish each new photo after processing. Album access rules still apply.":"Only your team can see these photos until you publish them.")}</span></span>
+            <span className="text-sm font-medium text-gallery-ink">{tr(strategyLabels[value ? publishMode : "manual"])}<span className="mt-1 block text-xs font-normal text-gallery-stone">{tr(strategyHints[value ? publishMode : "manual"])}</span></span>
           </label>)}
           <details className="pt-2 text-sm"><summary className="cursor-pointer">{tr("More settings")}</summary>
             <label className="mt-3 flex items-center justify-between gap-2">{tr("Display version")}

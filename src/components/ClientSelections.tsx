@@ -195,8 +195,6 @@ export function MyPicks({
 export function PicksPanel({
   deliver,
   projectId,
-  enabled,
-  setEnabled,
   lists,
   setLists,
   active,
@@ -205,8 +203,6 @@ export function PicksPanel({
   refresh,
 }: {
   projectId: string;
-  enabled: boolean;
-  setEnabled: (v: boolean) => void;
   lists: Submission[];
   setLists: (lists: Submission[]) => void;
   active: string;
@@ -252,7 +248,6 @@ export function PicksPanel({
       if (!res.ok) throw Error();
       const data = await res.json();
       if (data.list) setLists(lists.map((l) => (l.id === data.list.id ? data.list : l)));
-      else setEnabled(data.enabled);
     } catch {
       setFailed(true);
     } finally {
@@ -270,48 +265,26 @@ export function PicksPanel({
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30000);
   }
+  if (!lists.length && !failed) return null;
   return (
     <section className="space-y-2 text-xs">
-      <div className="flex items-center gap-1.5">
-        <label className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center justify-between gap-2.5 rounded-sm border border-gallery-line bg-gallery-surface px-3 text-[13px] font-medium text-gallery-ink transition-colors hover:border-gallery-ink/20">
-          <span className="flex min-w-0 items-center gap-2">
-            <span
-              className={`size-1.5 shrink-0 rounded-full transition-colors ${
-                enabled ? "bg-status-online" : "bg-gallery-line"
-              }`}
-              aria-hidden="true"
-            />
-            <span className="truncate">{tr("Client selections")}</span>
-          </span>
-          <input
-            className="sf-switch"
-            type="checkbox"
-            role="switch"
-            disabled={busy}
-            checked={enabled}
-            onChange={(e) => void patch({ enabled: e.target.checked })}
-          />
-        </label>
-        {enabled ? (
-          <button
-            type="button"
-            disabled={busy}
-            aria-label={tr("Refresh selections")}
-            title={tr("Refresh selections")}
-            className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-sm border border-gallery-line bg-gallery-surface text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink disabled:opacity-50"
-            onClick={() => reload((v) => v + 1)}
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-          </button>
-        ) : null}
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="px-1 text-gallery-stone">{tr("Submitted photos")}</span>
+        <button
+          type="button"
+          disabled={busy}
+          aria-label={tr("Refresh selections")}
+          title={tr("Refresh selections")}
+          className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-sm text-gallery-stone hover:bg-gallery-paper-deep disabled:opacity-50"
+          onClick={() => reload((v) => v + 1)}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+        </button>
       </div>
       {failed ? (
         <p role="alert" className="px-1 text-destructive">
           {tr("Could not sync selections. Refresh and try again.")}
         </p>
-      ) : null}
-      {enabled && !lists.length ? (
-        <p className="px-1 text-gallery-stone">{tr("No selections submitted yet.")}</p>
       ) : null}
       {!!lists.length && (
         <select

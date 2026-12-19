@@ -76,9 +76,12 @@ def decode_bytes_to_srgb(image_bytes: bytes, max_edge: int) -> tuple[np.ndarray,
     """
     with Image.open(io.BytesIO(image_bytes)) as im:
         exif_meta = extract_exif_metrics(im)
-        im.draft("RGB", (max_edge, max_edge))
+        # Zero requests native resolution for production retouches.
+        if max_edge > 0:
+            im.draft("RGB", (max_edge, max_edge))
         im = ImageOps.exif_transpose(im)
-        im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        if max_edge > 0:
+            im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         icc = im.info.get("icc_profile")
         if icc:
             try:
@@ -216,6 +219,11 @@ class RetouchEngineAdapter:
             if (crop_saved and crop_saved.get("applied"))
             else out_uncrop
         )
+        # Straightening trims the edges. Keep the delivery canvas at camera size.
+        if opts.max_edge == 0 and out_final.shape[:2] != rgb_u8.shape[:2]:
+            out_final = np.asarray(Image.fromarray(out_final).resize(
+                (rgb_u8.shape[1], rgb_u8.shape[0]), Image.Resampling.LANCZOS
+            ))
         t5 = time.perf_counter()
 
         buf = io.BytesIO()

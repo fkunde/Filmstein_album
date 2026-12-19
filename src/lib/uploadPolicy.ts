@@ -8,7 +8,7 @@ export function publishNewUpload(session: {
   upload_decision: string | null
 }, photoId: string | null) {
   return Boolean(photoId && session.target_photo_id === photoId &&
-    session.upload_source === 'admin' && session.upload_category === 'publish-new' &&
+    session.upload_source === 'admin' && ['publish-new', 'publish-immediate', 'publish-keepers', 'publish-retouch'].includes(session.upload_category ?? '') &&
     session.classification === 'new_original' && !session.matched_photo_id && !session.upload_decision)
 }
 

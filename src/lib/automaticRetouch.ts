@@ -50,6 +50,7 @@ async function settings(projectId: string) {
 
 export async function enqueuePhoto(
   input: Pick<PhotoJob, 'projectId' | 'photoId' | 'folderId'> & {
+    publishAfter?: PhotoJob["publishAfter"]
     originalId: string | null
     displayId: string | null
   },
@@ -73,7 +74,7 @@ export async function pendingPhotoIds(projectId: string) {
 
 export async function photoQueueStatus(projectId: string) {
   const pending = await pendingPhotoIds(projectId)
-  return { pending: pending.size, runs: queue.progress(projectId) }
+  return { pending: pending.size, pendingIds: [...pending], runs: queue.progress(projectId) }
 }
 
 export async function totalPendingQueueJobs(): Promise<number> {
@@ -322,7 +323,7 @@ export async function claimWorkerBatch(
 
     const fList = filesByPhoto.get(job.photoId) ?? []
     const first = getFirstVersionFiles(fList)
-    const src = first?.byBranch.original ?? first?.byBranch.display ?? fList[0]
+    const src = retouch ? first?.byBranch.original : first?.byBranch.display ?? first?.byBranch.original
     if (!src) {
       skipped.add(job.photoId)
       continue
@@ -332,7 +333,7 @@ export async function claimWorkerBatch(
       src,
       projectId,
       job.photoId,
-      first?.byBranch.display ?? null,
+      !retouch,
     )
     const cap = asRec(first?.byBranch.original?.exif)?.captured_at ?? asRec(src.exif)?.captured_at
     const tsStr = typeof cap === 'string' && cap ? cap : String(src.created_at || row?.updated_at || '')
@@ -423,6 +424,7 @@ export async function completeWorkerBatch(params: {
   const retouchedMap = new Map(retouchedPhotos.map((r) => [r.photoId, r.payload]))
   const failedSet = new Set(Array.isArray(params.failedPhotoIds) ? params.failedPhotoIds : [])
 
+  const rejected = new Set<string>()
   if (cullDecisions.length) {
     const cullRes = await persistWorkerCullDecisions({
       projectId,
@@ -432,9 +434,13 @@ export async function completeWorkerBatch(params: {
     })
     errors.push(...cullRes.errors)
     for (const dec of cullDecisions) {
-      if (!cullRes.savedIds.has(dec.photo_id)) continue
+      if (!cullRes.savedIds.has(dec.photo_id)) {
+        failedSet.add(dec.photo_id)
+        continue
+      }
       persistedCulled += 1
       const isSelected = dec.status === 'SELECTED_BEST' || dec.status === 'SELECTED_BEST_FALLBACK'
+      if (!isSelected) rejected.add(dec.photo_id)
       // Culled photos (or selected photos when retouch is disabled) are complete now.
       if (!isSelected || (!retouchedMap.has(dec.photo_id) && !failedSet.has(dec.photo_id))) {
         done.add(dec.photo_id)
@@ -443,7 +449,7 @@ export async function completeWorkerBatch(params: {
   }
 
   for (const [photoId, payload] of retouchedMap.entries()) {
-    if (!expectedFiles.has(photoId)) continue
+    if (!expectedFiles.get(photoId)?.retouch || failedSet.has(photoId) || rejected.has(photoId)) continue
     try {
       await persistRetouchedPhotoResult({
         projectId,

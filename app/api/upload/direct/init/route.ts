@@ -96,7 +96,9 @@ export async function POST(req: Request) {
         file_size_bytes: fileSizeBytes,
         checksum_sha256: checksumSha256,
         display_preset: displayPreset,
-        upload_category: shouldCreatePlaceholderPhoto && body.publishAfterProcessing === true ? "publish-new" : uploadCategory,
+        upload_category: shouldCreatePlaceholderPhoto && body.publishAfterProcessing === true
+          ? (body.publishMode === "immediate" || body.publishMode === "keepers" || body.publishMode === "retouch" ? "publish-" + body.publishMode : "publish-new")
+          : uploadCategory,
         upload_decision: uploadDecision,
         classification: normalizedAnalysis.classification,
         upload_source: 'admin',

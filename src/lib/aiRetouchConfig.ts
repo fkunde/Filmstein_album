@@ -1,3 +1,4 @@
+import { publishStrategy } from './publishStrategy.ts'
 import type { ProjectAiRetouchConfig } from '../data/mockData.ts'
 
 export const DEFAULT_AI_RETOUCH_CONFIG: ProjectAiRetouchConfig = {
@@ -19,15 +20,16 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 export function extractProjectAiRetouchConfig(visualSettings: unknown): ProjectAiRetouchConfig {
   const vs = asRecord(visualSettings)
-  const raw = asRecord(vs?.ai_retouch)
-  if (!raw) return { ...DEFAULT_AI_RETOUCH_CONFIG }
+  const raw = asRecord(vs?.ai_retouch) ?? {}
+  const strategy = publishStrategy(vs)
+  const required = strategy === 'retouch' || strategy === 'keepers'
   const intensity = Number(raw.intensity)
   const skinSmooth = Number(raw.skin_smooth_strength)
   return {
-    enabled: raw.enabled === true,
-    auto_on_upload: raw.auto_on_upload === true,
+    enabled: required || raw.enabled === true,
+    auto_on_upload: required || raw.auto_on_upload === true,
     // Legacy auto_cull_bursts defaulted to true but never enabled automatic hiding.
-    cull_on_upload: raw.cull_on_upload === true,
+    cull_on_upload: required ? strategy === 'keepers' : raw.cull_on_upload === true,
     preset:
       typeof raw.preset === 'string' && raw.preset.trim()
         ? raw.preset.trim()

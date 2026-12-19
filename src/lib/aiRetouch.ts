@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs'
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import sharp from 'sharp'
+import { buildRetouchImages } from './aiRetouchImages'
 
 import type { Project, ProjectAiRetouchConfig } from '@/data/mockData'
 import {
@@ -19,7 +20,7 @@ import {
   getClientPreviewKey,
 } from '@/lib/clientPreviewAsset'
 import { getWatermarkVersionSignature } from '@/lib/clientWatermark'
-import { canPublish } from '@/lib/liveGallery'
+import { publishAfterAI, type PublishStrategy } from './publishStrategy'
 import { getFirstVersionFiles, getLatestVersionNo, type PhotoFileRow } from '@/lib/photoVersions'
 import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 import { r2 } from '@/lib/r2/client'
@@ -121,18 +122,6 @@ export async function checkRetouchServiceHealth(): Promise<{
   }
 }
 
-async function findReadableLocalPath(objectKey: string): Promise<string | null> {
-  for (const candidate of getCandidateLocalPaths(objectKey)) {
-    try {
-      await fs.access(candidate)
-      return candidate
-    } catch {
-      // Try next candidate
-    }
-  }
-  return null
-}
-
 async function readStoredPhotoBuffer(fileRow: PhotoFileRow): Promise<Buffer> {
   const provider = String(fileRow.storage_provider || '').trim().toLowerCase()
   const objectKey = String(fileRow.object_key || '').trim()
@@ -185,31 +174,12 @@ export async function resolveOriginalDownloadForWorker(
   fileRow: PhotoFileRow,
   projectId: string,
   photoId: string,
-  fallbackDisplayRow?: PhotoFileRow | null,
+  allowDisplay = false,
 ): Promise<{ url: string; requiresWorkerAuth: boolean }> {
   const provider = String(fileRow.storage_provider || '').trim().toLowerCase()
   const objectKey = String(fileRow.object_key || '').trim()
-
-  if (provider === 'local') {
-    const localPath = objectKey ? await findReadableLocalPath(objectKey) : null
-    if (localPath) {
-      return {
-        url: `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}`,
-        requiresWorkerAuth: true,
-      }
-    }
-    if (
-      fallbackDisplayRow &&
-      fallbackDisplayRow.id !== fileRow.id &&
-      String(fallbackDisplayRow.storage_provider || '').trim().toLowerCase() !== 'local'
-    ) {
-      return resolveOriginalDownloadForWorker(fallbackDisplayRow, projectId, photoId, null)
-    }
-    return {
-      url: `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}`,
-      requiresWorkerAuth: true,
-    }
-  }
+  const proxyUrl = `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}${allowDisplay ? '&cullOnly=1' : ''}`
+  if (provider === 'local') return { url: proxyUrl, requiresWorkerAuth: true }
 
   if (provider === 'r2' && objectKey) {
     const bucket = String(fileRow.bucket_name || process.env.R2_BUCKET_NAME || '')
@@ -237,7 +207,7 @@ export async function resolveOriginalDownloadForWorker(
   }
 
   return {
-    url: `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}`,
+    url: proxyUrl,
     requiresWorkerAuth: true,
   }
 }
@@ -245,6 +215,7 @@ export async function resolveOriginalDownloadForWorker(
 export async function readOriginalPhotoBufferForWorker(
   projectId: string,
   photoId: string,
+  allowDisplay = false,
 ): Promise<{ buffer: Buffer; mimeType: string }> {
   const [{ data: photoRow, error: photoErr }, { data: fileRows, error: filesErr }] = await Promise.all([
     supabase
@@ -263,27 +234,10 @@ export async function readOriginalPhotoBufferForWorker(
   if (!photoRow) throw new Error('Photo not found')
   const typedFiles = (fileRows ?? []) as PhotoFileRow[]
   const firstVer = getFirstVersionFiles(typedFiles)
-  const candidates: PhotoFileRow[] = []
-  const seen = new Set<string>()
-  for (const row of [firstVer?.byBranch.original, firstVer?.byBranch.display, ...typedFiles]) {
-    if (row && !seen.has(row.id)) {
-      seen.add(row.id)
-      candidates.push(row)
-    }
-  }
-  if (!candidates.length) throw new Error('Initial original file unavailable')
-
-  let lastErr: unknown = null
-  for (const sourceFile of candidates) {
-    try {
-      const buffer = await readStoredPhotoBuffer(sourceFile)
-      const mimeType = String((sourceFile as Record<string, unknown>).mime_type || 'image/jpeg')
-      return { buffer, mimeType }
-    } catch (err) {
-      lastErr = err
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error('Initial original file unavailable')
+  const source = (allowDisplay && firstVer?.byBranch.display) || firstVer?.byBranch.original
+  if (!source) throw new Error('Initial original file unavailable')
+  const buffer = await readStoredPhotoBuffer(source)
+  return { buffer, mimeType: String((source as Record<string, unknown>).mime_type || 'image/jpeg') }
 }
 
 async function uploadBufferToR2(key: string, body: Buffer): Promise<string> {
@@ -351,24 +305,6 @@ async function readAndDeleteWorkerStagedBuffer(
   } finally {
     await r2.send(new DeleteObjectCommand({ Bucket: bucket, Key: stagedObjectKey })).catch(() => undefined)
   }
-}
-
-async function buildThumbBuffer(buffer: Buffer): Promise<Buffer> {
-  let quality = 82
-  let output = await sharp(buffer)
-    .rotate()
-    .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality, mozjpeg: true })
-    .toBuffer()
-  while (output.length > 100 * 1024 && quality > 40) {
-    quality -= 8
-    output = await sharp(buffer)
-      .rotate()
-      .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer()
-  }
-  return output
 }
 
 async function maybeBuildWatermarkedPreview(params: {
@@ -446,7 +382,7 @@ async function maybeBuildWatermarkedPreview(params: {
   }
 }
 
-type UploadFiles = { originalId: string; displayId: string }
+type UploadFiles = { originalId: string; displayId: string; publishAfter?: PublishStrategy }
 
 export async function retouchSinglePhoto(params: {
   projectId: string
@@ -474,7 +410,7 @@ export async function retouchSinglePhoto(params: {
       supabase
         .from('photo_files')
         .select(
-          'id, photo_id, branch_type, version_no, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, processing_meta, exif',
+          'id, photo_id, branch_type, version_no, file_name, original_file_name, object_key, storage_provider, bucket_name, created_at, width, height, processing_meta, exif',
         )
         .eq('photo_id', params.photoId)
         .is('processing_meta->>bin_id', null),
@@ -500,20 +436,10 @@ export async function retouchSinglePhoto(params: {
   const typedFiles = fileRows as PhotoFileRow[]
   // Always source from initial original (version 1) so repeated retouching NEVER compounds artifacts or touches original!
   const firstBundle = getFirstVersionFiles(typedFiles)
-  const sourceFile = firstBundle?.byBranch.original ?? firstBundle?.byBranch.display ?? typedFiles[0]
+  const sourceFile = firstBundle?.byBranch.original
   if (!sourceFile) throw new Error('Initial original file unavailable')
 
-  let sourceBuffer: Buffer
-  try {
-    sourceBuffer = await readStoredPhotoBuffer(sourceFile)
-  } catch (err) {
-    const fallback = firstBundle?.byBranch.display
-    if (fallback && fallback.id !== sourceFile.id) {
-      sourceBuffer = await readStoredPhotoBuffer(fallback)
-    } else {
-      throw err
-    }
-  }
+  const sourceBuffer = await readStoredPhotoBuffer(sourceFile)
   const capturedAtRaw = asRecord(sourceFile.exif)?.captured_at
   const capturedTs =
     typeof capturedAtRaw === 'string' && !Number.isNaN(Date.parse(capturedAtRaw))
@@ -527,8 +453,8 @@ export async function retouchSinglePhoto(params: {
     headers: getRetouchServiceHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       image_base64: sourceBuffer.toString('base64'),
-      max_edge: 1920,
-      jpeg_quality: 91,
+      max_edge: 0,
+      jpeg_quality: 95,
       preset: params.config.preset,
       intensity: params.config.intensity,
       skin_smooth_strength: params.config.skin_smooth_strength,
@@ -629,26 +555,40 @@ export async function persistRetouchedPhotoResult(params: {
     photoRow = phRow
     typedFiles = (fileRows ?? []) as PhotoFileRow[]
     const firstVer = getFirstVersionFiles(typedFiles)
-    sourceFile = firstVer?.byBranch.original ?? firstVer?.byBranch.display ?? typedFiles[0]
+    sourceFile = firstVer?.byBranch.original
     if (!sourceFile) throw new Error('Initial original file unavailable')
   }
 
   const { payload } = params
-  let retouchedDisplayBuffer: Buffer
+  let retouchedOriginalBuffer: Buffer
   if (typeof payload.staged_object_key === 'string' && payload.staged_object_key.trim()) {
-    retouchedDisplayBuffer = await readAndDeleteWorkerStagedBuffer(
+    retouchedOriginalBuffer = await readAndDeleteWorkerStagedBuffer(
       params.projectId,
       params.photoId,
       payload.staged_object_key.trim(),
     )
   } else if (typeof payload.image_base64 === 'string' && payload.image_base64.length > 0) {
-    retouchedDisplayBuffer = Buffer.from(payload.image_base64, 'base64')
+    retouchedOriginalBuffer = Buffer.from(payload.image_base64, 'base64')
   } else {
     throw new Error('Missing retouched image payload')
   }
-  const thumbBuffer = await buildThumbBuffer(retouchedDisplayBuffer)
+  if (params.expectedFile && (photoRow.original_file_id !== params.expectedFile.originalId ||
+      photoRow.retouched_file_id !== params.expectedFile.displayId || asRecord(photoRow.metadata)?.bin_id)) {
+    throw new Error('Photo changed while waiting for retouch')
+  }
+  const sourceSize = sourceFile.width && sourceFile.height
+    ? { width: sourceFile.width, height: sourceFile.height }
+    : await sharp(await readStoredPhotoBuffer(sourceFile)).metadata()
+  const initialDisplay = getFirstVersionFiles(typedFiles)?.byBranch.display
+  const images = await buildRetouchImages(
+    retouchedOriginalBuffer, sourceSize, asRecord(initialDisplay?.processing_meta)?.preset,
+  )
 
-  const latestVer = getLatestVersionNo(typedFiles) ?? 1
+  // The recycle bin retains its storage keys. Never reuse a hidden version number.
+  const {data: newest, error: versionError} = await supabase.from('photo_files')
+    .select('version_no').eq('photo_id', params.photoId).order('version_no', { ascending: false, nullsFirst: false }).limit(1)
+  if (versionError) throw versionError
+  const latestVer = Number(newest?.[0]?.version_no) || getLatestVersionNo(typedFiles) || 1
   const nextVersionNo = latestVer + 1
   const origFileName = String(
     sourceFile.original_file_name || sourceFile.file_name || `${params.photoId}.jpg`,
@@ -656,74 +596,48 @@ export async function persistRetouchedPhotoResult(params: {
   const safeStem = sanitizeFileName(origFileName.replace(/\.[^.]+$/, '')) || params.photoId
   const versionedBaseName = `${safeStem}_ai_v${nextVersionNo}`
   const baseKey = `${params.projectId}/${params.photoId}`
-  const thumbKey = `${baseKey}/thumb/${versionedBaseName}.jpg`
-  const displayKey = `${baseKey}/display/${versionedBaseName}.jpg`
-
-  const [thumbUrl, displayUrl, thumbMeta, displayMeta] = await Promise.all([
-    uploadBufferToR2(thumbKey, thumbBuffer),
-    uploadBufferToR2(displayKey, retouchedDisplayBuffer),
-    sharp(thumbBuffer).metadata(),
-    sharp(retouchedDisplayBuffer).metadata(),
-  ])
-
-  const aiMetaTag = {
-    derived_from: 'ai_retouch',
-    engine_version: payload.engine_version || 'unknown',
-    preset: params.config.preset,
-    intensity: params.config.intensity,
-  }
-
-  const { error: thumbInsertErr } = await supabase.from('photo_files').insert([
-    {
+  const branches = ['original', 'display', 'thumb'] as const
+  const rows = await Promise.all(branches.map(async (branch) => {
+    const buffer = images[branch]
+    const key = `${baseKey}/${branch}/${versionedBaseName}.jpg`
+    const [url, meta] = await Promise.all([uploadBufferToR2(key, buffer), sharp(buffer).metadata()])
+    return {
       photo_id: params.photoId,
-      branch_type: 'thumb',
+      branch_type: branch,
       version_no: nextVersionNo,
       variant_type: 1,
       file_name: `${versionedBaseName}.jpg`,
       original_file_name: origFileName,
       storage_provider: 'r2',
       bucket_name: process.env.R2_BUCKET_NAME!,
-      object_key: thumbUrl,
+      object_key: url,
       mime_type: 'image/jpeg',
-      file_size_bytes: thumbBuffer.length,
-      width: thumbMeta.width ?? null,
-      height: thumbMeta.height ?? null,
-      checksum_sha256: sha256(thumbBuffer),
+      file_size_bytes: buffer.length,
+      width: meta.width,
+      height: meta.height,
+      checksum_sha256: sha256(buffer),
       exif: {},
-      processing_meta: { ...aiMetaTag, kind: 'thumb' },
-      created_by: null,
-    },
-  ])
-  if (thumbInsertErr) throw new Error(thumbInsertErr.message)
-
-  const { data: displayRow, error: displayInsertErr } = await supabase
-    .from('photo_files')
-    .insert([
-      {
-        photo_id: params.photoId,
-        branch_type: 'display',
-        version_no: nextVersionNo,
-        variant_type: 1,
-        file_name: `${versionedBaseName}.jpg`,
-        original_file_name: origFileName,
-        storage_provider: 'r2',
-        bucket_name: process.env.R2_BUCKET_NAME!,
-        object_key: displayUrl,
-        mime_type: 'image/jpeg',
-        file_size_bytes: retouchedDisplayBuffer.length,
-        width: displayMeta.width ?? null,
-        height: displayMeta.height ?? null,
-        checksum_sha256: sha256(retouchedDisplayBuffer),
-        exif: {},
-        processing_meta: { ...aiMetaTag, kind: 'display' },
-        created_by: null,
+      processing_meta: {
+        derived_from: 'ai_retouch',
+        engine_version: payload.engine_version || 'unknown',
+        preset: params.config.preset,
+        intensity: params.config.intensity,
+        display_preset: images.displayPreset,
+        qc_passed: payload.qc?.passed === true,
+        kind: branch,
       },
-    ])
-    .select('id')
-    .single()
-
-  if (displayInsertErr || !displayRow)
-    throw new Error(displayInsertErr?.message || 'Failed to save AI display file')
+      created_by: null,
+    }
+  }))
+  // Commit all three branches together so readers never see a thumbnail-only version.
+  const { data: saved, error: insertError } = await supabase
+    .from('photo_files')
+    .insert(rows)
+    .select('id, branch_type, object_key')
+  const displayRow = saved?.find((row) => row.branch_type === 'display')
+  if (insertError || !displayRow)
+    throw new Error(insertError?.message || 'Failed to save AI photo version')
+  const displayUrl = displayRow.object_key
 
   await maybeBuildWatermarkedPreview({
     projectId: params.projectId,
@@ -731,7 +645,7 @@ export async function persistRetouchedPhotoResult(params: {
     versionNo: nextVersionNo,
     versionedBaseName,
     originalFileName: origFileName,
-    displayBuffer: retouchedDisplayBuffer,
+    displayBuffer: images.display,
     projectRow,
   })
 
@@ -752,16 +666,24 @@ export async function persistRetouchedPhotoResult(params: {
       crop_applied: cropInfo?.applied === true,
       crop_deg: typeof cropInfo?.rotate_deg === 'number' ? cropInfo.rotate_deg : 0,
       moire_applied: asRecord(payload.screen_moire_meta)?.applied === true,
-      qc_passed: payload.qc?.passed !== false,
+      qc_passed: payload.qc?.passed === true,
       timing_ms: Number(payload.timing_ms?.total ?? 0),
       version_no: nextVersionNo,
       applied_at: new Date().toISOString(),
     },
   }
 
+  // Check again after rendering: changing to manual while a worker is busy must win.
+  const requested = params.expectedFile?.publishAfter
+  const preferences = requested === 'keepers' || requested === 'retouch'
+    ? await supabase.from('projects').select('visual_settings').eq('id', params.projectId).maybeSingle()
+    : null
+  const publish = publishAfterAI(requested, preferences?.data?.visual_settings,
+    asRecord(existingMeta.ai_cull)?.status, payload.qc?.passed === true)
   let update = supabase
     .from('photos')
     .update({
+      ...(publish ? { is_published: true } : {}),
       retouched_file_id: displayRow.id,
       metadata: nextMeta,
       updated_at: new Date().toISOString(),
@@ -783,13 +705,14 @@ export async function persistRetouchedPhotoResult(params: {
     photoId: params.photoId,
     versionNo: nextVersionNo,
     route: routeName,
-    qcPassed: payload.qc?.passed !== false,
+    qcPassed: payload.qc?.passed === true,
     timingMs: Number(payload.timing_ms?.total ?? 0),
     displayUrl,
   }
 }
 
 export async function revertPhotoAiRetouch(params: {
+  actor: string
   projectId: string
   photoId: string
 }): Promise<{ photoId: string; reverted: boolean }> {
@@ -802,48 +725,35 @@ export async function revertPhotoAiRetouch(params: {
       .maybeSingle(),
     supabase
       .from('photo_files')
-      .select('id, branch_type, version_no, object_key, storage_provider, bucket_name, processing_meta')
+      .select('id, branch_type, version_no, processing_meta')
+      .is('processing_meta->>bin_id', null)
       .eq('photo_id', params.photoId),
   ])
 
-  if (!photoRow || !fileRows) return { photoId: params.photoId, reverted: false }
+  if (!photoRow || !fileRows || asRecord(photoRow.metadata)?.bin_id) return { photoId: params.photoId, reverted: false }
 
   const aiFiles = fileRows.filter((row) => asRecord(row.processing_meta)?.derived_from === 'ai_retouch')
   if (aiFiles.length === 0) return { photoId: params.photoId, reverted: false }
 
-  const base = (
-    process.env.R2_PUBLIC_BASE_URL ||
-    process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL ||
-    ''
-  ).replace(/\/+$/, '')
-  for (const f of aiFiles) {
-    if (f.storage_provider === 'r2' && f.bucket_name && typeof f.object_key === 'string') {
-      const key =
-        base && f.object_key.startsWith(`${base}/`) ? f.object_key.slice(base.length + 1) : f.object_key
-      await r2
-        .send(new DeleteObjectCommand({ Bucket: String(f.bucket_name), Key: key }))
-        .catch(() => undefined)
-    }
-  }
-
-  await supabase
-    .from('photo_files')
-    .delete()
-    .in(
-      'id',
-      aiFiles.map((f) => f.id),
-    )
-
   const remaining = fileRows.filter((row) => asRecord(row.processing_meta)?.derived_from !== 'ai_retouch')
+  remaining.sort((a, b) => Number(b.version_no) - Number(a.version_no))
   const fallbackDisplay =
     remaining.find((r) => r.branch_type === 'display') ??
     remaining.find((r) => r.branch_type === 'original') ??
     null
 
+  const versions = [...new Set(aiFiles.map(row => Number(row.version_no)))]
+  if (!remaining.some(row => row.branch_type === 'original') ||
+      remaining.some(row => versions.includes(Number(row.version_no)))) throw new Error('Mixed photo versions')
+  const { error: archiveError } = await supabase.rpc('project_photo_action', {
+    p_project: params.projectId, p_actor: params.actor, p_action: 'trash',
+    p_items: versions.map(version => ({photo: params.photoId, version})), p_folder: null,
+  })
+  if (archiveError) throw archiveError
   const existingMeta = { ...(asRecord(photoRow.metadata) ?? {}) }
   delete existingMeta.ai_retouch
 
-  await supabase
+  const { error: updateError } = await supabase
     .from('photos')
     .update({
       retouched_file_id: fallbackDisplay?.id ?? photoRow.original_file_id ?? null,
@@ -851,6 +761,9 @@ export async function revertPhotoAiRetouch(params: {
       updated_at: new Date().toISOString(),
     })
     .eq('global_photo_id', params.photoId)
+    .eq('project_id', params.projectId)
+    .select('global_photo_id').single()
+  if (updateError) throw new Error(updateError.message)
 
   invalidateProjectReadCaches(params.projectId)
   return { photoId: params.photoId, reverted: true }
@@ -888,11 +801,9 @@ export async function cullAndRetouchProjectPhotos(params: {
   }
 
   const [
-    { data: projectRow, error: projectErr },
     { data: photoRows, error: photosErr },
     { data: fileRows, error: filesErr },
   ] = await Promise.all([
-    supabase.from('projects').select('visual_settings').eq('id', params.projectId).maybeSingle(),
     supabase
       .from('photos')
       .select('global_photo_id, metadata, updated_at')
@@ -907,7 +818,7 @@ export async function cullAndRetouchProjectPhotos(params: {
       .is('processing_meta->>bin_id', null),
   ])
 
-  if (projectErr || photosErr || filesErr) throw projectErr || photosErr || filesErr
+  if (photosErr || filesErr) throw photosErr || filesErr
   const filesByPhoto = new Map<string, PhotoFileRow[]>()
   for (const row of (fileRows ?? []) as PhotoFileRow[]) {
     const list = filesByPhoto.get(row.photo_id) ?? []
@@ -1014,7 +925,6 @@ export async function cullAndRetouchProjectPhotos(params: {
   }
   if (expected.size) throw new Error('Incomplete screening results')
   const prepMap = new Map(prepared.map((p) => [p.photoId, p]))
-  const autoPublish = canPublish(asRecord(projectRow?.visual_settings) ?? undefined)
   let selectedCount = 0
   let culledBlink = 0
   let culledBlur = 0
@@ -1051,11 +961,7 @@ export async function cullAndRetouchProjectPhotos(params: {
       .from('photos')
       .update({
         metadata: nextMeta,
-        ...(!isSelected
-          ? { is_published: false }
-          : (!expectedFile || params.runId) && autoPublish
-            ? { is_published: true }
-            : {}),
+        ...(!isSelected ? { is_published: false } : {}),
         updated_at: new Date().toISOString(),
       })
       .eq('global_photo_id', dec.photo_id)
@@ -1121,18 +1027,16 @@ export async function persistWorkerCullDecisions(params: {
   if (!params.decisions.length) return { savedIds, errors }
 
   const photoIds = params.decisions.map((d) => d.photo_id)
-  const [{ data: projectRow, error: projectErr }, { data: photoRows, error: photosErr }] = await Promise.all([
-    supabase.from('projects').select('visual_settings').eq('id', params.projectId).maybeSingle(),
+  const [{ data: photoRows, error: photosErr }] = await Promise.all([
     supabase
       .from('photos')
       .select('global_photo_id, metadata, updated_at')
       .eq('project_id', params.projectId)
       .in('global_photo_id', photoIds),
   ])
-  if (projectErr || photosErr) throw projectErr || photosErr
+  if (photosErr) throw photosErr
 
   const rowMap = new Map((photoRows ?? []).map((r) => [String(r.global_photo_id), r]))
-  const autoPublish = canPublish(asRecord(projectRow?.visual_settings) ?? undefined)
   const validStatuses = new Set([
     'SELECTED_BEST',
     'SELECTED_BEST_FALLBACK',
@@ -1172,11 +1076,7 @@ export async function persistWorkerCullDecisions(params: {
       .from('photos')
       .update({
         metadata: nextMeta,
-        ...(!isSelected
-          ? { is_published: false }
-          : (!expectedFile || params.runId) && autoPublish
-            ? { is_published: true }
-            : {}),
+        ...(!isSelected ? { is_published: false } : {}),
         updated_at: new Date().toISOString(),
       })
       .eq('global_photo_id', dec.photo_id)

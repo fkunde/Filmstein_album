@@ -1,3 +1,4 @@
+import { publishStrategy, webPublishPlan } from "./publishStrategy"
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
 import {markFields,markMeta,type BridgeMark} from "./bridge"
@@ -958,7 +959,19 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
       updated_at: new Date().toISOString(),
     }
     // Existing versions retain their album and visibility.
-    if (publishNewUpload(session,targetPhotoId)) photoUpdates.is_published=true
+    const newUpload = eligibleNewUpload({
+      source: session.upload_source ?? 'admin', created: createdNewPhoto, placeholder: shouldUsePlaceholderState,
+      version: nextVersionNo, category: session.upload_category,
+    })
+    const preferences = newUpload
+      ? await supabase.from('projects').select('visual_settings').eq('id', targetProjectId).single()
+      : null
+    if (preferences?.error) return rollback(preferences.error.message)
+    const visualSettings = preferences?.data?.visual_settings
+    const strategy = publishStrategy(visualSettings)
+    const publish = newUpload && publishNewUpload(session, targetPhotoId)
+    const plan = publish ? webPublishPlan(session.upload_category, strategy) : 'manual'
+    if (plan === 'immediate') photoUpdates.is_published = true
     if (session.upload_source === 'customer_qr') {
       photoUpdates.upload_source = 'customer_qr'
       photoUpdates.customer_public_consent = session.customer_public_consent ?? false
@@ -1003,20 +1016,15 @@ export async function processDirectUploadSession(sessionId: string, options?: { 
     })
 
     if(session.upload_source!=='customer_qr')enqueueBlink(targetProjectId,createdFileIds.display)
-    if (eligibleNewUpload({
-      source: session.upload_source ?? 'admin',
-      created: createdNewPhoto,
-      placeholder: shouldUsePlaceholderState,
-      version: nextVersionNo,
-      category: session.upload_category,
-    })) {
+    if (newUpload) {
       await enqueuePhoto({
         projectId: targetProjectId,
         photoId: targetPhotoId,
         folderId: session.folder_id,
         originalId: createdFileIds.original,
         displayId: createdFileIds.display,
-      }).catch(error => {
+        publishAfter: plan,
+      }, visualSettings).catch(error => {
         console.error('[photo queue] enqueue failed', error)
         warnings.push('Could not queue automatic processing')
       })

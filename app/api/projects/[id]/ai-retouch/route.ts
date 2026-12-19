@@ -62,7 +62,7 @@ export async function GET(req: Request, context: RouteContext) {
     ])
     const config = extractProjectAiRetouchConfig(permission.projectRow?.visual_settings)
     return Response.json(
-      { success: true, serviceHealth, config, stats: { ...stats, pending: queue.pending }, runs: queue.runs },
+      { success: true, serviceHealth, config, stats: { ...stats, pending: queue.pending }, runs: queue.runs, pendingIds: queue.pendingIds },
       { headers: { 'Cache-Control': 'private, no-store' } },
     )
   } catch (err) {
@@ -91,7 +91,7 @@ export async function POST(req: Request, context: RouteContext) {
       return Response.json({ success: false, error: 'Processing is paused on this server.' }, { status: 503 })
     }
     const existingVisual = asRecord(permission.projectRow?.visual_settings) ?? {}
-    const currentConfig = extractProjectAiRetouchConfig(existingVisual)
+    const currentConfig = extractProjectAiRetouchConfig({ai_retouch: existingVisual.ai_retouch})
 
     if (action === 'save_config') {
       const nextConfig = extractProjectAiRetouchConfig({
@@ -105,7 +105,7 @@ export async function POST(req: Request, context: RouteContext) {
       const { error } = await supabase.from('projects').update({ visual_settings: nextVisual }).eq('id', id)
       if (error) return Response.json({ success: false, error: error.message }, { status: 500 })
       invalidateProjectReadCaches(id)
-      return Response.json({ success: true, config: nextConfig })
+      return Response.json({ success: true, config: extractProjectAiRetouchConfig(nextVisual) })
     }
 
     if (action === 'restore_culled') {
@@ -173,8 +173,12 @@ export async function POST(req: Request, context: RouteContext) {
       if (photoIds.length === 0)
         return Response.json({ success: false, error: 'No photoIds provided' }, { status: 400 })
       const results = []
-      for (const pid of photoIds.slice(0, 50)) {
-        results.push(await revertPhotoAiRetouch({ projectId: id, photoId: pid }))
+      for (const pid of photoIds) {
+        try {
+          results.push(await revertPhotoAiRetouch({ actor: auth.username, projectId: id, photoId: pid }))
+        } catch {
+          results.push({photoId: pid, reverted: false})
+        }
       }
       return Response.json({
         success: true,

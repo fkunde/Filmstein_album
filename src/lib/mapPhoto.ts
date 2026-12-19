@@ -10,6 +10,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function fileSize(file: Record<string, unknown> | null) {
+  return { width: Number(file?.width) || undefined, height: Number(file?.height) || undefined,
+    bytes: Number(file?.file_size_bytes) || undefined }
+}
+
 export function mapRowToPhoto(row: Record<string, unknown>) {
   const latestOriginalFile = asRecord(row.latest_original_file);
   const latestThumbFile = asRecord(row.latest_thumb_file);
@@ -18,7 +23,11 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
   const firstOriginalFile = asRecord(row.first_original_file);
   const metadata = asRecord(row.metadata);
   const pendingUpload = asRecord(metadata?.pending_upload);
-  const aiRetouchRaw = asRecord(metadata?.ai_retouch);
+  const processing = asRecord(latestDisplayFile?.processing_meta)
+  const storedAI = asRecord(metadata?.ai_retouch)
+  const aiRetouchRaw = row.metadata !== null && processing?.derived_from === 'ai_retouch'
+    ? { ...processing, version_no: latestDisplayFile?.version_no, ...(storedAI?.version_no === latestDisplayFile?.version_no ? storedAI : {}) } as Record<string, unknown>
+    : storedAI?.version_no && storedAI.version_no !== latestDisplayFile?.version_no ? null : storedAI;
   const aiCullRaw = asRecord(metadata?.ai_cull);
 
   const cardFile = latestThumbFile ?? latestDisplayFile ?? latestOriginalFile ?? firstOriginalFile ?? row;
@@ -77,6 +86,7 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
   const clientMarkCount = Number(row.client_mark_count) || clientMarkDetails.length || 0
 
   return {
+    sizes: { display: fileSize(latestDisplayFile), full: fileSize(latestOriginalFile), source: fileSize(firstOriginalFile) },
     revision: toStringValue(row.updated_at)||undefined,
     id: toStringValue(row.global_photo_id) || toStringValue(row.id),
     projectId: toStringValue(row.project_id),

@@ -1,5 +1,6 @@
 "use client";
 
+import {publishStrategy} from "@/lib/publishStrategy"
 import { useTranslator } from "@/i18n/client";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
 import Link from "next/link";
@@ -25,7 +26,6 @@ import {
   LayoutGrid,
   List,
   Settings,
-  Settings2,
   Download,
   Loader2,
   Copy,
@@ -60,7 +60,7 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { buildActiveFilterChips } from "@/lib/uxHelpers";
 import { countAiCullFilters, matchesAiCullFilter, type AiCullFilter } from "@/lib/aiCullDisplay";
 
-const tabs = ["Photos", "Selections"] as const;
+
 
 interface FolderItem {
   id: string;
@@ -151,7 +151,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [notFound, setNotFound] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<string>("Photos");
+
   const [delivery,setDelivery]=useState<Submission|null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [editSection, setEditSection] = useState<"settings" | "appearance" | null>(null);
@@ -210,7 +210,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [batchMoreOpen, setBatchMoreOpen] = useState(false);
   const [deleteFoldersConfirmOpen, setDeleteFoldersConfirmOpen] = useState(false);
   const [deletingFolders, setDeletingFolders] = useState(false);
-  const aiRetouchTriggerRef = useRef<(() => void) | null>(null);
+  const aiRetouchTriggerRef = useRef<((mode?: "screen" | "edit") => void) | null>(null);
+  const [pendingAI, setPendingAI] = useState<string[]>([]);
   const { toast } = useToast();
 
   useEffect(() => {
@@ -403,12 +404,20 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     });
   };
 
+  const groupIds = useMemo(() => {
+    if (activeAlbum === "all") return undefined;
+    const ids = new Set(getDescendantIds(albumsForUi, activeAlbum));
+    return photos.filter(p => activeAlbum === "ungrouped" ? !(p.albumId ?? p.folderId) :
+      ids.has(p.albumId ?? p.folderId ?? "")).map(p => p.id);
+  }, [activeAlbum, albumsForUi, photos]);
+
   const baseFilteredPhotos = useMemo(() => {
+    const pending = new Set(pendingAI);
     const selectedList=lists.find(l=>l.id===activeClient);
     const chosen=selectedList?new Set(selectedList.items.map(item=>item.id)):null;
     const counts=pickCounts(lists);
     let list = photos.filter(p=>!chosen||chosen.has(p.id)).map(photo=>{
-      const p={...photo,submissionCount:counts.get(photo.id)};
+      const p={...photo,aiPending: pending.has(photo.id),submissionCount:counts.get(photo.id)};
       const tag=p.xmpLabel && !p.adminColorTags?.length ? labelColor(p.xmpLabel,names) : undefined;
       return tag?{...p,adminColorTags:[tag]}:p;
     });
@@ -418,16 +427,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     }
     if(versionFilter!=="all") list=list.filter(p=>((p.versionCount??1)>1)===(versionFilter==="edited"));
 
-    if (activeAlbum !== "all") {
-      const ids = getDescendantIds(albumsForUi, activeAlbum);
-      list = list.filter((p) => {
-        const aid = p.albumId ?? p.folderId;
-        return aid && ids.includes(aid);
-      });
-    }
-
-    if (activeTab === "Selections") {
-      list = list.filter((p) => p.selected);
+    if (groupIds) {
+      const inGroup = new Set(groupIds);
+      list = list.filter(p => inGroup.has(p.id));
     }
 
     if (colorFilter.length > 0) {
@@ -440,7 +442,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
     const q = searchQuery.trim().toLowerCase();
     return q ? list.filter(p => p.fileName.toLowerCase().includes(q)) : list;
-  }, [project?.clientSelectionEnabled,lists,activeClient,activeAlbum, activeTab, clientMarkedFilter, colorFilter, searchQuery, photos, albumsForUi,ratingFilter,versionFilter,names]);
+  }, [project?.clientSelectionEnabled,lists,activeClient,groupIds,pendingAI, clientMarkedFilter, colorFilter, searchQuery, photos,ratingFilter,versionFilter,names]);
 
   const aiCullCounts = useMemo(() => countAiCullFilters(baseFilteredPhotos), [baseFilteredPhotos]);
   const hasAnyAiCullResults = aiCullCounts.best + aiCullCounts.blink + aiCullCounts.duplicate + aiCullCounts.blur > 0;
@@ -491,6 +493,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
   const albumBreadcrumb = useMemo(() => {
     if (activeAlbum === "all") return [];
+    if (activeAlbum === "ungrouped") return [{id: activeAlbum, name: tr("Ungrouped")}];
     const trail: { id: string; name: string }[] = [];
     const walk = (albums: Album[], target: string): boolean => {
       for (const a of albums) {
@@ -507,16 +510,17 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     };
     walk(albumsForUi, activeAlbum);
     return trail;
-  }, [activeAlbum, albumsForUi]);
+  }, [activeAlbum, albumsForUi, tr]);
 
 
-  const [albumsOpen, setAlbumsOpen] = useState(false);
+  const [albumsOpen, setAlbumsOpen] = useState(true);
+  const [desktop, setDesktop] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
 
     const media = window.matchMedia("(min-width: 1024px)");
-    const sync = () => setAlbumsOpen(media.matches);
+    const sync = () => setDesktop(media.matches);
     sync();
     media.addEventListener("change", sync);
     return () => media.removeEventListener("change", sync);
@@ -926,7 +930,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     }
   };
 
-  const handleBatchDownload = async (variant: 'preview' | 'original') => {
+  const handleBatchDownload = async (variant: 'preview' | 'full' | 'original') => {
     if (selectedPhotoIds.size === 0) return;
     setDownloadingBatch(true);
     try {
@@ -949,7 +953,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = variant === 'original' ? 'photos-original.zip' : 'photos-preview.zip';
+      a.download = `photos-${variant}.zip`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1274,9 +1278,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const showMeta = Boolean(project) && !notFound && !error && !loading;
 
   const isProjectPaused = Boolean(project?.visual_settings?.share_access?.paused);
-  const isProjectLive = !isProjectPaused && (project?.publishedCount ?? publishedCount) > 0;
+  const isProjectLive = !isProjectPaused && photos.some(photo => photo.isPublished);
   const activeAlbumTitle =
-    albumBreadcrumb.length > 0 ? albumBreadcrumb[albumBreadcrumb.length - 1].name : tr("All Photos");
+    activeAlbum === "ungrouped" ? tr("Ungrouped") : albumBreadcrumb.length > 0 ? albumBreadcrumb[albumBreadcrumb.length - 1].name : tr("All Photos");
 
   const toggleSidebar = () => {
     if (typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches) {
@@ -1289,6 +1293,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (document.querySelector("dialog[open]")) return;
       if (sidebarOpen) {
         setSidebarOpen(false);
         return;
@@ -1334,7 +1339,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             <button
               type="button"
               aria-controls="project-sidebar"
-              aria-expanded={sidebarOpen || !sidebarCollapsed}
+              aria-expanded={desktop ? !sidebarCollapsed : sidebarOpen}
               aria-label={tr("Toggle sidebar")}
               title={tr("Toggle sidebar")}
               onClick={toggleSidebar}
@@ -1372,7 +1377,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   }`}
                   aria-hidden="true"
                 />
-                {isProjectPaused ? tr("Access paused") : isProjectLive ? tr("Published") : tr("Draft")}
+                {isProjectPaused ? tr("Access paused") : isProjectLive ? tr("Client gallery open") : tr("No published photos")}
               </span>
             ) : null}
           </div>
@@ -1449,8 +1454,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               [
                 [
                   LayoutGrid,
-                  "Photo library",
+                  "All Photos",
                   () => {
+                    handleAlbumClick("all");
                     document.getElementById("library")?.scrollIntoView({ block: "start" });
                     setSidebarOpen(false);
                   },
@@ -1478,7 +1484,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 type="button"
                 disabled={!showMeta}
                 onClick={action}
-                aria-current={label === "Photo library" ? "page" : undefined}
+                aria-current={label === "All Photos" && activeAlbum === "all" ? "page" : undefined}
                 className="flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 text-left text-sm font-medium text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink disabled:opacity-45 aria-[current=page]:bg-tech-blue-soft aria-[current=page]:text-tech-blue"
               >
                 <Icon size={16} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
@@ -1487,46 +1493,38 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             ))}
           </nav>
 
-          {project && sections.length > 0 ? (
-            <nav aria-label={tr("Operations")} className="space-y-0.5 border-t border-gallery-line pt-4">
-              <p className="px-2.5 pb-1.5 text-xs font-medium text-gallery-stone">
-                {tr("Operations")}
-              </p>
-              {sections.map(([key, label, Icon]) => (
-                <Link
-                  key={key}
-                  href={"/projects/" + projectId + "/operations/" + key}
-                  onClick={() => setSidebarOpen(false)}
-                  className="flex min-h-9 items-center gap-2.5 rounded-sm px-2.5 text-sm font-medium text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
-                >
-                  <Icon size={16} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
-                  <span className="truncate">{tr(label)}</span>
-                </Link>
-              ))}
-              <div className="mt-2.5 grid gap-2 pt-1">
-                {!loading && !error ? (
-                  <LivePanel
+          {project && showMeta && (
+            <section className="grid min-w-0 gap-2 border-t border-gallery-line pt-4">
+              <h2 className="px-2.5 pb-1 text-xs font-medium text-gallery-stone">{tr("Photo processing")}</h2>
+              <AiRetouchPanel
+                    key={`ai-${projectId}`}
+                    projectId={projectId}
+                    photos={photos}
+                    visibleIds={displayPhotos.map(p => p.id)}
+                    groupIds={groupIds}
+                    groupName={activeAlbumTitle}
+                    strategy={publishStrategy(project.visual_settings)}
+                    onPending={setPendingAI}
+                    selectedIds={Array.from(selectedPhotoIds)}
+                    onRefresh={refreshPhotos}
+                    openTriggerRef={aiRetouchTriggerRef}
+                    canManageWorkerKey={isSuperAdmin}
+                  />
+              <LivePanel
                     key={"live-" + projectId}
                     project={project}
                     refresh={polling.sync}
-                    sync={(auto_publish) =>
+                    sync={(strategy) =>
                       setProject((prev) =>
                         prev
-                          ? { ...prev, visual_settings: { ...prev.visual_settings, auto_publish } }
+                          ? { ...prev, visual_settings: { ...prev.visual_settings, auto_publish: strategy !== "manual", publish_strategy: strategy } }
                           : prev,
                       )
                     }
                   />
-                ) : null}
-                <PicksPanel
+              <PicksPanel
                   key={"picks-" + projectId}
                   projectId={projectId}
-                  enabled={!!project.clientSelectionEnabled}
-                  setEnabled={(value) =>
-                    setProject((prev) =>
-                      prev ? { ...prev, clientSelectionEnabled: value } : prev,
-                    )
-                  }
                   deliver={(list) => {
                     if (uploadOpen) {
                       document.getElementById("resume-upload")?.click();
@@ -1545,59 +1543,65 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     setActiveClient(value);
                   }}
                 />
-              </div>
-            </nav>
-          ) : null}
+            </section>
+          )}
 
-          <nav aria-label={tr("Albums")} className="border-t border-gallery-line pt-4">
-            <div className="mb-1.5 flex items-center justify-between gap-2 pl-2.5 pr-0.5">
-              <button
-                type="button"
-                onClick={() => setAlbumsOpen((prev) => !prev)}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left text-xs font-medium text-gallery-stone hover:text-gallery-ink"
-              >
-                {albumsOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                )}
-                <span className="truncate">{tr("Albums")}</span>
-              </button>
-              <div className="flex shrink-0 items-center">
+          <nav aria-label={tr("Photo groups")} className="border-t border-gallery-line pt-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              {folders.length === 0 ? (
+                <h2 className="px-2 text-sm font-medium text-gallery-ink">{tr("Photo groups")}</h2>
+              ) : (
+                <button
+                  type="button"
+                  aria-expanded={albumsOpen}
+                  onClick={() => setAlbumsOpen((prev) => !prev)}
+                  className="flex min-h-9 flex-1 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-sm font-medium text-gallery-ink hover:bg-gallery-paper-deep"
+                >
+                  {albumsOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+                  {tr("Photo groups")}
+                </button>
+              )}
+              {folders.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setManageFoldersOpen(true)}
-                  className="grid size-7 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
-                  title={tr("Manage albums")}
-                  aria-label={tr("Manage albums")}
+                  className="min-h-9 cursor-pointer rounded-sm px-2 text-xs font-medium text-tech-blue hover:bg-tech-blue-soft"
+                  aria-label={tr("Manage groups")}
                 >
-                  <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {tr("Manage")}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAlbumsOpen(true);
-                    setShowNewFolder(true);
-                  }}
-                  className="grid size-7 cursor-pointer place-items-center rounded-sm text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
-                  title={tr("New album")}
-                  aria-label={tr("New album")}
-                >
-                  <Plus className="h-4 w-4" aria-hidden="true" />
-                </button>
-              </div>
+              )}
             </div>
-
+            {folders.length === 0 && showMeta && (
+              <p className="mb-3 px-2 text-xs leading-5 text-gallery-stone">
+                {tr("Group photos by scene or event, like arrivals and group portraits.")}
+              </p>
+            )}
+            {showMeta && !showNewFolder && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAlbumsOpen(true);
+                  setShowNewFolder(true);
+                }}
+                className="mb-2 flex min-h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-sm border border-gallery-line bg-gallery-surface text-[13px] font-medium text-gallery-ink hover:border-gallery-ink/20"
+              >
+                <Plus size={16} aria-hidden="true" />
+                {tr(activeAlbum === "all" || activeAlbum === "ungrouped" ? "New group" : "New subgroup")}
+              </button>
+            )}
             {showNewFolder && project ? (
               <div className="mb-2.5">
                 <AlbumCreator
+                  sheet={!desktop}
                   type={project.type}
                   projectId={projectId}
                   folders={folders}
-                  parentId={activeAlbum === "all" ? undefined : activeAlbum}
+                  parentId={activeAlbum === "all" || activeAlbum === "ungrouped" ? undefined : activeAlbum}
                   onCreated={(album) => {
                     void refreshFolders();
                     handleAlbumClick(album.id);
+                    setSidebarOpen(false);
                   }}
                   onCancel={() => setShowNewFolder(false)}
                 />
@@ -1606,7 +1610,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
             {albumsOpen && folders.length > 0 ? (
               <AlbumTree
-                albums={albumsForUi}
+                albums={[...albumsForUi.filter(album => album.id !== "all"), {id:"ungrouped", name:tr("Ungrouped"), photoCount:photos.filter(p => !(p.albumId ?? p.folderId)).length}]}
                 activeAlbumId={activeAlbum}
                 onSelect={(id) => {
                   handleAlbumClick(id);
@@ -1617,10 +1621,28 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               />
             ) : null}
           </nav>
+          {project && sections.length > 0 ? (
+            <nav aria-label={tr("More tools")} className="space-y-0.5 border-t border-gallery-line pt-4">
+              <p className="px-2.5 pb-1.5 text-xs font-medium text-gallery-stone">
+                {tr("More tools")}
+              </p>
+              {sections.map(([key, label, Icon]) => (
+                <Link
+                  key={key}
+                  href={"/projects/" + projectId + "/operations/" + key}
+                  onClick={() => setSidebarOpen(false)}
+                  className="flex min-h-9 items-center gap-2.5 rounded-sm px-2.5 text-sm font-medium text-gallery-stone transition-colors hover:bg-gallery-paper-deep hover:text-gallery-ink"
+                >
+                  <Icon size={16} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
+                  <span className="truncate">{tr(label)}</span>
+                </Link>
+              ))}
+            </nav>
+          ) : null}
         </aside>
 
         <main id="library" className="min-w-0 flex-1 scroll-mt-14 px-4 pt-5 pb-32 sm:px-6 lg:px-8">
-          <div className="mx-auto max-w-[1440px] space-y-4">
+          <div className="mx-auto max-w-[1440px] space-y-2 sm:space-y-4">
             {polling.paused ? (
               <div
                 role="status"
@@ -1638,7 +1660,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             {/* Library heading + primary Upload CTA */}
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-4">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-1 text-[13px] text-gallery-stone">
+                <div className="hidden flex-wrap items-center gap-1 text-[13px] text-gallery-stone sm:flex">
                   <button
                     type="button"
                     onClick={() => handleAlbumClick("all")}
@@ -1735,7 +1757,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
               {hasAnyAiCullResults || aiCullFilter !== "all" ? (
                 <div
-                  className="mb-2 flex flex-wrap items-center gap-1.5"
+                  className="mb-2 flex w-full flex-wrap items-center gap-1.5"
                   role="group"
                   aria-label={tr("AI review filter")}
                 >
@@ -1779,7 +1801,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
             {/* Single-row PhotoToolbar */}
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-40 flex-1 sm:max-w-xs">
+              <div className="relative min-w-0 flex-1 sm:min-w-40 sm:max-w-xs">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-gallery-stone"
                   aria-hidden="true"
@@ -1790,7 +1812,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   placeholder={tr("Search…")}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="studio-field !min-h-9 !pl-9 text-base sm:text-[13px]"
+                  className="studio-field w-full min-w-0 !min-h-9 !pl-9 text-base sm:text-[13px]"
                 />
               </div>
 
@@ -1815,20 +1837,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 ) : null}
               </button>
 
-              {showMeta ? (
-                <AiRetouchPanel
-                  key={`ai-${projectId}`}
-                  projectId={projectId}
-                  photos={photos}
-                  selectedIds={Array.from(selectedPhotoIds)}
-                  onRefresh={refreshPhotos}
-                  openTriggerRef={aiRetouchTriggerRef}
-                  canManageWorkerKey={isSuperAdmin}
-                />
-              ) : null}
-
-              <div className="ml-auto flex shrink-0 items-center gap-1.5">
-                <label className="studio-tool !pr-1.5">
+              <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
+                <label className="studio-tool !px-1.5 sm:!px-3">
                   <span className="hidden text-gallery-stone sm:inline">{tr("Sort")}</span>
                   <select
                     aria-label={tr("Sort")}
@@ -1870,7 +1880,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                         aria-label={tr(mode === "grid" ? "Grid" : "List")}
                         aria-pressed={active}
                         onClick={() => setViewMode(mode)}
-                        className={`grid size-8 cursor-pointer place-items-center rounded-sm transition-colors ${
+                        className={`${active ? "hidden sm:grid" : "grid"} size-8 cursor-pointer place-items-center rounded-sm transition-colors ${
                           active
                             ? "bg-tech-blue-soft text-tech-blue"
                             : "text-gallery-stone hover:text-gallery-ink"
@@ -2058,9 +2068,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 aria-label={tr("Batch actions")}
                 className="sf-dock-in fixed inset-x-2 bottom-[max(0.85rem,env(safe-area-inset-bottom))] z-30 mx-auto flex w-fit max-w-[96vw] flex-wrap items-center justify-center gap-1 rounded-lg bg-gallery-night p-1.5 text-gallery-surface shadow-float ring-1 ring-white/15 sm:gap-1.5"
               >
-                <span className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-white/15 pr-1 pl-3 text-[13px] font-semibold whitespace-nowrap text-white tabular-nums">
+                <span className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-sm bg-white/15 pr-0 pl-1.5 sm:pr-1 sm:pl-3 text-[13px] font-semibold whitespace-nowrap text-white tabular-nums">
                   <span>
-                    {selectedPhotoIds.size} {tr("selected")}
+                    {selectedPhotoIds.size} <span className="hidden sm:inline">{tr("selected")}</span>
                   </span>
                   <button
                     type="button"
@@ -2080,20 +2090,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   type="button"
                   onClick={() => void handleBatchPublish(true)}
                   disabled={deleting || moving || publishing || downloadingBatch}
-                  className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-3 text-[13px] font-medium whitespace-nowrap text-white transition-colors hover:bg-white/15 active:scale-[0.97] disabled:opacity-45"
+                  className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-1.5 sm:px-3 text-[13px] font-medium whitespace-nowrap text-white transition-colors hover:bg-white/15 active:scale-[0.97] disabled:opacity-45"
                 >
-                  <Eye className="h-4 w-4" aria-hidden="true" />
-                  <span>{publishing ? tr("Publishing…") : tr("Publish selection")}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleBatchPublish(false)}
-                  disabled={deleting || moving || publishing || downloadingBatch}
-                  className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-3 text-[13px] font-medium whitespace-nowrap text-white/90 transition-colors hover:bg-white/15 active:scale-[0.97] disabled:opacity-45"
-                >
-                  <EyeOff className="h-4 w-4" aria-hidden="true" />
-                  <span>{tr("Unpublish")}</span>
+                  <Eye className="hidden h-4 w-4 sm:block" aria-hidden="true" />
+                  <span>{publishing ? tr("Publishing…") : tr("Publish")}</span>
                 </button>
 
                 {showMeta ? (
@@ -2104,41 +2104,17 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       aiRetouchTriggerRef.current?.();
                     }}
                     disabled={deleting || moving || publishing || downloadingBatch}
-                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm bg-tech-blue px-3 text-[13px] font-medium whitespace-nowrap text-white transition-[filter,transform] hover:brightness-110 active:scale-[0.97] disabled:opacity-45"
+                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm bg-tech-blue px-1.5 sm:px-3 text-[13px] font-medium whitespace-nowrap text-white transition-[filter,transform] hover:brightness-110 active:scale-[0.97] disabled:opacity-45"
                   >
-                    <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>{tr("Retouch & cull")}</span>
+                    <Sparkles className="hidden h-4 w-4 sm:block" aria-hidden="true" />
+                    <span>{tr("AI Retouch")}</span>
                   </button>
                 ) : null}
 
-                <div className="flex items-center gap-1 rounded-sm bg-white/10 px-2 py-0.5">
-                  <Folder className="h-3.5 w-3.5 shrink-0 text-white/70" aria-hidden="true" />
-                  <select
-                    aria-label={tr("Move")}
-                    value={moveTargetFolderId}
-                    onChange={(e) => setMoveTargetFolderId(e.target.value)}
-                    className="h-8 max-w-28 bg-transparent text-xs text-white focus:outline-none sm:max-w-36 sm:text-[13px] [&>option]:text-gallery-ink"
-                  >
-                    <option value="">{tr("No album")}</option>
-                    {folders.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleBatchMove(moveTargetFolderId, Array.from(selectedPhotoIds))
-                    }
-                    disabled={moving || deleting || publishing}
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-white/20 px-2 text-xs font-medium text-white transition-colors hover:bg-white/30 disabled:opacity-50"
-                  >
-                    <Move className="h-3 w-3" aria-hidden="true" />
-                    {moving ? tr("Moving…") : tr("Move")}
-                  </button>
-                </div>
-
+                <button type="button" className="inline-flex min-h-9 items-center gap-1 rounded-sm px-2 text-[13px] hover:bg-white/15" disabled={downloadingBatch}
+                  onClick={() => {setBatchMoreOpen(false); setDownloadChoiceOpen(true)}}>
+                  <Download size={15} className="hidden sm:block" />{tr("Download")}
+                </button>
                 <div className="relative">
                   <button
                     type="button"
@@ -2146,7 +2122,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     aria-label={tr("More actions")}
                     onClick={() => setBatchMoreOpen((v) => !v)}
                     disabled={deleting || moving || publishing || downloadingBatch}
-                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-2.5 text-[13px] font-medium text-white/90 transition-colors hover:bg-white/15 disabled:opacity-45"
+                    className="inline-flex min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-1 sm:px-2.5 text-[13px] font-medium text-white/90 transition-colors hover:bg-white/15 disabled:opacity-45"
                   >
                     {downloadingBatch ? (
                       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -2158,20 +2134,50 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   {batchMoreOpen ? (
                     <div
                       role="menu"
-                      className="sf-dialog-in absolute right-0 bottom-full mb-2 w-52 rounded-md border border-gallery-line bg-gallery-surface p-1.5 text-gallery-ink shadow-float"
+                      className="sf-dialog-in absolute right-0 bottom-full mb-2 max-h-[60dvh] w-56 overflow-y-auto rounded-md border border-gallery-line bg-gallery-surface p-1.5 text-gallery-ink shadow-float"
                     >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setBatchMoreOpen(false);
-                          setDownloadChoiceOpen(true);
-                        }}
-                        className="flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-sm px-2.5 py-2 text-left text-sm transition-colors hover:bg-gallery-paper-deep"
-                      >
-                        <Download className="h-4 w-4 text-gallery-stone" aria-hidden="true" />
-                        {tr("Download")}
+                      <button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
+                        onClick={() => {setBatchMoreOpen(false); aiRetouchTriggerRef.current?.("screen")}}>
+                        <SlidersHorizontal size={16}/>{tr("AI culling")}
                       </button>
+                <button
+                  type="button"
+                  onClick={() => { setBatchMoreOpen(false); void handleBatchPublish(false); }}
+                  disabled={deleting || moving || publishing || downloadingBatch}
+                  className="flex w-full min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm px-3 text-[13px] font-medium whitespace-nowrap text-gallery-ink transition-colors hover:bg-gallery-paper-deep active:scale-[0.97] disabled:opacity-45"
+                >
+                  <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  <span>{tr("Unpublish")}</span>
+                </button>
+
+                <div className="flex items-center gap-1 rounded-sm bg-gallery-paper-deep px-2 py-0.5">
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-gallery-stone" aria-hidden="true" />
+                  <select
+                    aria-label={tr("Move")}
+                    value={moveTargetFolderId}
+                    onChange={(e) => setMoveTargetFolderId(e.target.value)}
+                    className="h-8 max-w-28 bg-transparent text-xs text-gallery-ink focus:outline-none sm:max-w-24 sm:text-[13px] [&>option]:text-gallery-ink"
+                  >
+                    <option value="">{tr("No album")}</option>
+                    {folders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      {setBatchMoreOpen(false); void handleBatchMove(moveTargetFolderId, Array.from(selectedPhotoIds))}
+                    }
+                    disabled={moving || deleting || publishing}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm bg-gallery-surface px-2 text-xs font-medium text-gallery-ink transition-colors hover:bg-white/30 disabled:opacity-50"
+                  >
+                    <Move className="h-3 w-3" aria-hidden="true" />
+                    {moving ? tr("Moving…") : tr("Move")}
+                  </button>
+                </div>
+
                       <button
                         type="button"
                         role="menuitem"
@@ -2283,7 +2289,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 onAlbumClick={handleAlbumClick}
                 onDragPhoto={(id, albumId) => {
                   const folder = folders.find((f) => f.id === albumId);
-                  if (!folder && albumId !== "all") return;
+                  if (!folder && albumId !== "all" && albumId !== "ungrouped") return;
                   const target = folder?.id ?? "";
                   const ids = displayPhotos
                     .filter(
@@ -2362,13 +2368,13 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
       )}
       {reviewError && <button role="alert" onClick={()=>setReviewError(false)} className="fixed top-4 left-1/2 z-[1200] -translate-x-1/2 rounded-lg bg-red-700 p-3 text-white">{tr("Could not save ratings or labels. Reloaded photos.")} ×</button>}
       <UploadPanel
-        autoPublish={project?.visual_settings?.auto_publish === true}
+        strategy={publishStrategy(project?.visual_settings)}
         projectName={project?.name}
         projectType={project?.type}
         open={uploadOpen} delivery={delivery}
         onClose={() => {setUploadOpen(false);setDelivery(null)}}
         projectId={projectId}
-        initialFolderId={activeAlbum !== 'all' ? activeAlbum : undefined}
+        initialFolderId={activeAlbum !== 'all' && activeAlbum !== 'ungrouped' ? activeAlbum : undefined}
         folders={folders}
         onFolderCreated={refreshFolders}
         onUploadDone={(_, folderId) => {
@@ -2399,7 +2405,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
           <div className="sf-dialog-in flex w-full max-w-2xl flex-col rounded-lg border border-gallery-line bg-gallery-surface shadow-float">
             <div className="flex items-center justify-between border-b border-gallery-line px-6 py-4">
               <div>
-                <h2 className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">{tr("Manage Albums")}</h2>
+                <h2 className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">{tr("Manage groups")}</h2>
               </div>
               <Button variant="ghost" size="sm" onClick={() => setManageFoldersOpen(false)}>{tr("Close")}</Button>
             </div>
@@ -2834,10 +2840,11 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
           <div className="sf-dialog-in w-full max-w-md rounded-2xl border border-border bg-card p-5 shadow-2xl">
             <h3 className="text-base font-semibold text-foreground">{tr("Batch Download")}</h3>
 
-            <div className="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => setDownloadChoiceOpen(false)} disabled={downloadingBatch}>{tr("Cancel")}</Button>
-              <Button type="button" variant="outline" className="w-full sm:w-auto" onClick={() => void handleBatchDownload('preview')} disabled={downloadingBatch}>{tr("Download Preview")}</Button>
-              <Button type="button" className="w-full sm:w-auto" onClick={() => void handleBatchDownload('original')} disabled={downloadingBatch}>{tr("Download Original")}</Button>
+            <div className="mt-4 grid gap-2">
+              <Button type="button" onClick={() => void handleBatchDownload('preview')} disabled={downloadingBatch}>{tr("Download HD")}</Button>
+              <Button type="button" variant="outline" onClick={() => void handleBatchDownload('full')} disabled={downloadingBatch}>{tr("Download full size")}</Button>
+              <Button type="button" variant="outline" onClick={() => void handleBatchDownload('original')} disabled={downloadingBatch}>{tr("Download camera original")}</Button>
+              <Button type="button" variant="ghost" onClick={() => setDownloadChoiceOpen(false)} disabled={downloadingBatch}>{tr("Cancel")}</Button>
             </div>
           </div>
         </div>

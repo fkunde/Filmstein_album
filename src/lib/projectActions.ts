@@ -1,3 +1,4 @@
+import { invalidateProjectReadCaches } from "@/lib/projectReadCache";
 import { supabase } from "@/lib/supabase/server";
 import { requireAdminApiAuth } from "@/lib/auth/session";
 import { getProjectPermissionContext } from "@/lib/auth/projectPermissions";
@@ -124,5 +125,29 @@ export async function photoAction(
       { success: false, error: "Operation unavailable" },
       { status: 409 },
     );
+  if (action === "restore") {
+    // The existing recycle-bin RPC restores visibility of file rows, but leaves
+    // the active preview pointer at the pre-restore file. Reconcile AI versions.
+    for (const photoId of new Set(ids)) {
+      const { data: display, error: fileError } = await supabase.from("photo_files")
+        .select("id, version_no, processing_meta").eq("photo_id", photoId)
+        .eq("branch_type", "display").is("processing_meta->>bin_id", null)
+        .order("version_no", { ascending: false }).limit(1).maybeSingle();
+      if (fileError) throw fileError;
+      const meta = display?.processing_meta;
+      if (!display || meta?.derived_from !== "ai_retouch") continue;
+      const {data: photo, error: readError} = await supabase.from("photos")
+        .select("metadata,updated_at").eq("project_id", data.project_id)
+        .eq("global_photo_id", photoId).single();
+      if (readError) throw readError;
+      const {error: syncError} = await supabase.from("photos").update({
+        retouched_file_id: display.id,
+        metadata: {...photo.metadata, ai_retouch: {...meta, version_no: display.version_no}},
+        updated_at: new Date().toISOString(),
+      }).eq("global_photo_id", photoId).eq("project_id", data.project_id).eq("updated_at", photo.updated_at);
+      if (syncError) throw syncError;
+    }
+  }
+  invalidateProjectReadCaches(data.project_id);
   return Response.json({ success: true });
 }

@@ -15,7 +15,7 @@ export async function GET(req: Request) {
       return Response.json({ success: false, error: 'Missing projectId or photoId' }, { status: 400 })
     }
 
-    const { buffer, mimeType } = await readOriginalPhotoBufferForWorker(projectId, photoId)
+    const { buffer, mimeType } = await readOriginalPhotoBufferForWorker(projectId, photoId, url.searchParams.get('cullOnly') === '1')
     return new Response(new Uint8Array(buffer), {
       status: 200,
       headers: {

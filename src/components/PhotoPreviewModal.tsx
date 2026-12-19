@@ -1,5 +1,6 @@
 "use client";
 
+import PhotoDownloads, {sizeLabel} from "./PhotoDownloads";
 import { useTranslator } from "@/i18n/client";
 import SwipeTrack from "./SwipeTrack";
 import { useLayoutEffect,useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -59,7 +60,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const [imageLoading, setImageLoading] = useState(true);
   const [highResId,setHighResId]=useState<string|null>(null);
   const highResRequested=highResId===current?.id;
-  const setHighResRequested=(requested:boolean)=>setHighResId(requested?current.id:null);
+  const setHighResRequested=useCallback((requested:boolean)=>setHighResId(requested?current?.id:null), [current?.id]);
   const [highResLoaded, setHighResLoaded] = useState(false);
   const [highResFailed, setHighResFailed] = useState(false);
   const [printPreviewEnabled, setPrintPreviewEnabled] = useState(false);
@@ -112,11 +113,11 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     }
     setSplitCompare(false);
     setZoom(!fullSize);
-  }, [printPreviewEnabled, fullSize, highResRequested, imageLoading]);
+  }, [printPreviewEnabled, fullSize, highResRequested, imageLoading, setHighResRequested]);
 
   useEffect(()=>{
     if(!open || !current) return;
-    const canCompare = Boolean(!clientDownloadMode && current?.originalUrl && current?.displayUrl && current.originalUrl !== current.displayUrl);
+    const canCompare = Boolean(!clientDownloadMode && (current?.versionCount ?? 1) > 1 && current?.originalUrl && current?.displayUrl && current.originalUrl !== current.displayUrl);
     const handler=(e:KeyboardEvent)=>{
       if(e.isComposing || e.ctrlKey || e.metaKey || (e.altKey&&!reviewKey(e)) || (e.target as Element)?.closest?.("input,textarea,select,[contenteditable=true]")) return;
       if(showShortcuts){
@@ -213,6 +214,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     latestVersionNo?: number;
   };
 
+  const imageRevision = encodeURIComponent(photo?.revision || String(photo?.latestVersionNo ?? 1))
   const watermarkConfig = getClientWatermarkConfig(project)
   const watermarkVersionSignature = getWatermarkVersionSignature(project)
   const debugPreview = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
@@ -242,7 +244,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     ? `/api/photos/${photo.id}/print-render?projectId=${encodeURIComponent(projectId)}&ts=${photo.id}-print-${index}`
     : ''
   const previewFallbackSrc = photo
-    ? `/api/photos/${photo.id}/client-render?mode=preview&disposition=inline&ts=${photo.id}-${index}&wv=${encodeURIComponent(watermarkVersionSignature)}${debugPreview ? '&debug=1' : ''}`
+    ? `/api/photos/${photo.id}/client-render?mode=preview&disposition=inline&ts=${photo.id}-${index}&v=${imageRevision}&wv=${encodeURIComponent(watermarkVersionSignature)}${debugPreview ? '&debug=1' : ''}`
     : ''
 
   const canUseDirectClientPreview = Boolean(
@@ -261,15 +263,19 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
 
   const highResSrc = photo
     ? (clientDownloadMode
-      ? `/api/photos/${photo.id}/client-render?mode=download&disposition=inline&ts=${photo.id}-${index}-hires&wv=${encodeURIComponent(watermarkVersionSignature)}${debugPreview ? '&debug=1' : ''}`
-      : (photo.originalUrl || photo.retouchedOriginalUrl || photo.displayUrl || photo.file_url || photo.url || photo.originalUrl || photo.thumbUrl))
+      ? `/api/photos/${photo.id}/client-render?mode=download&disposition=inline&ts=${photo.id}-${index}-hires&v=${imageRevision}&wv=${encodeURIComponent(watermarkVersionSignature)}${debugPreview ? '&debug=1' : ''}`
+      : (photo.retouchedOriginalUrl || photo.originalUrl || photo.displayUrl || photo.file_url || photo.url || photo.thumbUrl))
     : ''
 
-  const hasOriginalCompare = Boolean(!clientDownloadMode && photo?.originalUrl && photo?.displayUrl && photo.originalUrl !== photo.displayUrl)
+  const fullLabel = [tr("View full size"), sizeLabel(photo?.sizes?.full, false)].filter(Boolean).join(" · ")
+  const quality = [tr(highResRequested && highResLoaded ? "Full size" : "HD photo"),
+    sizeLabel(highResRequested && highResLoaded ? photo?.sizes?.full : photo?.sizes?.display, false)].filter(Boolean).join(" · ")
+  const hasOriginalCompare = Boolean(!clientDownloadMode && (photo?.versionCount ?? 1) > 1 && photo?.originalUrl && photo?.displayUrl && photo.originalUrl !== photo.displayUrl)
   const effectiveProjectId = projectId || photo?.projectId || project?.id
 
   const handleSingleAiAction = async (action: 'retouch_photos' | 'revert_photos') => {
     if (!effectiveProjectId || !photo?.id || aiBusy) return
+    if (action === 'revert_photos' && !window.confirm(tr("Move AI edits for {count} photos to the recycle bin? These photos will be unpublished.").replace("{count}", "1"))) return
     setAiBusy(true)
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(effectiveProjectId)}/ai-retouch`, {
@@ -278,17 +284,20 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
         body: JSON.stringify({ action, photoIds: [photo.id] }),
       })
       const data = await res.json().catch(() => ({}))
-      if (!res.ok || !data.success) {
+      if (!res.ok || !data.success || (action === "revert_photos" && data.revertedCount !== 1)) {
         toast({ variant: "error", title: data.error || tr("AI retouch action failed") })
         return
       }
       setCompareOriginal(false)
       setSplitCompare(false)
+      if (data.queued) window.dispatchEvent(new Event("snapflare-ai-queued"))
       await Promise.resolve(onAiRetouchChanged?.())
       toast({
         variant: "success",
-        title: tr(action === "revert_photos" ? "Reverted to original" : "Queued for AI retouch"),
+        title: tr(action === "revert_photos" ? "Reverted to original" : data.processed ? "AI Retouched" : "Queued for AI retouch"),
       })
+    } catch {
+      toast({variant:"error",title:tr("AI retouch action failed")})
     } finally {
       setAiBusy(false)
     }
@@ -359,7 +368,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
 
   const openDownload = async (variant: "current" | "retouched-original" | "original" | "client-display" | "client-original") => {
     const url = clientDownloadMode
-      ? `/api/photos/${photo.id}/client-render?mode=${variant === 'client-display' ? 'preview' : 'download'}&disposition=attachment&wv=${encodeURIComponent(watermarkVersionSignature)}`
+      ? `/api/photos/${photo.id}/client-render?mode=${variant === 'client-display' ? 'preview' : 'download'}&disposition=attachment&v=${imageRevision}&wv=${encodeURIComponent(watermarkVersionSignature)}`
       : `/api/photos/${photo.id}/download?variant=${variant}`;
     const check = await fetch(url, { method: "HEAD" });
     if (!check.ok) {
@@ -378,9 +387,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   };
 
   const aiCullBadge = getAiCullBadge(photo.aiCull);
-  const hasRetouchedOriginal = Boolean(
-    photo.retouchedOriginalUrl && photo.retouchedOriginalUrl !== photo.originalUrl
-  );
+
 
   const handleDelete = async (mode: 'current' | 'all') => {
     const action = mode === 'all' ? onDeleteAllVersions : onDeleteCurrent;
@@ -412,7 +419,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       }}
     >
       {showDownloadMenu && <div className="absolute inset-0 z-[9]" onClick={e=>e.stopPropagation()} onPointerDown={e=>{e.preventDefault();e.stopPropagation();setShowDownloadMenu(false)}} />}
-      <div className="absolute left-4 top-4 z-10 flex flex-wrap items-center gap-2">
+      <div className="pointer-events-none absolute inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-20 flex flex-wrap items-start justify-between gap-2 sm:inset-x-4">
+      <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
         {photo.isPublished === false && (
           <span className="inline-flex items-center rounded-md bg-zinc-900/85 px-2.5 py-1 text-[11px] font-semibold text-white ring-1 ring-white/10">{tr("Unpublished")}</span>
         )}
@@ -421,15 +429,13 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             {printStatusLabel}
           </span>
         )}
-        {!clientDownloadMode && hasOriginalCompare && (
+        {!printPreviewEnabled && (
           <span className={`inline-flex items-center rounded-md px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm ${splitCompare ? 'bg-indigo-600/90' : showingOriginal ? 'bg-amber-600/90' : 'bg-sky-600/90'}`}>
             {splitCompare
               ? tr("Split compare")
               : showingOriginal
               ? tr("Viewing: Original (v1)")
-              : photo.aiRetouch
-                ? `${tr("AI Retouched")} (${photo.aiRetouch.engineVersion}${photo.aiRetouch.route ? ' · ' + photo.aiRetouch.route : ''})`
-                : `${tr("Current version")} (v${photo.latestVersionNo || 2})`}
+              : (!clientDownloadMode && photo.aiRetouch ? tr("AI Retouched") + " · " : "") + quality}
           </span>
         )}
         {!clientDownloadMode && aiCullBadge && (
@@ -443,7 +449,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
         )}
       </div>
 
-      <div className="absolute top-4 right-4 z-10 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+      <div className="pointer-events-auto ml-auto flex max-w-full flex-wrap items-center justify-end gap-1 sm:gap-2">
         {!clientDownloadMode && hasOriginalCompare && (
           <>
             <Button
@@ -483,7 +489,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             <Button
               size="sm"
               variant="ghost"
-              disabled={aiBusy}
+              disabled={aiBusy || photo.aiPending}
+              aria-label={tr("Revert original")}
               className="gap-1 text-white hover:bg-white/15"
               onClick={(e) => {
                 e.stopPropagation();
@@ -497,7 +504,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             <Button
               size="sm"
               variant="ghost"
-              disabled={aiBusy}
+              disabled={aiBusy || photo.aiPending}
+              aria-label={tr("AI Retouch")}
               className="gap-1 text-sky-300 hover:bg-white/15 hover:text-sky-200"
               onClick={(e) => {
                 e.stopPropagation();
@@ -626,60 +634,12 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
           <Info className="h-5 w-5" />
         </Button>
         <div className="relative">
-          <Button size="icon" variant="ghost" className="text-white hover:bg-white/10" onClick={(e) => { e.stopPropagation(); setShowDownloadMenu((v) => !v); }}>
+          <Button aria-label={tr("Download")} size="icon" variant="ghost" className="text-white hover:bg-white/10" onClick={(e) => { e.stopPropagation(); setShowDownloadMenu((v) => !v); }}>
             <Download className="h-5 w-5" />
           </Button>
           {showDownloadMenu && (
-            <div className="absolute right-0 top-10 z-30 min-w-40 rounded-lg border border-border bg-card p-1 text-foreground shadow-lg">
-              {clientDownloadMode ? (
-                <>
-                  <button
-                    type="button"
-                    className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openDownload("client-display");
-                    }}
-                  >{tr("Download Preview")}</button>
-                  <button
-                    type="button"
-                    className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openDownload("client-original");
-                    }}
-                  >{tr("Download Original")}</button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openDownload("current");
-                    }}
-                  >{photo.aiRetouch ? tr("Download AI Retouched") : tr("Download Current Version")}</button>
-                  {hasRetouchedOriginal && (
-                    <button
-                      type="button"
-                      className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void openDownload("retouched-original");
-                      }}
-                    >{tr("Download Retouched Original")}</button>
-                  )}
-                  <button
-                    type="button"
-                    className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-muted"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openDownload("original");
-                    }}
-                  >{tr("Download Initial Original")}</button>
-                </>
-              )}
+            <div className="absolute right-0 top-10 z-30 w-48 rounded-lg border border-border bg-card p-1 text-foreground shadow-lg">
+              <PhotoDownloads photo={photo} client={clientDownloadMode} download={openDownload} />
             </div>
           )}
         </div>
@@ -699,6 +659,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
         <Button size="icon" variant="ghost" aria-label={tr("Close")} className="h-10 w-10 text-white hover:bg-white/10" onClick={onClose}>
           <X className="h-5 w-5" />
         </Button>
+      </div>
       </div>
 
       <button
@@ -906,7 +867,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               setImageLoading(false);
             }
             setZoom(!fullSize);
-          }} className="rounded-full border border-white/30 px-2 py-1.5">{fullSize?tr("Fit to screen"):"100%"}</button>}
+          }} className="rounded-full border border-white/30 px-2 py-1.5">{fullSize ? tr("Fit to screen") : fullLabel}</button>}
         </div>}
         {!review && !printPreviewEnabled && !highResLoaded && (
           <button
@@ -920,7 +881,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               setHighResFailed(false)
             }}
           >
-            {highResRequested && imageLoading ? tr("Loading original…") : tr("View Original")}
+            {highResRequested && imageLoading ? tr("Loading high resolution…") : fullLabel}
           </button>
         )}
         {printPreviewEnabled && (

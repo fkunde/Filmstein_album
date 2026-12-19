@@ -16,7 +16,7 @@ const BRANCH_TYPE_DISPLAY = 'display';
 const BRANCH_TYPE_ORIGINAL = 'original';
 
 type FileRow = PhotoFileRow;
-type DownloadVariant = 'preview' | 'original'
+type DownloadVariant = 'preview' | 'full' | 'original'
 
 function getSupabaseAdmin() {
   const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -58,7 +58,10 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
     const { photoIds, clientSafe } = body;
-    const variant: DownloadVariant = body?.variant === 'original' ? 'original' : 'preview'
+    const variant: DownloadVariant = body?.variant === 'original' || body?.variant === 'full' ? body.variant : 'preview'
+    if (clientSafe === true && variant !== 'preview') {
+      return Response.json({ error: 'Client ZIP downloads require the preview variant' }, { status: 403 })
+    }
 
     if (!Array.isArray(photoIds) || photoIds.length === 0) {
       return Response.json({ error: "photoIds is required and must be a non-empty array" }, { status: 400 });
@@ -134,20 +137,19 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const branchType = variant === 'original' ? BRANCH_TYPE_ORIGINAL : BRANCH_TYPE_DISPLAY
     const { data: files, error } = await supabase
       .from("photo_files")
       .select("id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at")
       .is("processing_meta->>bin_id",null)
       .in("photo_id", allowedPhotoIds)
-      .eq("branch_type", branchType);
+      .in("branch_type", variant === "preview" ? [BRANCH_TYPE_DISPLAY] : [BRANCH_TYPE_ORIGINAL, BRANCH_TYPE_DISPLAY]);
 
     if (error) {
       return Response.json({ error: error.message }, { status: 500 });
     }
 
     if (!files || files.length === 0) {
-      return Response.json({ error: variant === 'original' ? 'No original files found for the given photo IDs' : 'No preview files found for the given photo IDs' }, { status: 404 });
+      return Response.json({ error: variant !== 'preview' ? 'No original files found for the given photo IDs' : 'No preview files found for the given photo IDs' }, { status: 404 });
     }
 
     const filesByPhotoId = new Map<string, FileRow[]>();
@@ -161,19 +163,19 @@ export async function POST(request: NextRequest) {
     for (const photoId of allowedPhotoIds) {
       const rows = filesByPhotoId.get(photoId) ?? [];
       const versionBundle = variant === 'original' ? getFirstVersionFiles(rows) : getLatestVersionFiles(rows)
-      const file = variant === 'original' ? versionBundle?.byBranch.original : versionBundle?.byBranch.display
+      const file = variant === 'preview' ? versionBundle?.byBranch.display : versionBundle?.byBranch.original
       if (file) {
         selectedFiles.push(file)
       }
     }
 
     if (selectedFiles.length === 0) {
-      return Response.json({ error: variant === 'original' ? 'No original files found for the given photo IDs' : 'No preview files found for the given photo IDs' }, { status: 404 });
+      return Response.json({ error: variant !== 'preview' ? 'No original files found for the given photo IDs' : 'No preview files found for the given photo IDs' }, { status: 404 });
     }
 
     const zip = new JSZip();
     let successCount = 0;
-    let skippedCount = 0
+    let skippedCount = allowedPhotoIds.length - selectedFiles.length
 
     for (const file of selectedFiles) {
       try {
@@ -195,7 +197,7 @@ export async function POST(request: NextRequest) {
       compressionOptions: { level: 6 },
     });
 
-    const baseName = variant === 'original' ? 'photos-original.zip' : 'photos-preview.zip'
+    const baseName = `photos-${variant}.zip`
 
     return new Response(new Uint8Array(zipBuffer), {
       headers: {

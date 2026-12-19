@@ -1,5 +1,7 @@
 "use client";
 
+import PublishStrategyField from "./PublishStrategyField"
+import {publishStrategy} from "@/lib/publishStrategy"
 import { useTranslator } from "@/i18n/client";
 import { useState, useEffect, useMemo } from "react";
 import { X, Upload, Loader2, Download, Trash2, ChevronDown, ChevronRight, Images, Crop, CheckCircle2, SlidersHorizontal, ShieldCheck, Palette, Stamp, HardDrive, Radio } from "lucide-react";
@@ -292,7 +294,7 @@ export default function ProjectEditDialog({
   const [watermarkOffsetY, setWatermarkOffsetY] = useState(String(project.visual_settings?.watermark?.offset_y ?? 0));
   const [watermarkScale, setWatermarkScale] = useState(String(project.visual_settings?.watermark?.scale ?? 1));
   const [watermarkOpacity, setWatermarkOpacity] = useState(String(project.visual_settings?.watermark?.opacity ?? 1));
-  const [autoPublish,setAutoPublish]=useState(project.visual_settings?.auto_publish===true);
+  const [strategy,setStrategy]=useState(publishStrategy(project.visual_settings));
   const [paused,setPaused] = useState(Boolean(project.visual_settings?.share_access?.paused));
   const [sharePasswordEnabled, setSharePasswordEnabled] = useState(Boolean(project.visual_settings?.share_access?.enabled));
   const [sharePasswordValue, setSharePasswordValue] = useState('');
@@ -1223,7 +1225,8 @@ export default function ProjectEditDialog({
 
       const nextCoverUrl = normalizedProjectAssets.cover?.url || ''
       const nextVisualSettings = {
-        auto_publish: autoPublish,
+        auto_publish: strategy !== "manual",
+        publish_strategy: strategy,
         watermark: {
           enabled: watermarkSectionEnabled ? watermarkEnabled : false,
           position: watermarkPosition,
@@ -1509,10 +1512,7 @@ export default function ProjectEditDialog({
             </div>
 
             <div className="rounded-lg border border-border bg-background p-4 space-y-3">
-              <label className="flex items-start gap-2 text-sm">
-                <input className="mt-1" type="checkbox" checked={autoPublish} onChange={e=>setAutoPublish(e.target.checked)}/>
-                {tr("Publish new web and FTP photos automatically after processing")}
-              </label>
+              <PublishStrategyField value={strategy} onChange={setStrategy} />
               <label className="grid gap-2 text-sm font-medium">{tr("Gallery access")}
                 <select className="rounded-md border bg-background p-2" value={paused?"paused":sharePasswordEnabled?"password":"open"}
                   onChange={e=>{

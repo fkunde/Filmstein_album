@@ -5,7 +5,7 @@ Makes ONLY outbound HTTPS requests to the Snapflare server:
   - Zero public IP, zero port forwarding, zero Tailscale/Cloudflare Tunnel needed.
   - Downloads originals directly via short-lived R2 presigned URLs.
   - Runs V5.1.2 retouch + burst blink culling locally on Mac CPU.
-  - Uploads compact 1920px JPEG + explainable JSON params back to Snapflare.
+  - Uploads full-resolution JPEG + explainable JSON params back to Snapflare.
 
 Usage:
   PYTHONPATH=ai-lab ai-lab/private/bench/bin/python -m retouch_service.worker \\
@@ -253,8 +253,8 @@ def process_claimed_job(
             fname = str(it.get("fileName") or pid)
             try:
                 opts = RetouchRequestOptions(
-                    max_edge=1920,
-                    jpeg_quality=91,
+                    max_edge=0,
+                    jpeg_quality=95,
                     preset=str(cfg.get("preset") or "clean_tech_cool"),
                     intensity=float(cfg.get("intensity", 1.0)),
                     skin_smooth_strength=float(cfg.get("skin_smooth_strength", 0.54)),

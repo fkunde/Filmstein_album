@@ -273,6 +273,8 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     {!hiddenNames&&<p className="truncate text-sm font-medium text-gallery-ink tabular-nums">{photo.fileName}</p>}
+                    {photo.aiPending && <span className="text-xs text-tech-blue">{tr("AI processing")}</span>}
+                    {!clientDownloadMode && !photo.aiPending && photo.aiRetouch && <span className="text-xs text-tech-blue">{tr(photo.aiRetouch.qcPassed === false ? "Review AI edit" : "AI Retouched")}</span>}
                     {photo.isPublished === false && <span className="rounded-sm bg-gallery-paper-deep px-1.5 py-0.5 text-[11px] font-medium text-gallery-stone">{tr("Unpublished")}</span>}
                     {editReview&&<Stars photo={photo} edit={editReview}/>}
                     {(photo.adminColorTags ?? []).length > 0 && (
