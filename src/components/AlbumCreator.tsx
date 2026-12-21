@@ -25,8 +25,8 @@ export function albumPath(folder:AlbumOption, folders:AlbumOption[]){
   return names.join(" / ");
 }
 
-export default function AlbumCreator({projectId,type,folders,parentId,onCreated,onCancel,sheet=false}:{
-  sheet?:boolean; projectId:string; type:ProjectType; folders:AlbumOption[]; parentId?:string;
+export default function AlbumCreator({projectId,type,folders,parentId,onCreated,onCancel,sheet=false,chooseParent=false}:{
+  sheet?:boolean; chooseParent?:boolean; projectId:string; type:ProjectType; folders:AlbumOption[]; parentId?:string;
   onCreated:(album:AlbumOption)=>void; onCancel:()=>void;
 }){
   const tr=useTranslator();
@@ -34,8 +34,10 @@ export default function AlbumCreator({projectId,type,folders,parentId,onCreated,
   const [name,setName]=useState("");
   const [saving,setSaving]=useState(false);
   const [failed,setFailed]=useState(false);
-  const parent=folders.find(f=>f.id===parentId);
-  const siblings=folders.filter(f=>(f.parent_id||"")===(parentId||""));
+  const [pickedParent, setPickedParent] = useState(parentId || "");
+  const destination = chooseParent ? pickedParent : parentId;
+  const parent=folders.find(f=>f.id===destination);
+  const siblings=folders.filter(f=>(f.parent_id||"")===(destination||""));
   const taken=(value:string)=>siblings.some(f=>f.name.trim().toLowerCase()===value.trim().toLowerCase());
   const choices=suggestions[type].map(tr).filter(s=>!taken(s));
   const duplicate=taken(name);
@@ -45,14 +47,23 @@ export default function AlbumCreator({projectId,type,folders,parentId,onCreated,
     setSaving(true);
     setFailed(false);
     try {
-      const res=await fetch(`/api/projects/${projectId}/folders`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:name.trim(),parentId:parentId||null})});
+      const res=await fetch(`/api/projects/${projectId}/folders`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:name.trim(),parentId:destination||null})});
       const result=await res.json();
       if(!res.ok||!result.success||!result.data?.id) throw new Error();
       onCreated(result.data);
     } catch {setFailed(true);setSaving(false)}
   }}>
     <div className="font-semibold">{tr(parent ? "New subgroup" : "New group")}</div>
-    {parent && <p className="break-words text-xs text-muted-foreground">{tr("Parent group")} · {albumPath(parent,folders)}</p>}
+    {chooseParent && folders.length > 0 && (
+      <label className="block text-xs text-muted-foreground">{tr("Parent group")}
+        <select className="mt-1 h-9 w-full rounded-md border bg-background px-2 text-sm" disabled={saving} value={pickedParent}
+          onChange={(e) => setPickedParent(e.target.value)}>
+          <option value="">{tr("Top level")}</option>
+          {folders.map((f) => <option key={f.id} value={f.id}>{albumPath(f, folders)}</option>)}
+        </select>
+      </label>
+    )}
+    {!chooseParent && parent && <p className="break-words text-xs text-muted-foreground">{tr("Parent group")} · {albumPath(parent,folders)}</p>}
     <input autoFocus aria-label={tr("Group name")} disabled={saving} value={name} onChange={e=>setName(e.target.value)}
       onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();onCancel()}}}
       placeholder={tr("Group name")} className="h-10 w-full rounded-lg border bg-background px-3 text-base sm:text-sm"/>
