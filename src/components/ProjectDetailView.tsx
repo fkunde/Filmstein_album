@@ -59,7 +59,6 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/ToastProvider";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { buildActiveFilterChips } from "@/lib/uxHelpers";
-import { listenForAlbumFileDrops } from "@/lib/albumFileDrop";
 import { countAiCullFilters, matchesAiCullFilter, type AiCullFilter } from "@/lib/aiCullDisplay";
 
 
@@ -1418,19 +1417,6 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     clearSelection,
   ]);
 
-  useEffect(() => {
-    const canOpenUpload = showMeta && !uploadOpen;
-    return listenForAlbumFileDrops(window, {
-      canOpenUpload: () => canOpenUpload &&
-        !document.querySelector("dialog[open], [role='dialog'][aria-modal='true']"),
-      onDragState: setDraggingFiles,
-      onFiles: (files) => {
-        setDroppedFiles(files);
-        setUploadOpen(true);
-      },
-    });
-  }, [showMeta, uploadOpen]);
-
   return (
     <div className="sf-work flex min-h-dvh flex-col bg-gallery-paper text-gallery-ink">
       <Navbar
@@ -1776,6 +1762,25 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
         </aside>
 
         <main id="library"
+          onDragOver={event => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            const enabled = !uploadOpen && !loading && !error && !notFound;
+            event.dataTransfer.dropEffect = enabled ? "copy" : "none";
+            setDraggingFiles(enabled);
+          }}
+          onDragLeave={event => {
+            if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+            setDraggingFiles(false);
+          }}
+          onDrop={event => {
+            setDraggingFiles(false);
+            if (!event.dataTransfer.files.length) return;
+            event.preventDefault();
+            if (uploadOpen || loading || error || notFound) return;
+            setDroppedFiles(Array.from(event.dataTransfer.files));
+            setUploadOpen(true);
+          }}
           className="min-w-0 flex-1 scroll-mt-14 px-4 pt-5 pb-32 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-[1440px] space-y-2 sm:space-y-4">
             {draggingFiles && (
