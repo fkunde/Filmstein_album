@@ -73,6 +73,7 @@ interface UploadAnalysisData {
 }
 
 interface UploadPanelProps {
+  initialFiles?: File[];
   delivery?:import("@/lib/clientSelections").Submission|null;
   open: boolean;
   onClose: () => void;
@@ -122,7 +123,7 @@ const putFileToSignedUrl = (url: string, file: File, contentType: string, onProg
     xhr.send(file);
   });
 
-const UploadPanelContent = ({delivery,
+const UploadPanelContent = ({delivery, initialFiles,
   onClose,
   projectId,
   projectName, projectType, strategy = "manual", mobilePicker,
@@ -150,7 +151,10 @@ const UploadPanelContent = ({delivery,
   const [ignored,setIgnored]=useState(0);
   const folderInput=useRef<HTMLInputElement>(null);
   const stop=useRef(false);
-  useEffect(()=>()=>{stop.current=true;analyzeQueueRef.current=[]},[]);
+  useEffect(() => {
+    stop.current = false;
+    return () => { stop.current = true; analyzeQueueRef.current = []; };
+  }, []);
   const dialog=useRef<HTMLDialogElement>(null);
   const options=[...folders,...created.filter(f=>!folders.some(x=>x.id===f.id))];
   const destination=options.find(f=>f.id===selectedFolderId);
@@ -299,6 +303,19 @@ const UploadPanelContent = ({delivery,
       runAnalyzeQueue();
     }
   }, [projectId, runAnalyzeQueue]);
+
+  const pendingDrop = useRef(initialFiles);
+  useEffect(() => {
+    if (!pendingDrop.current?.length) return;
+    // Wait for the dialog mount to settle before starting checksum work.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || !pendingDrop.current) return;
+      addFiles(pendingDrop.current);
+      pendingDrop.current = undefined;
+    });
+    return () => { cancelled = true; };
+  }, [addFiles]);
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) addFiles(e.target.files);

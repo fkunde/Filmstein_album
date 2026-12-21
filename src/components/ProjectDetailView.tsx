@@ -153,6 +153,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [error, setError] = useState<string | null>(null);
 
   const [delivery,setDelivery]=useState<Submission|null>(null);
+  const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
+  const [draggingFiles, setDraggingFiles] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [editSection, setEditSection] = useState<"settings" | "appearance" | null>(null);
   const [pendingMove, setPendingMove] = useState<{ids:string[]; target:string; destination:string} | null>(null);
@@ -1641,8 +1643,37 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
           ) : null}
         </aside>
 
-        <main id="library" className="min-w-0 flex-1 scroll-mt-14 px-4 pt-5 pb-32 sm:px-6 lg:px-8">
+        <main id="library"
+          onDragOver={event => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            const enabled = !uploadOpen && !loading && !error && !notFound;
+            event.dataTransfer.dropEffect = enabled ? "copy" : "none";
+            setDraggingFiles(enabled);
+          }}
+          onDragLeave={event => {
+            if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+            setDraggingFiles(false);
+          }}
+          onDrop={event => {
+            setDraggingFiles(false);
+            if (!event.dataTransfer.files.length) return;
+            event.preventDefault();
+            if (uploadOpen || loading || error || notFound) return;
+            setDroppedFiles(Array.from(event.dataTransfer.files));
+            setUploadOpen(true);
+          }}
+          className="min-w-0 flex-1 scroll-mt-14 px-4 pt-5 pb-32 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-[1440px] space-y-2 sm:space-y-4">
+            {draggingFiles && (
+              <div className="pointer-events-none fixed inset-4 z-50 grid place-items-center rounded-xl border-2 border-dashed border-tech-blue bg-gallery-surface/90">
+                <div className="text-center text-gallery-ink">
+                  <Upload className="mx-auto mb-3 text-tech-blue" aria-hidden="true" />
+                  <strong>{tr("Drag & drop photos here")}</strong>
+                  <p className="mt-1 text-sm">{activeAlbumTitle}</p>
+                </div>
+              </div>
+            )}
             {polling.paused ? (
               <div
                 role="status"
@@ -2371,8 +2402,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
         strategy={publishStrategy(project?.visual_settings)}
         projectName={project?.name}
         projectType={project?.type}
-        open={uploadOpen} delivery={delivery}
-        onClose={() => {setUploadOpen(false);setDelivery(null)}}
+        initialFiles={droppedFiles} open={uploadOpen} delivery={delivery}
+        onClose={() => {setDroppedFiles([]);setUploadOpen(false);setDelivery(null)}}
         projectId={projectId}
         initialFolderId={activeAlbum !== 'all' && activeAlbum !== 'ungrouped' ? activeAlbum : undefined}
         folders={folders}
