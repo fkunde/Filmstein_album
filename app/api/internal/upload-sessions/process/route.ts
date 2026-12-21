@@ -1,4 +1,4 @@
-import { claimUploadSessionForProcessing, processDirectUploadSession, runDirectUploadProcessingBatch } from '@/lib/uploadDirect'
+import { processDirectUploadSession, runDirectUploadProcessingBatch } from '@/lib/uploadDirect'
 
 function isAuthorized(req: Request) {
   const expected = process.env.WEBHOOK_SECRET || ''
@@ -25,20 +25,15 @@ async function run(req: Request) {
   const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(requestedLimit, 20)) : 3
 
   if (sessionId) {
-    const claimed = await claimUploadSessionForProcessing(sessionId)
-    if (!claimed) {
-      return Response.json({ success: true, data: { claimed: false, sessionId } })
-    }
-
     try {
-      await processDirectUploadSession(sessionId, { alreadyClaimed: true })
-      return Response.json({ success: true, data: { claimed: true, processed: 1, results: [{ sessionId, success: true }] } })
+      const result = await processDirectUploadSession(sessionId)
+      return Response.json({ success: true, data: { claimed: true, processed: 1, results: [{ sessionId, success: result.success, ...(result.success ? {} : { error: result.error }) }] } })
     } catch (error) {
       return Response.json({
         success: true,
         data: {
-          claimed: true,
-          processed: 1,
+          claimed: false,
+          processed: 0,
           results: [{ sessionId, success: false, error: error instanceof Error ? error.message : 'Server error' }],
         },
       })
