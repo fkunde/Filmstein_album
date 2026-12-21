@@ -31,6 +31,7 @@ import type { Project } from '@/data/mockData'
 import type { UploadSource } from '@/lib/folderSettings'
 import { generateUniquePrintCode } from '@/lib/printCode'
 import { maybeAutoQueuePhoto } from '@/lib/printQueue'
+import { createUploadWorkLimit } from '@/lib/uploadWorkLimit'
 
 const BRANCH_TYPE_ORIGINAL = 'original'
 const BRANCH_TYPE_RAW = 'raw'
@@ -436,8 +437,8 @@ async function deleteStoredAsset(file: { storage_provider?: string | null; bucke
   }
 }
 
-async function readR2ObjectBuffer(bucket: string, key: string) {
-  const object = await r2.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+async function readR2ObjectBuffer(bucket: string, key: string, signal?: AbortSignal) {
+  const object = await r2.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal })
   const body = object.Body as { transformToByteArray?: () => Promise<Uint8Array> } | undefined
   if (!body?.transformToByteArray) {
     throw new Error('Uploaded object stream is unavailable')
@@ -478,12 +479,18 @@ async function buildClientPreviewAsset(params: {
     return { ok: false as const, skipped: true as const, reason: 'watermark disabled or logo missing' }
   }
 
-  const logoRes = await fetch(logoUrl)
-  if (!logoRes.ok) {
-    return { ok: false as const, skipped: false as const, reason: `watermark logo fetch failed (${logoRes.status})` }
+  const png = `projects/${params.projectId}/assets/watermark_logo.png`
+  const svg = `projects/${params.projectId}/assets/watermark_logo.svg`
+  const ownKey = [png, svg].find((key) => logoUrl === buildR2PublicUrl(key))
+  const signal = AbortSignal.timeout(8_000)
+  let logoBuffer: Buffer
+  if (ownKey && process.env.R2_BUCKET_NAME) {
+    logoBuffer = await readR2ObjectBuffer(process.env.R2_BUCKET_NAME, ownKey, signal)
+  } else {
+    const logoRes = await fetch(logoUrl, { signal })
+    if (!logoRes.ok) return { ok: false as const, skipped: false as const, reason: `watermark logo fetch failed (${logoRes.status})` }
+    logoBuffer = Buffer.from(await logoRes.arrayBuffer())
   }
-
-  const logoBuffer = Buffer.from(await logoRes.arrayBuffer())
   const outputBuffer = await buildWatermarkedClientPreview({
     sourceBuffer: params.displayBuffer,
     logoBuffer,
@@ -561,50 +568,108 @@ export async function claimUploadSessionForProcessing(sessionId: string) {
   return data
 }
 
-export async function runDirectUploadProcessingBatch(limit = 3, projectId?:string) {
-  const queue = supabase
-    .from('upload_sessions')
-    .select('id')
-    .eq('status', 'uploaded')
-    .order('created_at', { ascending: true })
-    .limit(Math.max(1, Math.min(limit, 20)))
+const uploadWorkerState = globalThis as typeof globalThis & {
+  __snapflareUploadWork?: ReturnType<typeof createUploadWorkLimit>
+  __snapflareUploadDrain?: { running: boolean; requested: boolean; timer?: ReturnType<typeof setInterval> }
+}
+const uploadWork = uploadWorkerState.__snapflareUploadWork ??= createUploadWorkLimit()
+const uploadDrain = uploadWorkerState.__snapflareUploadDrain ??= { running: false, requested: false }
 
-  const { data: candidates, error } = await (projectId?queue.eq("project_id",projectId):queue)
-  if (error) throw error
+async function runUploadBatch(limit: number, projectId?: string) {
+  return uploadWork.tryRun(async () => {
+    const queue = supabase
+      .from('upload_sessions')
+      .select('id')
+      .eq('status', 'uploaded')
+      .order('created_at', { ascending: true })
+      .limit(Math.max(1, Math.min(limit, 20)))
+    const { data: candidates, error } = await (projectId ? queue.eq('project_id', projectId) : queue)
+    if (error) throw error
+    const results: Array<{ sessionId: string; success: boolean; error?: string }> = []
 
-  const results: Array<{ sessionId: string; success: boolean; error?: string }> = []
-
-  for (const candidate of candidates ?? []) {
-    const claimed = await claimUploadSessionForProcessing(String(candidate.id))
-    if (!claimed) continue
-
-    try {
-      await processDirectUploadSession(String(candidate.id), { alreadyClaimed: true })
-      results.push({ sessionId: String(candidate.id), success: true })
-    } catch (error) {
-      results.push({ sessionId: String(candidate.id), success: false, error: error instanceof Error ? error.message : 'Server error' })
+    let claimed = 0
+    for (const candidate of candidates ?? []) {
+      const sessionId = String(candidate.id)
+      try {
+        const session = await claimUploadSessionForProcessing(sessionId)
+        if (!session) continue
+        claimed++
+        const result = await processClaimedUploadSession(sessionId, session)
+        results.push(result.success ? { sessionId, success: true } : { sessionId, success: false, error: result.error })
+      } catch (error) {
+        results.push({ sessionId, success: false, error: error instanceof Error ? error.message : 'Server error' })
+      }
     }
-  }
-
-  return results
+    return { results, candidateCount: candidates?.length ?? 0, claimed }
+  })
 }
 
-export async function processDirectUploadSession(sessionId: string, options?: { alreadyClaimed?: boolean }) {
-  const session = options?.alreadyClaimed
-    ? await (async () => {
-        const { data, error } = await supabase
-          .from('upload_sessions')
-          .select('*')
-          .eq('id', sessionId)
-          .maybeSingle<UploadSessionRow>()
+export async function runDirectUploadProcessingBatch(limit = 3, projectId?: string) {
+  const run = await runUploadBatch(limit, projectId)
+  return run.ran ? run.value.results : []
+}
 
-        if (error) throw error
-        return data
-      })()
-    : await claimUploadSessionForProcessing(sessionId)
+/** One indexed recheck per minute, no unbounded retry loop or polling per photo. */
+export function startDirectUploadRecovery() {
+  if (uploadDrain.timer) return
+  uploadDrain.timer = setInterval(() => {
+    if (!uploadDrain.running) wakeDirectUploadProcessing()
+  }, 60_000)
+  uploadDrain.timer.unref()
+  wakeDirectUploadProcessing()
+}
 
-  if (!session) throw new Error('Upload session is not ready for processing')
-  if (!session.source_bucket_name || !session.source_object_key) throw new Error('Upload source is missing')
+/** Request a finite background drain when a new original reaches storage. */
+export function wakeDirectUploadProcessing() {
+  uploadDrain.requested = true
+  if (uploadDrain.running) return
+  uploadDrain.running = true
+  void (async () => {
+    try {
+      // The durable database queue remains authoritative. Never retain photo bytes or one closure per upload.
+      let consecutiveFailures = 0
+      for (let attempts = 0; uploadDrain.requested && attempts < 80; attempts++) {
+        uploadDrain.requested = false
+        await uploadWork.whenIdle()
+        try {
+          const result = await runUploadBatch(3)
+          consecutiveFailures = 0
+          if (!result.ran || (result.value.candidateCount >= 3 && result.value.claimed > 0)) {
+            uploadDrain.requested = true
+          }
+          if (uploadDrain.requested) await new Promise<void>((resolve) => setTimeout(resolve, 100))
+        } catch (error) {
+          if (++consecutiveFailures >= 3) throw error
+          uploadDrain.requested = true
+          await new Promise<void>((resolve) => setTimeout(resolve, consecutiveFailures === 1 ? 2_000 : 5_000))
+        }
+      }
+    } catch (error) {
+      console.error('[upload-direct] bounded queue drain failed:', error)
+    } finally {
+      uploadDrain.running = false
+    }
+  })()
+}
+
+export async function processDirectUploadSession(sessionId: string) {
+  const run = await uploadWork.tryRun(async () => {
+    const session = await claimUploadSessionForProcessing(sessionId)
+    if (!session) throw new Error('Upload session is not ready for processing')
+    return processClaimedUploadSession(sessionId, session)
+  })
+  if (!run.ran) {
+    wakeDirectUploadProcessing()
+    throw new Error('Upload server is busy; session remains queued')
+  }
+  return run.value
+}
+
+async function processClaimedUploadSession(sessionId: string, session: UploadSessionRow) {
+  if (!session.source_bucket_name || !session.source_object_key) {
+    await setUploadSessionStatus(sessionId, { status: 'failed', processing_error: 'Upload source is missing' })
+    return { success: false as const, error: 'Upload source is missing' }
+  }
 
   const shouldUsePlaceholderState = Boolean(session.target_photo_id)
     && session.upload_decision !== 'overwrite'

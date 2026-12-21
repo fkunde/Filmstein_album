@@ -2,7 +2,7 @@ import { HeadObjectCommand } from '@aws-sdk/client-s3'
 
 import { r2 } from '@/lib/r2/client'
 import { supabase } from '@/lib/supabase/server'
-import { claimUploadSessionForProcessing, processDirectUploadSession, setPhotoPendingUploadState } from '@/lib/uploadDirect'
+import { setPhotoPendingUploadState, wakeDirectUploadProcessing } from '@/lib/uploadDirect'
 
 export async function POST(req: Request, context: { params: Promise<{ token: string }> }) {
   try {
@@ -27,6 +27,7 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
       return Response.json({ success: false, error: 'Upload session not found' }, { status: 404 })
     }
     if (session.status === 'completed' || session.status === 'processing' || session.status === 'uploaded') {
+      if (session.status === 'uploaded') wakeDirectUploadProcessing()
       return Response.json({ success: true, data: { sessionId, status: session.status } })
     }
     if (!session.source_bucket_name || !session.source_object_key) {
@@ -66,15 +67,7 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
       return Response.json({ success: false, error: markUploadedError.message }, { status: 500 })
     }
 
-    void (async () => {
-      try {
-        const claimed = await claimUploadSessionForProcessing(sessionId)
-        if (!claimed) return
-        await processDirectUploadSession(sessionId, { alreadyClaimed: true })
-      } catch (error) {
-        console.error('[public-upload/complete] background trigger failed:', error)
-      }
-    })()
+    wakeDirectUploadProcessing()
 
     return Response.json({ success: true, data: { sessionId, status: 'uploaded', acceptedForBackgroundProcessing: true } })
   } catch (error) {
