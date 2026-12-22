@@ -126,72 +126,9 @@ export async function enqueueManual(options: ManualOptions, photoIds?: string[])
   return { ...result, ignored: (photoIds?.length ?? targets.length) - result.queued }
 }
 
-async function processBatch(jobs: PhotoJob[]) {
-  if ((await isPullWorkerConfigured()) && !process.env.SNAPFLARE_RETOUCH_URL) {
-    return { done: new Set<string>(), offline: true }
-  }
-  const { projectId, runId } = jobs[0]
-  const manual = runId ? queue.manualOptions(projectId, runId) : undefined
-  if (runId && !manual) throw new Error('Missing manual batch settings')
-  const config = manual?.config ?? await settings(projectId)
-  const enabled = manual ?? uploadActions(config)
-  const cull = jobs[0].cull && enabled.cull
-  const retouch = jobs[0].retouch && enabled.retouch
-  const done = new Set(jobs.map(j => j.photoId))
-  const skipped = new Set<string>()
-  if (!retouch && !cull) return done
-  if (manual && !(await checkRetouchServiceHealth()).online)
-    return { done: new Set<string>(), offline: true }
-
-  const { data, error } = await supabase.from('photos')
-    .select('global_photo_id, original_file_id, retouched_file_id, upload_source, metadata')
-    .eq('project_id', projectId).in('global_photo_id', [...done])
-  if (error) throw error
-  const toCull: string[] = []
-  const toRetouch: string[] = []
-  for (const job of jobs) {
-    const row = data.find(r => r.global_photo_id === job.photoId)
-    if (manual) {
-      const meta = row?.metadata
-      // The server may have restarted after writing the photo but before the
-      // batch checkpoint. Resume a winner's edit without screening it alone.
-      if (meta?.ai_retouch?.run_id === runId) continue
-      if (!row || row.upload_source === 'customer_qr' || meta?.bin_id || isActivelyUploading(asRec(meta?.pending_upload)?.status) ||
-          row.original_file_id !== job.originalId || row.retouched_file_id !== job.displayId) {
-        skipped.add(job.photoId)
-        continue
-      }
-      if (cull && meta?.ai_cull?.run_id !== runId) toCull.push(job.photoId)
-      else if (!cull || (retouch && String(meta?.ai_cull?.status).startsWith('SELECTED_') &&
-        (!meta?.ai_retouch?.engine_version || manual.forceRetouch))) toRetouch.push(job.photoId)
-      else continue
-    } else {
-      const action = nextUploadAction(job, row, enabled)
-      if (action === 'cull') toCull.push(job.photoId)
-      else if (action === 'retouch') toRetouch.push(job.photoId)
-      else continue
-    }
-    done.delete(job.photoId)
-  }
-  if (!toCull.length && !toRetouch.length) return { done, skipped }
-  if (!manual && !(await checkRetouchServiceHealth()).online) return { done, offline: true }
-  const expectedFiles = new Map(jobs.map(job => [job.photoId, job]))
-  if (toCull.length) {
-    const summary = await cullAndRetouchProjectPhotos({
-      projectId, config, photoIds: toCull, autoRetouchWinners: retouch,
-      expectedFiles, runId, forceRetouch: manual?.forceRetouch,
-    })
-    for (const id of toCull) if (!summary.errors.some(e => e.photoId === id)) done.add(id)
-  }
-  for (const photoId of toRetouch) {
-    try {
-      await retouchSinglePhoto({ projectId, photoId, config, expectedFile: expectedFiles.get(photoId), runId })
-      done.add(photoId)
-    } catch (error) {
-      console.warn('[photo queue] retrying', photoId, error instanceof Error ? error.message : 'retouch failed')
-    }
-  }
-  return { done, skipped }
+async function processBatch(_jobs: PhotoJob[]) {
+  // Fail closed: image processing must only run on a pull worker, never on the web host.
+  return { done: new Set<string>(), offline: true }
 }
 
 export function startPhotoQueue() {

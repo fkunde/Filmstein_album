@@ -1,3 +1,5 @@
+// Fail closed until worker-side derived uploads and verified publication are implemented.
+function blockUnsafeWorkerPublication(): boolean { return true }
 import crypto from 'node:crypto'
 import { promises as fs } from 'node:fs'
 
@@ -399,6 +401,7 @@ export async function retouchSinglePhoto(params: {
   timingMs: number
   displayUrl: string
 }> {
+  if (blockUnsafeWorkerPublication()) throw new Error('Legacy server-side retouch is disabled; use a pull worker')
   const [{ data: photoRow, error: photoErr }, { data: fileRows, error: fileErr }, { data: projectRow }] =
     await Promise.all([
       supabase
@@ -524,6 +527,7 @@ export async function persistRetouchedPhotoResult(params: {
   timingMs: number
   displayUrl: string
 }> {
+  if (blockUnsafeWorkerPublication()) throw new Error('Worker image publication is temporarily unavailable; no image was transferred')
   let projectRow = params.preloaded?.projectRow ?? null
   let photoRow = params.preloaded?.photoRow
   let typedFiles = params.preloaded?.typedFiles
@@ -787,6 +791,7 @@ export async function cullAndRetouchProjectPhotos(params: {
   retouchedWinners: number
   errors: Array<{ photoId: string; error: string }>
 }> {
+  if (blockUnsafeWorkerPublication()) throw new Error('Legacy server-side culling is disabled; use a pull worker')
   if (params.photoIds.length === 0) {
     return {
       total: 0,

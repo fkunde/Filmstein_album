@@ -295,7 +295,7 @@ def process_claimed_job(
                         flush=True,
                     )
                 else:
-                    payload_obj["image_base64"] = base64.b64encode(res.jpeg_bytes).decode("ascii")
+                    raise RuntimeError("Staged upload required; refusing Base64 fallback")
 
                 retouched_photos.append({"photoId": pid, "payload": payload_obj})
             except Exception as exc:

@@ -149,7 +149,7 @@ export async function POST(req: Request, context: RouteContext) {
       ? extractProjectAiRetouchConfig({ ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) } })
       : currentConfig
 
-    const usePullQueue = (await isPullWorkerConfigured()) && !process.env.SNAPFLARE_RETOUCH_URL
+    const usePullQueue = true // Never fall back to the legacy web-host image pipeline.
     if (
       screening ||
       (action === 'retouch_photos' &&
