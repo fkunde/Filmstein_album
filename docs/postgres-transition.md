@@ -17,7 +17,7 @@ This creates a temporary cluster with TCP disabled and a private 0700 Unix-socke
 
 ## Deployment constraints
 
-The production artifact pipeline currently refuses a changed package lock and reuses the previous release's `node_modules`. This branch adds dependencies; merging or deploying before a reviewed CI-built dependency artifact strategy is implemented will fail the existing safety gate. Do not remove the gate, build on the 1 GiB server, or mutate shared dependencies in place. Storage migration, backend/worker least-privilege ACLs, peer mappings, backups, write freeze, final synchronization, backward compatibility, and rollback remain separate release gates.
+The currently installed production artifact pipeline refuses a changed package lock and reuses the previous release's `node_modules`. This branch proposes schema-2 CI-built standalone artifacts with their own traced Linux dependencies and a candidate deployer that validates the manifest, source lock, embedded lock, bounded extraction and safe links. Schema-1 artifacts retain the existing old-lock check. The candidate deployer has only been simulated and is not installed; until its Linux CI artifact and staging rollout pass, do not merge or deploy. Do not build on the 1 GiB server or mutate shared dependencies in place. Storage migration, backend/worker least-privilege ACLs, peer mappings, backups, write freeze, final synchronization, backward compatibility, and rollback remain separate release gates.
 
 ## Restricted runtime role preparation
 

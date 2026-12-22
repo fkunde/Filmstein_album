@@ -1,7 +1,7 @@
 name: Snapflare Release Build
 on:
   push:
-    branches: [main]
+    branches: [main, migration/pg17-transition-20261222]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/migration/pg17-transition-20261222'
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -23,6 +23,7 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      - run: python3 -m unittest discover -s tests/deploy -p 'test_*.py' -v
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '20.20.2'

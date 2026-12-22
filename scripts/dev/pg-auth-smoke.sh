@@ -29,5 +29,11 @@ CONFIG
 "$POSTGREST_BIN" "$T/postgrest.conf" > "$T/postgrest.log" 2>&1 & BRIDGE=$!
 for i in {1..40}; do [ -S "$T/pgrst.sock" ] && break; kill -0 "$BRIDGE" 2>/dev/null || break; sleep .25; done
 [ -S "$T/pgrst.sock" ] || { echo 'Bridge failed to start'; exit 1; }
-env -i PATH="$PATH" HOME="$T" NODE_ENV=development NEXT_TELEMETRY_DISABLED=1 ADMIN_SESSION_SECRET=fictional-local-only SNAPFLARE_DATABASE_MODE=postgres SNAPFLARE_POSTGREST_SOCKET="$T/pgrst.sock" SNAPFLARE_POSTGREST_JWT_SECRET=fictional-synthetic-only-at-least-32-bytes SNAPFLARE_BLINK_DB_SOCKET_DIR="$T" SNAPFLARE_BLINK_DB_NAME=snapflare_smoke SNAPFLARE_BLINK_DB_PORT=49663 SNAPFLARE_ACTION_DB_SOCKET_DIR="$T" SNAPFLARE_ACTION_DB_NAME=snapflare_smoke SNAPFLARE_ACTION_DB_PORT=49663 node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 49664 > "$T/next.log" 2>&1 & APP=$!
+if [ "${SNAPFLARE_SMOKE_PRODUCTION:-0}" = 1 ]; then
+  [ -f .next/standalone/server.js ] || { echo 'Build standalone first'; exit 1; }
+  NODE_MODE=production; LAUNCH=(node scripts/serve-release.cjs --hostname 127.0.0.1 --port 49664)
+else
+  NODE_MODE=development; LAUNCH=(node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 49664)
+fi
+env -i PATH="$PATH" HOME="$T" NODE_ENV="$NODE_MODE" NEXT_TELEMETRY_DISABLED=1 ADMIN_SESSION_SECRET=fictional-local-only SNAPFLARE_DATABASE_MODE=postgres SNAPFLARE_POSTGREST_SOCKET="$T/pgrst.sock" SNAPFLARE_POSTGREST_JWT_SECRET=fictional-synthetic-only-at-least-32-bytes SNAPFLARE_BLINK_DB_SOCKET_DIR="$T" SNAPFLARE_BLINK_DB_NAME=snapflare_smoke SNAPFLARE_BLINK_DB_PORT=49663 SNAPFLARE_ACTION_DB_SOCKET_DIR="$T" SNAPFLARE_ACTION_DB_NAME=snapflare_smoke SNAPFLARE_ACTION_DB_PORT=49663 "${LAUNCH[@]}" > "$T/next.log" 2>&1 & APP=$!
 node scripts/dev/pg-auth-smoke.mjs
