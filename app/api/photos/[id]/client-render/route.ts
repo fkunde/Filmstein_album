@@ -1,3 +1,4 @@
+import { BoundedBufferCache } from '@/lib/boundedBufferCache'
 import { supabase as internalSupabase } from '@/lib/supabase/server'
 export const runtime = 'nodejs';
 
@@ -34,8 +35,8 @@ type OriginalCopyFailureEntry = {
   expiresAt: number
 }
 
-const watermarkedImageCache = new Map<string, CacheEntry>()
-const watermarkLogoCache = new Map<string, LogoCacheEntry>()
+const watermarkedImageCache = new BoundedBufferCache<CacheEntry>(12, 12 * 1024 * 1024)
+const watermarkLogoCache = new BoundedBufferCache<LogoCacheEntry>(12, 6 * 1024 * 1024)
 const watermarkLogoInflightCache = new Map<string, Promise<{ buffer: Buffer | null, cacheHit: boolean, status?: number, aspectRatio?: number }>>()
 const originalCopyFailureCache = new Map<string, OriginalCopyFailureEntry>()
 const CACHE_TTL_MS = 1000 * 60 * 10
