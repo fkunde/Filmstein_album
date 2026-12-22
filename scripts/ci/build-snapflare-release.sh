@@ -17,7 +17,7 @@ test -f .next/standalone/server.js && test -f .next/standalone/package-lock.json
 cmp package-lock.json .next/standalone/package-lock.json
 # Only the intended CI Linux sharp native module may enter the runtime artifact.
 while IFS= read -r -d '' f; do
-  case "$f" in .next/standalone/node_modules/@img/sharp-linux-x64/lib/sharp-linux-x64.node) ;; *) echo 'Unexpected native module in release' >&2; exit 65;; esac
+  case "$f" in .next/standalone/node_modules/@img/sharp-linux-x64/lib/sharp-linux-x64.node) ;; *) printf 'Unexpected native module path: %s\n' "$f" >&2; exit 65;; esac
 done < <(find .next/standalone/.next .next/standalone/node_modules -type f -name '*.node' -print0)
 test -f .next/standalone/node_modules/@img/sharp-linux-x64/lib/sharp-linux-x64.node
 # Package only runtime-traced data, never source, test fixtures or local env files.

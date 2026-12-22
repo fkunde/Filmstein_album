@@ -24,3 +24,13 @@ The currently installed production artifact pipeline refuses a changed package l
 `scripts/db/postgres-runtime-roles.sql` is a reviewed-test candidate for a restored isolated `snapflare_stage`, not a migration to run automatically. An authorized operator must execute it manually only after validating the restored database. It creates separate non-superuser/no-bypass bridge, Blink, and photo-action logins, grants them database connect, and adds service-role-specific RLS policies; it does not add table or function privileges to `anon`. The Blink and photo-action roles still act across projects, so backend authorization and access to their peer socket must be secured. Local peer maps and PostgreSQL socket permissions must be reviewed separately; the SQL does not configure operating-system authentication.
 
 The local deployment patch under `ops/deploy` is informational; the existing production launcher is external to this repository. A canonical server-side ENV must not be copied from an old release. Build-time `NEXT_PUBLIC_*` inlining, shared dependency artifacts, old clients, and session/share secret continuity are mandatory release gates.
+
+## Final consistent snapshot (operator-run)
+
+Freeze and verify **all** writers, including any external direct Supabase access, before taking the final snapshot. Validate the exact source project in the source console and use the previously authorized private connection configuration; the script cannot identify the project or prove the freeze. With `PG_BIN` pointing to PostgreSQL 17/18 client tools and `PGHOST` or `PGSERVICE` set through private configuration, the authorized operator can run:
+
+```sh
+SNAPFLARE_FREEZE_ACK=YES_ALL_WRITERS_FROZEN PG_BIN=/absolute/path/to/pgsql/bin bash scripts/migration/final-snapshot.sh
+```
+
+The script creates a 0700 directory under `~/Documents`, performs a custom-format `pg_dump`, writes the TOC privately and verifies SHA-256. It does not copy Storage object bytes, restore anything or switch production. Do not put credentials in the command line, shell history, logs or chat; use an authorized password file or interactive prompt. Resume writers only under the cutover/rollback plan. The initial stage restore script refuses a nonempty target and is **not** a final incremental sync mechanism; a separately rehearsed final restore into a fresh isolated database and subsequent validation remain required.
