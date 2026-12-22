@@ -1,0 +1,4 @@
+// CI-only synthetic endpoint: never connect to a real project or data.
+import http from 'node:http'
+const user={id:'11111111-1111-4111-8111-111111111111',short_id:'TEST01',username:'fixture',display_name:'Fixture',is_active:true,role:'admin'}
+http.createServer((req,res)=>{let body='';req.on('data',x=>{body+=x;if(body.length>4096)req.destroy()});req.on('end',()=>{let input={};try{input=JSON.parse(body)}catch{};let out=[];if(req.method==='POST'&&req.url==='/rest/v1/rpc/authenticate_admin_public_profile'&&input.input_username==='fixture'&&input.input_password==='fixture-password')out=[user];else if(req.method==='POST'&&req.url==='/rest/v1/rpc/get_admin_user_by_id'&&input.input_id===user.id)out=[user];else if(!req.url?.startsWith('/rest/v1/rpc/')){res.writeHead(404).end();return}res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(out))})}).listen(35991,'127.0.0.1')

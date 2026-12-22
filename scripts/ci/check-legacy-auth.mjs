@@ -1,0 +1,3 @@
+import assert from 'node:assert/strict'
+const base='http://127.0.0.1:35992'
+let r=await fetch(base+'/api/auth/app-login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'fixture',password:'fixture-password'})});assert.equal(r.status,200);const body=await r.json();assert.ok(body.data?.token);r=await fetch(base+'/api/auth/app-session',{headers:{authorization:'Bearer '+body.data.token}});assert.equal(r.status,200);assert.equal((await r.json()).data.user.id,'11111111-1111-4111-8111-111111111111');console.log('PASS packaged standalone legacy backend uses runtime synthetic endpoint')
