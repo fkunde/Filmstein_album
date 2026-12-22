@@ -4,7 +4,8 @@ import {strategyHints, strategyLabels, type PublishStrategy} from "@/lib/publish
 import { useTranslator } from "@/i18n/client";
 import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, Clock, Folder, Plus } from "lucide-react";
-import {embeddedXmp,parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
+import {parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
+import { checksumFile } from "@/lib/fileChecksum";
 import { planUploads, type NameDecision } from "@/lib/uploadPolicy";
 import AlbumCreator, { albumPath, type AlbumOption } from "./AlbumCreator";
 import type { ProjectType } from "@/data/mockData";
@@ -88,11 +89,7 @@ interface UploadPanelProps {
   onFolderCreated?: () => void;
 }
 
-const sha256Hex = async (file: File) => {
-  const buffer = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return {checksumSha256:Array.from(new Uint8Array(digest)).map((value) => value.toString(16).padStart(2, "0")).join(""),bridge:embeddedXmp(new Uint8Array(buffer))};
-};
+const sha256Hex = checksumFile;
 
 const formatSpeed = (bytesPerSecond: number): string => {
   if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "—";
