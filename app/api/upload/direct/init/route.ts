@@ -116,7 +116,10 @@ export async function POST(req: Request) {
       .single()
 
     if (insertError || !insertedSession) {
-      return Response.json({ success: false, error: insertError?.message || 'Failed to create upload session' }, { status: 500 })
+      if (insertError?.code === '23505') {
+        return Response.json({ success: false, code: 'UPLOAD_CONFLICT', error: 'An overlapping upload is already in progress. Try again after it completes.' }, { status: 409 })
+      }
+      return Response.json({ success: false, error: 'Failed to create upload session' }, { status: 500 })
     }
 
     let targetPhotoId = uploadDecision === 'overwrite'
