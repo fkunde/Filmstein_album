@@ -1,3 +1,4 @@
+import { encodeDisplayJpeg } from '@/lib/displayJpeg'
 import { publishStrategy, webPublishPlan } from "./publishStrategy"
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
@@ -359,36 +360,7 @@ async function buildThumb(buffer: Buffer) {
 }
 
 async function buildDisplay(buffer: Buffer, preset: 'original' | '6000' | '4000') {
-  const targetMaxBytes = 1024 * 1024
-
-  if (preset === 'original') {
-    let quality = 92
-    let output = await sharp(buffer).rotate().jpeg({ quality, mozjpeg: true }).toBuffer()
-    while (output.length > targetMaxBytes && quality > 55) {
-      quality -= 6
-      output = await sharp(buffer).rotate().jpeg({ quality, mozjpeg: true }).toBuffer()
-    }
-    return output
-  }
-
-  const maxEdge = preset === '6000' ? 6000 : 4000
-  let quality = 82
-  let output = await sharp(buffer)
-    .rotate()
-    .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality, mozjpeg: true })
-    .toBuffer()
-
-  while (output.length > targetMaxBytes && quality > 50) {
-    quality -= 6
-    output = await sharp(buffer)
-      .rotate()
-      .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer()
-  }
-
-  return output
+  return encodeDisplayJpeg(buffer, preset)
 }
 
 async function uploadToR2(params: { key: string; body: Buffer; contentType: string }) {
