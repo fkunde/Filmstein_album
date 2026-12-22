@@ -1,0 +1,5 @@
+--- a/fetch-and-deploy.py
++++ b/fetch-and-deploy.py
+@@ -182 +182 @@
+-        shutil.copyfile(old/'.env.production',staged/'.env.production')
++        shutil.copyfile(P('/etc/filmstein_album/filmstein.env'),staged/'.env.production')

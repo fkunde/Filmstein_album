@@ -1,3 +1,4 @@
+import { executePhotoActionDirect } from '@/lib/photoActionDirect';
 import { invalidateProjectReadCaches } from "@/lib/projectReadCache";
 import { supabase } from "@/lib/supabase/server";
 import { requireAdminApiAuth } from "@/lib/auth/session";
@@ -86,14 +87,10 @@ export async function photoAction(
     )
   )
     return invalid();
-  const result = await supabase.rpc("project_photo_action", {
-    p_project: data.project_id,
-    p_actor: auth.username,
-    p_action: action,
-    p_items: items,
-    p_folder:
-      action === "move" && body.folderId !== "null" ? body.folderId : null,
-  });
+  const folderArg = action === "move" && body.folderId !== "null" ? body.folderId : null;
+  const result = process.env.SNAPFLARE_DATABASE_MODE === 'postgres'
+    ? await executePhotoActionDirect({project:data.project_id,actor:auth.username,action,items,folder:folderArg}).then(() => ({error:null})).catch(() => ({error:{code:'ACTION_FAILED'}}))
+    : await supabase.rpc("project_photo_action", {p_project:data.project_id,p_actor:auth.username,p_action:action,p_items:items,p_folder:folderArg});
   // Older databases can still publish/move, but must never fall back to hard deletion.
   if (result.error?.code === "PGRST202" && req.method === "PATCH") {
     const folder = body.folderId === "null" ? null : body.folderId;

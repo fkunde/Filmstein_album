@@ -2,11 +2,18 @@ import http from 'node:http'
 import https from 'node:https'
 
 import { createClient } from '@supabase/supabase-js'
+import { SignJWT } from 'jose'
+import path from 'node:path'
 
 // CI-only synthetic fallbacks are server-only env names; Next does not inline them.
-const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SNAPFLARE_BUILD_SUPABASE_URL)!
+const databaseMode = process.env.SNAPFLARE_DATABASE_MODE || 'legacy'
+const internalSocket = process.env.SNAPFLARE_POSTGREST_SOCKET
+if (!['legacy','postgres'].includes(databaseMode)) throw new Error('Invalid database mode')
+if (databaseMode === 'postgres' && (!internalSocket || !process.env.SNAPFLARE_BLINK_DB_SOCKET_DIR || !process.env.SNAPFLARE_ACTION_DB_SOCKET_DIR)) throw new Error('Incomplete PostgreSQL backend configuration')
+if (internalSocket && (databaseMode !== 'postgres' || !path.isAbsolute(internalSocket) || process.env.SUPABASE_SERVICE_ROLE_KEY)) throw new Error('Invalid internal PostgREST configuration')
+const supabaseUrl = (internalSocket ? 'http://snapflare.internal' : process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SNAPFLARE_BUILD_SUPABASE_URL)!
 export const hasSupabaseServiceRoleKey = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY)
-const supabaseServerKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SNAPFLARE_BUILD_SUPABASE_ANON_KEY)!
+const supabaseServerKey = (internalSocket ? 'internal-server-only-marker' : process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SNAPFLARE_BUILD_SUPABASE_ANON_KEY)!
 
 function headersToRecord(headers: HeadersInit | undefined) {
   const record: Record<string, string> = {}
@@ -50,10 +57,19 @@ const serverFetch: typeof fetch = async (input, init = {}) => {
     ...headersToRecord(init.headers),
   }
   const body = init.body ?? null
+  if (internalSocket) {
+    if (url.origin !== 'http://snapflare.internal' || !/^\/rest\/v1(?:\/|$)/.test(url.pathname)) throw new Error('Internal PostgREST origin refused')
+    const secret = process.env.SNAPFLARE_POSTGREST_JWT_SECRET
+    if (!secret || Buffer.byteLength(secret, 'utf8') < 32) throw new Error('Internal PostgREST secret missing or too short')
+    delete headers.authorization
+    delete headers.apikey
+    headers.authorization = `Bearer ${await new SignJWT({ role: 'anon' }).setProtectedHeader({ alg: 'HS256', typ: 'JWT' }).setIssuedAt().setExpirationTime('60s').sign(new TextEncoder().encode(secret))}`
+  }
   const transport = url.protocol === 'http:' ? http : https
 
   return new Promise<Response>((resolve, reject) => {
     const req = transport.request(url, {
+      ...(internalSocket ? { socketPath: internalSocket, path: url.pathname.replace(/^\/rest\/v1(?=\/|$)/, '') + url.search } : {}),
       method,
       headers,
       timeout: 20_000,

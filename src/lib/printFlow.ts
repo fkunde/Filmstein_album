@@ -1,3 +1,4 @@
+import { supabase as internalSupabase } from '@/lib/supabase/server'
 import path from 'node:path'
 
 import { createClient } from '@supabase/supabase-js'
@@ -39,6 +40,7 @@ type PhotoLookupRow = {
 }
 
 function getSupabaseAdmin() {
+  if (process.env.SNAPFLARE_POSTGREST_SOCKET) return internalSupabase
   const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
   const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
 
