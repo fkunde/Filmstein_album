@@ -100,23 +100,14 @@ async function getImageMetadata(buffer: Buffer) {
 }
 
 async function buildThumb(buffer: Buffer) {
-  let quality = 82;
-  let output = await sharp(buffer)
+  const encode = (quality: number) => sharp(buffer)
     .rotate()
     .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality, mozjpeg: true })
-    .toBuffer();
-
-  while (output.length > 100 * 1024 && quality > 40) {
-    quality -= 8;
-    output = await sharp(buffer)
-      .rotate()
-      .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer();
-  }
-
-  return output;
+    .jpeg({ quality, mozjpeg: false })
+    .toBuffer()
+  const first = await encode(76)
+  // The target is best-effort: pathological images get at most one retry.
+  return first.length <= 100 * 1024 ? first : encode(52)
 }
 
 async function buildDisplay(buffer: Buffer, preset: 'original' | '6000' | '4000') {
