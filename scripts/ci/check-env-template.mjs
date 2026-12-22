@@ -1,0 +1,4 @@
+// Static inventory guard; cannot detect dynamically constructed environment keys.
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
+const names=new Set();function walk(dir){for(const x of fs.readdirSync(dir,{withFileTypes:true})){const p=path.join(dir,x.name);if(x.isDirectory())walk(p);else if(/\.(ts|tsx|js|mjs)$/.test(x.name)){for(const m of fs.readFileSync(p,'utf8').matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g))names.add(m[1])}}}walk('src');walk('app');
+const template=fs.readFileSync('.env.example','utf8');const missing=[...names].filter(x=>!new RegExp('\\b'+x+'\\b').test(template));assert.deepEqual(missing,[],'Static environment names missing from template');assert.match(template,/^SNAPFLARE_DATABASE_MODE=legacy$/m);assert.doesNotMatch(template,/^SNAPFLARE_POSTGREST_SOCKET=/m);console.log(`PASS environment template mentions ${names.size} static keys and defaults to legacy`)
