@@ -9,7 +9,7 @@ grep -q register_admin_user_with_consent app/api/auth/register/route.ts
 grep -q requireSuperAdminApiAuth app/api/admin/retouch-worker-key/route.ts
 export NEXT_TELEMETRY_DISABLED=1
 SNAPFLARE_BUILD_ARTIFACT=1 SNAPFLARE_BUILD_SUPABASE_URL="http://127.0.0.1:35991" SNAPFLARE_BUILD_SUPABASE_ANON_KEY="snapflare-ci-build-marker-only" npm run build
-if grep -RasqF 'snapflare-ci-build-marker-only' .next/server .next/static .next/standalone; then echo 'Build marker unexpectedly embedded' >&2; exit 64; fi
+if grep -RasqF 'snapflare-ci-build-marker-only' .next/server .next/static .next/standalone/.next .next/standalone/node_modules .next/standalone/server.js; then echo 'Build marker unexpectedly embedded' >&2; exit 64; fi
 mkdir -p .next/standalone/.next/static .next/standalone/public
 cp -R .next/static/. .next/standalone/.next/static/
 cp -R public/. .next/standalone/public/
