@@ -8,6 +8,7 @@ const {spawn}=require('node:child_process')
 const {createInterface}=require('node:readline')
 const {createHash,randomUUID}=require('node:crypto')
 const {readFile}=require('node:fs/promises')
+const {existsSync}=require('node:fs')
 const sharp=require('sharp')
 const db=new Client()
 const project=randomUUID(), photo='GP-TESTAI'
@@ -257,12 +258,42 @@ async function main(){
    objects.set(signed(prep.uploads[name]),{ContentLength:1024,ContentType:'image/jpeg',Metadata:{sha256:sha}})
  }
  const edit={photoId:first,qc_passed:true,timing_ms:25,route:'synthetic',crop_applied:false,crop_deg:0,moire_applied:false,is_group_photo:false}
- const part={...identity,leaseId:lease.leaseId,partial:true,retouchedPhotos:[edit],cullDecisions:[],failedPhotoIds:[]}
+ let part={...identity,leaseId:lease.leaseId,partial:true,retouchedPhotos:[edit],cullDecisions:[],failedPhotoIds:[]}
  await request('complete',{...part,partial:false},409) // old whole lease still strict
  badHead=true;await request('complete',part,409);badHead=false
  await request('complete',{...part,workerName:'wrong'},409)
- const p=await request('complete',part)
+ const bridge=process.env.SNAPFLARE_PARTIAL_REPORTER_FIXTURE || 'tests/python/worker_partial_contract_fixture.py'
+ let p
+ global.retouchWorkerHeartbeat.lastSeenAt=Date.now()-40000
+ if(existsSync(bridge)){
+   const proc=spawn('python3',[bridge],{stdio:['pipe','pipe','inherit']})
+   const exited=new Promise(resolve=>proc.once('exit',resolve))
+   const reply=o=>proc.stdin.write(JSON.stringify(o)+'\n')
+   let attempt=0,finished
+   reply({job:lease,capabilities:cap.capabilities,outcomes:[{photoId:first,edit}],flushEach:true})
+   try {
+     for await(const line of createInterface({input:proc.stdout})){
+       const msg=JSON.parse(line)
+       if(msg.complete){
+         attempt++
+         if(attempt===1){
+           part=msg.complete
+           p=await request('complete',part)
+           assert.equal((await progress(rollingAlbum,rollRun.runId)).remaining,12)
+           reply({transportError:true}) // DB already committed, client lost ACK
+         }else{
+           assert.deepEqual(msg.complete,part)
+           reply({code:200,body:await request('complete',msg.complete)})
+         }
+       }else finished=msg.done
+     }
+     assert.equal(await exited,0);assert.equal(attempt,2)
+     assert.deepEqual(finished,{committed:1,failed:false,enabled:true})
+   } finally {proc.stdin.end();proc.kill()}
+   console.log('PASS actual Mac Python partial reporter against real Web claim/complete route and durable dropped-ACK replay')
+ }else p=await request('complete',part)
  assert.equal(p.persistedRetouched,1);assert.equal(p.remaining,11)
+ assert.ok(Date.now()-global.retouchWorkerHeartbeat.lastSeenAt<10000)
  assert.equal((await progress(rollingAlbum,rollRun.runId)).remaining,12)
  assert.equal((await request('complete',part)).remaining,11) // lost ACK replay
  assert.equal((await one('select count(*) from photo_files where photo_id=$1',[first])).count,'5')

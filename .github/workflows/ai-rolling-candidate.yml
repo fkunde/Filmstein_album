@@ -36,7 +36,7 @@ jobs:
           echo "$RUNNER_TEMP/fixture-python" >> "$GITHUB_PATH"
       - run: npm ci --no-audit --no-fund
       - run: node_modules/.bin/tsc --noEmit --incremental false
-      - run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --experimental-strip-types tests/retouchWorkerStore.test.mts tests/automaticRetouch.test.mts
-      - run: node_modules/.bin/vitest run tests/ui/workerClaimBound.test.tsx --reporter=dot
+      - run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --experimental-strip-types tests/retouchWorkerStore.test.mts tests/automaticRetouch.test.mts tests/aiProgressRefresh.test.mts
+      - run: node_modules/.bin/vitest run tests/ui/workerClaimBound.test.tsx tests/ui/aiRollingRefresh.test.tsx --reporter=dot
       - name: Synthetic routes and actual PG17 with fake object storage
         run: env -i PATH="$PATH" HOME="$HOME" PG_BIN=/usr/lib/postgresql/17/bin bash scripts/test/direct-worker-pg17.sh

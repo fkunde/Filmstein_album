@@ -44,6 +44,7 @@ import {exportSidecars,LabelNames,type EditReview} from "./BridgeTools";
 import ColorFilterBar from "@/components/ColorFilterBar";
 import {sections} from "./ProjectOperations"
 import {usePhotoPolling} from "./usePhotoPolling"
+import { AI_SCOPED_REFRESH_LIMIT, mergeAiPhotoSubset } from "@/lib/aiProgressRefresh";
 import LivePanel from "./LivePanel";
 import BlinkPanel from "./BlinkPanel";
 import AiRetouchPanel from "./AiRetouchPanel";
@@ -526,17 +527,27 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     return () => media.removeEventListener("change", sync);
   }, []);
 
-  const refreshPhotos = useCallback(async () => {
+  const refreshPhotos = useCallback(async (ids?: string[], signal?: AbortSignal) => {
+    const scoped = Array.isArray(ids);
+    const requested = scoped ? [...new Set(ids)].slice(0, AI_SCOPED_REFRESH_LIMIT) : [];
+    if (scoped && !requested.length) return;
     try {
-      const res = await fetch(`/api/projects/${projectId}`);
-      if (!res.ok) return;
+      const query = new URLSearchParams();
+      for (const id of requested) query.append("photo", id);
+      const res = await fetch(`/api/projects/${projectId}${scoped ? "?" + query : ""}`, { signal });
+      if (!res.ok) throw new Error("Unable to refresh photos");
       const body = await res.json();
-      if (body.success && Array.isArray(body.data?.photos)) {
+      if (!body.success || !Array.isArray(body.data?.photos)) throw new Error("Unable to refresh photos");
+      if (signal?.aborted) return;
+      if (scoped) {
+        setPhotos(current => mergeAiPhotoSubset(current, requested, body.data.photos as Photo[]));
+      } else {
         setPhotos(body.data.photos as Photo[]);
         if(body.data.project)setProject(body.data.project);
       }
-    } catch {
-      // ignore
+    } catch (error) {
+      // A scoped AI refresh can be retried on the next bounded queue poll.
+      if (scoped) throw error;
     }
   }, [projectId]);
 
