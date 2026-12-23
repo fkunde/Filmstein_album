@@ -139,6 +139,7 @@ export interface AdminUserIdentity {
 export type PhotoSize = { width?: number; height?: number; bytes?: number }
 export interface Photo {
   sizes?: { display: PhotoSize; full: PhotoSize; source: PhotoSize };
+  hasLargeImage?: boolean;
   revision?: string;
   projectId?: string;
   submissionCount?:number;

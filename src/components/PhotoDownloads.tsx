@@ -18,7 +18,7 @@ export default function PhotoDownloads({photo, client, download}: {
 }) {
   const tr = useTranslator()
   const sizes = photo.sizes
-  const full = hasLargeImage(sizes)
+  const full = photo.hasLargeImage ?? hasLargeImage(sizes)
   const edited = photo.retouchedOriginalUrl && photo.retouchedOriginalUrl !== photo.originalUrl
   const option = (variant: Variant, label: string, size?: PhotoSize) => {
     const details = sizeLabel(size, !client)

@@ -1,3 +1,4 @@
+import {hasLargeImage} from "@/lib/displayPolicy";
 import { resolvePhotoPublicUrl } from "@/lib/resolvePhotoPublicUrl";
 
 function toStringValue(value: unknown): string {
@@ -91,8 +92,11 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     : []
   const clientMarkCount = Number(row.client_mark_count) || clientMarkDetails.length || 0
 
+  const sizes = { display: fileSize(latestDisplayFile), full: fileSize(latestOriginalFile), source: fileSize(firstOriginalFile) };
+
   return {
-    sizes: { display: fileSize(latestDisplayFile), full: fileSize(latestOriginalFile), source: fileSize(firstOriginalFile) },
+    sizes,
+    hasLargeImage: hasLargeImage(sizes),
     revision: toStringValue(row.updated_at)||undefined,
     id: toStringValue(row.global_photo_id) || toStringValue(row.id),
     projectId: toStringValue(row.project_id),

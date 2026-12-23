@@ -53,7 +53,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const viewport=useRef<HTMLDivElement>(null);
   const review=Boolean(onToggleSelect && !clientDownloadMode);
   const current=photos[index];
-  const hasLarge=hasLargeImage(current?.sizes);
+  const hasLarge=current?.hasLargeImage ?? hasLargeImage(current?.sizes);
   const picked=selectedIds.includes(current?.id);
 
   const [immersive,setImmersive]=useState(false)

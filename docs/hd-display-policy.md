@@ -45,10 +45,12 @@ data or delete old versions.
 `photos[].sizes.full`, and `photos[].sizes.source`, each with `width`,
 `height`, `bytes` (nullable/omitted if no size is available). The full fields
 represent the *latest* version's original (AI edits included); source identifies
-the first camera original. The web uses `hasLargeImage(sizes)`: a genuinely
+the first camera original. The API additionally returns authoritative `photos[].hasLargeImage` calculated
+from database sizes; the web prefers this flag (older response fallback is
+`hasLargeImage(sizes)`): a genuinely
 larger dimension or a distinct byte size when the full source exceeds either HD
 threshold, not a dimension-only comparison. Missing size metadata does not
-invent a large asset. Native iOS should use these server fields for both
+invent a large asset. Native iOS should use the authoritative flag and these server fields for both
 original/retouch version state and the large button (including same-resolution
 >5 MiB), without probing a whole JPEG over the network. The iOS upload path
 uses the fixed server policy even if an old client sends a legacy preset.
