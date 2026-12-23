@@ -1,4 +1,4 @@
-name: Isolated canonical original intake
+name: Isolated canonical intake and rolling retouch
 on:
   push:
     branches: [perf/media-next-integrated-20261223]
@@ -37,8 +37,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Scoped JWT, immutable presign, routes and pure verification
         run: |
-          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --experimental-strip-types tests/mediaCanonicalOriginal.test.mts tests/scopedLegacyClaim.test.mts
-          node_modules/.bin/vitest run tests/ui/r2CanonicalOriginalRoute.test.tsx tests/ui/uploadDuplicatePending.test.tsx tests/ui/mediaR2Scratch.test.tsx --reporter=dot
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --experimental-strip-types tests/mediaCanonicalOriginal.test.mts tests/scopedLegacyClaim.test.mts tests/retouchWorkerStore.test.mts tests/automaticRetouch.test.mts tests/aiProgressRefresh.test.mts
+          node_modules/.bin/vitest run tests/ui/r2CanonicalOriginalRoute.test.tsx tests/ui/uploadDuplicatePending.test.tsx tests/ui/mediaR2Scratch.test.tsx tests/ui/workerClaimBound.test.tsx tests/ui/aiRollingRefresh.test.tsx --reporter=dot
           node_modules/.bin/tsc --noEmit --pretty false
           node scripts/ci/check-env-template.mjs
       - name: Isolated PG17, actual worker, fake S3, no production release

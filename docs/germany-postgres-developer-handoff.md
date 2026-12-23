@@ -126,3 +126,17 @@ only to snapflare_final; actual signed readiness RPCs HTTP 200 true,
 selection read HTTP 200, direct AI peer function returned 0 for test UUID,
 login HTTP 200 and anonymous worker claim HTTP 401. Automatic deploy cron
 restored. No database rows/photos deleted or rollback over live writes.
+
+### Next candidate (not executed in production)
+
+Migration `20261223140000_direct_canonical_intake.sql` is required before
+explicitly enabling canonical R2 intake. Migration
+`20261223150000_ai_worker_active_capacity.sql` adds the private bounded worker
+capacity lookup and index; apply before releasing rolling AI completion.
+Use a fresh verified PostgreSQL backup, stop active leases and upload/render
+work, and run migrations with ON_ERROR_STOP against Germany only. Verify
+private peer access, signed bridge readiness, compatibility with old workers,
+and the explicit per-job partial completion capability before testing the
+new Mac worker. See `docs/ai-worker-r2-isolation-draft.md` and
+`docs/direct-canonical-original-intake.md`. Do not roll back an active
+canonical binding or restore over newer writes.
