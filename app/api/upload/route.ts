@@ -1,5 +1,6 @@
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
+import {maybeInspectThumbnailQuality} from '@/lib/thumbnailQualityPrecheck'
 import { encodeDisplayJpeg } from '@/lib/displayJpeg'
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
@@ -673,6 +674,7 @@ export async function POST(req: Request) {
       const thumbBuffer = await buildThumb(originalBuffer);
       const displayBuffer = await buildDisplay(originalBuffer, displayPreset);
       const thumbMeta = await getImageMetadata(thumbBuffer);
+      const qualityPrecheck = await maybeInspectThumbnailQuality(thumbBuffer);
       const displayMeta = await getImageMetadata(displayBuffer);
       const safeName = sanitizeFileName(file.name.replace(/\.[^.]+$/, ''));
       const versionedBaseName = `${safeName}_v${nextVersionNo}`;
@@ -710,7 +712,7 @@ export async function POST(req: Request) {
           width: thumbMeta.width,
           height: thumbMeta.height,
           checksum_sha256: sha256(thumbBuffer),
-          exif: thumbMeta.exif,
+          exif: { ...thumbMeta.exif, ...(qualityPrecheck?{quality_precheck:qualityPrecheck}:{}) },
           processing_meta: { derived_from: 'original', preset: 'thumb-400px-100kb' },
           created_by: null,
         }])
