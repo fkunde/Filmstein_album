@@ -166,6 +166,9 @@ export async function enqueueManual(options: ManualOptions, photoIds?: string[])
     }
     if (!photoIds && data.length < pageSize) break
   }
+  // Preserve the established retouch-only manual order. Culling gets its
+  // authoritative EXIF ordering only when the queue selects the lease.
+  targets.sort((a,b)=>a.updated.localeCompare(b.updated))
   const orders=options.cull?await captureOrders(targets):new Map<string,CaptureOrder>()
   const result = await queue.addManual(options, targets.map(({photoId,folderId,originalId,displayId}) =>
     ({photoId,folderId,originalId,displayId,...(options.cull?{captureOrder:orders.get(originalId)??UNKNOWN_CAPTURE}:{})})))
