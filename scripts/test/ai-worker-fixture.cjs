@@ -120,7 +120,9 @@ async function render(job){
    const bytes=await readFile(dir+'/'+msg.digest)
    assert.equal(createHash('sha256').update(bytes).digest('base64'),msg.headers['x-amz-checksum-sha256'])
    const meta=await sharp(bytes).metadata()
-   assert.equal(meta.width,branch==='thumb'?400:branch==='display'?1600:1800)
+   // New AI claims use canonical 4000px HD even for a historical 1600 preset.
+   assert.equal(job.items[0].edge,'4000')
+   assert.equal(meta.width,branch==='thumb'?400:1800)
    assert.ok(!meta.exif)
    objects.set(path,{ContentLength:bytes.length,ContentType:'image/jpeg',Metadata:{sha256:msg.digest}})
    reply(true)
