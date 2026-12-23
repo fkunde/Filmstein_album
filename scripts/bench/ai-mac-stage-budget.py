@@ -26,6 +26,7 @@ p=argparse.ArgumentParser()
 p.add_argument("--yunet",type=Path,required=True)
 p.add_argument("--landmarker",type=Path,required=True)
 p.add_argument("--serial",action="store_true")
+p.add_argument("--cache-check",action="store_true")
 p.add_argument("--count",type=int,default=4,choices=(2,4,6))
 args=p.parse_args()
 W,H=4000,2667
@@ -60,6 +61,37 @@ singleton=[]
 def get_model():
     if not singleton:singleton.append(create_face_landmarker(args.landmarker,num_faces=16))
     return singleton[0]
+if args.cache_check:
+    from retouch_service.cull_analysis_cache import CullAnalysisCache,build_cache_identity
+    identity=build_cache_identity(args.yunet,args.landmarker)
+    assert identity.still_current()
+    cache=CullAnalysisCache(identity)
+    # Adjacent captures exercise the EXACT real float32 fingerprint cache.
+    for i,it in enumerate(items):it["timestamp"]=i*.1
+    job["retouch"]=False
+    calls=[]
+    def download(**kw):
+        calls.append(kw["download_url"]);return files[kw["download_url"]]
+    try:
+        with patch.object(worker,"_download_photo_bytes",side_effect=download):
+            t=time.monotonic()
+            first=worker.process_claimed_job(job,"https://fixture.invalid","fixture",adapter,get_model,analysis_cache=cache)
+            first_s=time.monotonic()-t
+            count=len(calls)
+            t=time.monotonic()
+            def forbidden():raise AssertionError("Cache hit must not open model")
+            second=worker.process_claimed_job(job,"https://fixture.invalid","fixture",adapter,forbidden,analysis_cache=cache)
+            second_s=time.monotonic()-t
+        assert first["failedPhotoIds"]==second["failedPhotoIds"]==[]
+        assert worker.completion_metadata(first,"fixture")==worker.completion_metadata(second,"fixture")
+        assert count==args.count and len(calls)==count
+        print("CACHE_BENCHMARK "+json.dumps({"first_s":round(first_s,4),"repeat_s":round(second_s,4),
+            "first_gets":count,"repeat_gets":len(calls)-count,"charged_bytes":cache.charged_bytes,
+            "server_compact_decisions_identical":True}))
+    finally:
+        for m in singleton:m.close()
+    sys.exit(0)
+
 plan=plan_lease(6,items,True,True,True)
 if args.serial:plan=replace(plan,total_slots=1,cull_slots=1,edit_slots=1)
 cv2.setNumThreads(max(1,(16 if sys.platform=="darwin" else 4)//plan.total_slots))

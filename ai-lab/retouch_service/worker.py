@@ -46,6 +46,7 @@ from retouch_v3.version import ENGINE_VERSION
 from .pipeline import RetouchEngineAdapter, RetouchRequestOptions, decode_bytes_to_srgb
 from .r2_url_policy import require_signed_r2_url
 from .resource_budget import StagePlan, StageLimiter, plan_lease, MAX_SOURCE_PIXELS
+from .cull_analysis_cache import CullAnalysisCache, build_cache_identity, policy_token
 
 DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
 
@@ -535,7 +536,8 @@ class CombinedSourceSpool:
 
 def process_combined_lease(items, cull_items, direct_retouch_items, job, download,
                            retouch_one, adapter, get_landmarker, parallelism, deadline,
-                           landmarker_factory=None, resource_plan: StagePlan|None=None):
+                           landmarker_factory=None, resource_plan: StagePlan|None=None,
+                           analysis_cache:CullAnalysisCache|None=None,analysis_policy:str|None=None):
     """Bounded independent frame analysis, deterministic capture-order grouping.
 
     Only a finalized burst's selected winner enters the retouch pool. The
@@ -570,7 +572,8 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
     metrics_lock = Lock()
     metrics = {"cull_get_s": 0.0, "cull_analysis_s": 0.0, "cull_frames": 0,
                "spool_hits": 0, "winner_get_s": 0.0, "winner_engine_s": 0.0,
-               "winner_publish_s": 0.0, "cull_wait_s": 0.0, "edit_wait_s": 0.0}
+               "winner_publish_s": 0.0, "cull_wait_s": 0.0, "edit_wait_s": 0.0,
+               "analysis_cache_hits": 0, "analysis_cache_misses": 0}
     started = time.monotonic()
 
     def record(name, amount):
@@ -607,6 +610,15 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
 
             def analyze_one(index,it):
                 pid = str(it["photoId"])
+                ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
+                if analysis_cache is not None:
+                    cached=analysis_cache.get(it.get("sourceSha256"),analysis_policy,flags[index],pid,ts_val)
+                    if cached is not None:
+                        record("analysis_cache_hits",1)
+                        # No image transfer or model call; a selected winner
+                        # still fetches its original on demand for retouch.
+                        return cached
+                    record("analysis_cache_misses",1)
                 # At the one-slot safety floor, a full-res edit and frame
                 # inference cannot overlap. Above it, the two bounded pools
                 # consume disjoint shares of the same effective slot budget.
@@ -620,12 +632,13 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
                     spool.put(pid, raw)
                     rgb_u8, _ = decode_bytes_to_srgb(raw, max_edge=1600)
                     del raw
-                    ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
                     fp={} if flags[index] else {"compute_burst_fingerprint":False}
                     rep = analyze_frame_quality(rgb_u8, landmarker=model(), photo_id=pid,
                                                 timestamp=ts_val, yunet_path=adapter.yunet_path,**fp)
-                    record("cull_analysis_s", time.monotonic() - t)
-                    record("cull_frames", 1)
+                    record("cull_analysis_s",time.monotonic()-t)
+                    record("cull_frames",1)
+                    if analysis_cache is not None:
+                        analysis_cache.put(it.get("sourceSha256"),analysis_policy,flags[index],rep)
                     return rep
 
             def save_results(block: bool = False):
@@ -772,6 +785,7 @@ def process_claimed_job(
     prefetch=None,
     landmarker_factory=None,
     resource_plan: StagePlan|None=None,
+    analysis_cache:CullAnalysisCache|None=None,
 ) -> dict[str, Any]:
     """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
     lease_id = str(job["leaseId"])
@@ -781,6 +795,7 @@ def process_claimed_job(
     do_cull = bool(job.get("cull"))
     do_retouch = bool(job.get("retouch"))
     deadline = lease_deadline(job)
+    analysis_policy=policy_token(job) if analysis_cache is not None else None
 
     print(
         f"[{_ts()}] 领到批次 {lease_id[:8]} | 项目 {str(job.get('projectId', ''))[:8]} | "
@@ -883,12 +898,14 @@ def process_claimed_job(
         slots = (resource_plan.total_slots if resource_plan else
                  min(COMBINED_MAX_RETOUCH_SLOTS, effective_retouch_concurrency(retouch_concurrency)))
         return process_combined_lease(items, cull_items, direct_retouch_items, job, download,
-                                      retouch_one, adapter, get_landmarker, slots, deadline,landmarker_factory,resource_plan)
+                                      retouch_one, adapter, get_landmarker, slots, deadline,landmarker_factory,
+                                      resource_plan,analysis_cache,analysis_policy)
 
     if cull_items:
         from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
 
-        lm = get_landmarker()
+        lm = None
+        cache_hits=cache_misses=0
         culler = BurstCullerSession(
             max_gap_sec=2.5,
             max_burst_span_sec=5.5,
@@ -902,20 +919,23 @@ def process_claimed_job(
         for index,it in enumerate(cull_items):
             pid = str(it["photoId"])
             try:
-                raw = download(it)
-                rgb_u8, _ = decode_bytes_to_srgb(raw, max_edge=1600)
-                del raw
-                ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
-                rep = analyze_frame_quality(
-                    rgb_u8,
-                    landmarker=lm,
-                    photo_id=pid,
-                    timestamp=ts_val,
-                    yunet_path=adapter.yunet_path,
-                    **({} if flags[index] else {"compute_burst_fingerprint":False}),
-                )
+                ts_val=float(it["timestamp"]) if it.get("timestamp") is not None else None
+                rep=analysis_cache.get(it.get("sourceSha256"),analysis_policy,flags[index],pid,ts_val) if analysis_cache else None
+                if rep is not None:
+                    cache_hits+=1
+                else:
+                    if analysis_cache is not None:cache_misses+=1
+                    raw=download(it)
+                    rgb_u8,_=decode_bytes_to_srgb(raw,max_edge=1600)
+                    del raw
+                    if lm is None:lm=get_landmarker()
+                    rep=analyze_frame_quality(rgb_u8,landmarker=lm,photo_id=pid,timestamp=ts_val,
+                        yunet_path=adapter.yunet_path,
+                        **({} if flags[index] else {"compute_burst_fingerprint":False}))
+                    if analysis_cache is not None:
+                        analysis_cache.put(it.get("sourceSha256"),analysis_policy,flags[index],rep)
+                    del rgb_u8
                 bursts.extend(culler.ingest(rep))
-                del rgb_u8
             except Exception as exc:
                 print(f"  筛选失败 {pid}: {type(exc).__name__}", flush=True)
                 failed_ids.append(pid)
@@ -943,7 +963,8 @@ def process_claimed_job(
             else:
                 culled_n += 1
         print(
-            f"  连拍筛选完成: {len(bursts)} 组 | 保留 {selected_n} 张 | 隐藏 {culled_n} 张",
+            f"  连拍筛选完成: {len(bursts)} 组 | 保留 {selected_n} 张 | 隐藏 {culled_n} 张"
+            + (f" | 缓存命中 {cache_hits} · 未命中 {cache_misses}" if analysis_cache is not None else ""),
             flush=True,
         )
 
@@ -1107,6 +1128,8 @@ def main() -> None:
     )
 
     lm_holder: dict[str, Any] = {"instance": None}
+    analysis_cache:CullAnalysisCache|None=None
+    cache_disabled=False
 
     def new_landmarker() -> Any:
         if not args.landmarker.exists():
@@ -1212,6 +1235,17 @@ def main() -> None:
                 continue
 
             actual_items=list(job.get("items") or [])
+            if job.get("cull") and not cache_disabled:
+                try:
+                    if analysis_cache is None:
+                        analysis_cache=CullAnalysisCache(build_cache_identity(args.yunet,args.landmarker))
+                        print("  本机筛选缓存已启用: 最多256条、1MiB计费容量、30分钟、不上传",flush=True)
+                    elif not analysis_cache.identity.still_current():
+                        analysis_cache.clear();analysis_cache=None;cache_disabled=True
+                        print("  模型文件有变化，本次进程禁用筛选缓存；重启后重新验证",flush=True)
+                except (OSError,ValueError,TypeError,AttributeError,ImportError):
+                    cache_disabled=True;analysis_cache=None
+                    print("  筛选缓存版本无法验证，继续正常分析",flush=True)
             resource_plan=plan_lease(requested_parallel,actual_items,bool(job.get("cull")),
                                      bool(job.get("retouch")),True)
             concurrency=resource_plan.total_slots
@@ -1253,7 +1287,7 @@ def main() -> None:
                 adapter=adapter,
                 get_landmarker=get_landmarker, worker_name=args.name.strip(),
                 retouch_concurrency=requested_parallel, reporter=reporter,prefetch=prefetch_next,
-                landmarker_factory=new_landmarker,resource_plan=resource_plan,
+                landmarker_factory=new_landmarker,resource_plan=resource_plan,analysis_cache=analysis_cache,
             )
             if reporter is not None:
                 if reporter.failed:
