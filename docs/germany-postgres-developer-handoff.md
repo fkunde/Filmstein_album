@@ -109,3 +109,20 @@ R2 remains authoritative, local scratch low and bounded. PostgreSQL not the
 primary bottleneck; avoid adding image traffic to the web process. The probe
 was stopped after the final drain; results are aggregates, no photos or
 credentials in this document.
+
+### Follow-up UI release 2026-12-23 (PR #7, 04c309a)
+
+Executed Germany-only 20261223120000 (read-only active AI lease lookup for
+the restricted peer) and 20261223130000 (preserve immutable gallery
+upload ordering on pending-to-published metadata transitions). A fresh
+2,099,028-byte full database backup passed SHA and archive table-list
+checks before the migrations. Isolated PG17 migration and rollback checks,
+151 Node tests, PR UI CI and Linux release build passed. While the user
+was testing we paused deployment; once all active upload/watermark/AI
+leases drained, switched at 16:17 CET using the existing authenticated
+automatic artifact deployer. Canonical ENV matched release ENV, application
+and media worker active (zero restart counts), private PostgREST connected
+only to snapflare_final; actual signed readiness RPCs HTTP 200 true,
+selection read HTTP 200, direct AI peer function returned 0 for test UUID,
+login HTTP 200 and anonymous worker claim HTTP 401. Automatic deploy cron
+restored. No database rows/photos deleted or rollback over live writes.
