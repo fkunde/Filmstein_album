@@ -24,6 +24,7 @@ import json
 import os
 import platform
 import socket
+import signal
 import sys
 import time
 import tempfile
@@ -495,9 +496,17 @@ def main() -> None:
     complete_url = f"{server_url}/api/retouch-worker/complete"
     connected_announced = False
     consecutive_errors = 0
+    stop_requested = False
 
+    def request_graceful_stop(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    # AppKit launcher sends SIGTERM: complete an already claimed batch, then
+    # leave without pulling another lease. Ctrl+C retains its existing semantics.
+    previous_sigterm_handler = signal.signal(signal.SIGTERM, request_graceful_stop)
     try:
-        while True:
+        while not stop_requested:
             try:
                 code, res = _http_json(
                     claim_url,
@@ -524,7 +533,7 @@ def main() -> None:
                 consecutive_errors += 1
                 wait_s = min(15.0, 3.0 * consecutive_errors)
                 print(
-                    f"[{_ts()}] 云端返回异常 HTTP {code}: {res.get('error', res)}，{wait_s:.0f}s 后重试...",
+                    f"[{_ts()}] 云端返回异常 HTTP {code}，{wait_s:.0f}s 后重试...",
                     flush=True,
                 )
                 time.sleep(wait_s)
@@ -570,16 +579,19 @@ def main() -> None:
                         )
                 else:
                     print(
-                        f"[{_ts()}] ⚠️ 回传结果异常 HTTP {c_code}: {c_res}",
+                        f"[{_ts()}] ⚠️ 回传结果异常 HTTP {c_code}",
                         flush=True,
                     )
             except Exception as exc:
                 print(f"[{_ts()}] ⚠️ 回传云端失败（任务会在租约到期后自动重试）: {type(exc).__name__}", flush=True)
 
-            if args.once:
+            if args.once or stop_requested:
                 break
             time.sleep(0.3)
     except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
         print(f"\n[{_ts()}] 已安全停止 Mac 修图引擎。", flush=True)
 
 

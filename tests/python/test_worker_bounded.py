@@ -49,6 +49,24 @@ class WorkerBoundedTest(unittest.TestCase):
   decisions=result['cullDecisions'];self.assertEqual(len(decisions),500)
   self.assertEqual([d['photo_id'] for d in decisions if d['status']=='SELECTED_BEST'],[str(i) for i in range(0,500,7)])
   self.assertLessEqual(Tracked.peak,1);self.assertEqual(result['failedPhotoIds'],[])
+ def test_sigterm_finishes_already_claimed_batch_without_new_claim(self):
+  import contextlib,io,signal
+  previous=signal.getsignal(signal.SIGTERM)
+  calls=[]
+  def claim(*args,**kwargs):
+   calls.append('claim')
+   return 200,{'success':True,'job':{'leaseId':'synthetic'}}
+  def process(*args,**kwargs):
+   calls.append('process')
+   signal.raise_signal(signal.SIGTERM)
+   return {'result':True}
+  def complete(*args,**kwargs):
+   calls.append('complete')
+   return 200,{'success':True}
+  with patch.object(worker,'_resolve_credentials',return_value=('https://fixture.invalid','fixture-key')),patch.object(worker,'RetouchEngineAdapter',return_value=object()),patch.object(worker,'_http_json',side_effect=claim),patch.object(worker,'process_claimed_job',side_effect=process),patch.object(worker,'completion_metadata',return_value={}),patch.object(worker,'_send_metadata',side_effect=complete),patch.object(sys,'argv',['worker']),contextlib.redirect_stdout(io.StringIO()):
+   worker.main()
+  self.assertEqual(calls,['claim','process','complete'])
+  self.assertEqual(signal.getsignal(signal.SIGTERM),previous)
  def test_failed_image_is_reported_without_retry(self):
   calls=[]
   def download(**kwargs):
