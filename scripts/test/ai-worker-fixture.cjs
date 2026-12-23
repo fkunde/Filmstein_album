@@ -8,6 +8,7 @@ const {spawn}=require('node:child_process')
 const {createInterface}=require('node:readline')
 const {createHash,randomUUID}=require('node:crypto')
 const {readFile}=require('node:fs/promises')
+const {existsSync}=require('node:fs')
 const sharp=require('sharp')
 const db=new Client()
 const project=randomUUID(), photo='GP-TESTAI'
@@ -205,6 +206,7 @@ async function main(){
    if(!next && pages===1)next=(await request('claim',identity)).job
    assert.ok(next,'no job on page '+pages)
    assert.equal(next.projectId,album)
+   assert.equal(next.partialRetouchComplete,false)
    assert.deepEqual(next.items.map(x=>x.photoId),photos.slice(committed,committed+14))
    assert.equal(next.moreFrames,committed+14<500)
    const delay=pages===0?3:0
@@ -212,6 +214,7 @@ async function main(){
    const page={...identity,leaseId:next.leaseId,cullDecisions,retouchedPhotos:[],failedPhotoIds:[],deferredPhotoIds:next.items.slice(cullDecisions.length).map(x=>x.photoId)}
    if(pages===0){
      await request('complete',{...page,deferredPhotoIds:[photos[0]]},409)
+     await request('complete',{...page,partial:true},409)
      assert.equal((await request('claim',identity)).job,null)
    }
    assert.equal((await request('complete',page)).persistedCulled,cullDecisions.length)
@@ -226,6 +229,91 @@ async function main(){
  const finalRun=await progress(album,queued.runId)
  assert.equal(finalRun.remaining,0);assert.equal(finalRun.failed,0);assert.equal(finalRun.skipped,0)
  console.log('PASS 500 photos across '+pages+' actual PG-backed claims, deferred group and restart')
+ // Retouch-only rolling lease: 12 reserved once, immediate subset publication
+ // and retry, even after losing Node in-memory state. No customer data.
+ const rollingAlbum=randomUUID()
+ const rolling=Array.from({length:13},(_,i)=>'GP-ROLL-'+String(i).padStart(2,'0'))
+ await rows('insert into projects(id,visual_settings) values($1,$2)',[rollingAlbum,{}])
+ await rows("insert into photos(global_photo_id,project_id,updated_at) select pid,$1,now()+idx*interval '100 milliseconds' from unnest($2::text[]) with ordinality as x(pid,idx)",[rollingAlbum,rolling])
+ await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at,processing_meta)
+ select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at,'{"preset":"1600"}'
+ from photos cross join unnest(array['original','display']) b where project_id=$1::uuid`,[rollingAlbum])
+ await rows("update photos p set original_file_id=o.id,retouched_file_id=d.id from photo_files o,photo_files d where o.photo_id=p.global_photo_id and d.photo_id=p.global_photo_id and o.branch_type='original' and d.branch_type='display' and p.project_id=$1",[rollingAlbum])
+ const rollRun=await submit(rollingAlbum,rolling,202,{action:'retouch_photos'})
+ const cap=await request('claim',{...identity,retouchBatchSize:12})
+ assert.equal(cap.capabilities.partialRetouchComplete,true)
+ const lease=cap.job
+ assert.equal(lease.items.length,12)
+ assert.equal(lease.partialRetouchComplete,true)
+ assert.equal((await request('claim',{...identity,retouchBatchSize:12})).job,null)
+ delete global.photoQueue;delete global.retouchWorkerLeases
+ api=await entry()
+ assert.equal((await request('claim',{...identity,retouchBatchSize:12})).job,null)
+ const [first,second,third]=lease.items.map(x=>x.photoId)
+ const sha='b'.repeat(64)
+ const desc=(width,height)=>({width,height,bytes:1024,sha256:sha})
+ const manifest={original:desc(1600,800),display:desc(1600,800),thumb:desc(400,200)}
+ const prep=await request('prepare',{...identity,leaseId:lease.leaseId,photoId:first,files:manifest})
+ for(const name of Object.keys(manifest)){
+   objects.set(signed(prep.uploads[name]),{ContentLength:1024,ContentType:'image/jpeg',Metadata:{sha256:sha}})
+ }
+ const edit={photoId:first,qc_passed:true,timing_ms:25,route:'synthetic',crop_applied:false,crop_deg:0,moire_applied:false,is_group_photo:false}
+ let part={...identity,leaseId:lease.leaseId,partial:true,retouchedPhotos:[edit],cullDecisions:[],failedPhotoIds:[]}
+ await request('complete',{...part,partial:false},409) // old whole lease still strict
+ badHead=true;await request('complete',part,409);badHead=false
+ await request('complete',{...part,workerName:'wrong'},409)
+ const bridge=process.env.SNAPFLARE_PARTIAL_REPORTER_FIXTURE || 'tests/python/worker_partial_contract_fixture.py'
+ let p
+ global.retouchWorkerHeartbeat.lastSeenAt=Date.now()-40000
+ if(existsSync(bridge)){
+   const proc=spawn('python3',[bridge],{stdio:['pipe','pipe','inherit']})
+   const exited=new Promise(resolve=>proc.once('exit',resolve))
+   const reply=o=>proc.stdin.write(JSON.stringify(o)+'\n')
+   let attempt=0,finished
+   reply({job:lease,capabilities:cap.capabilities,outcomes:[{photoId:first,edit}],flushEach:true})
+   try {
+     for await(const line of createInterface({input:proc.stdout})){
+       const msg=JSON.parse(line)
+       if(msg.complete){
+         attempt++
+         if(attempt===1){
+           part=msg.complete
+           p=await request('complete',part)
+           assert.equal((await progress(rollingAlbum,rollRun.runId)).remaining,12)
+           reply({transportError:true}) // DB already committed, client lost ACK
+         }else{
+           assert.deepEqual(msg.complete,part)
+           reply({code:200,body:await request('complete',msg.complete)})
+         }
+       }else finished=msg.done
+     }
+     assert.equal(await exited,0);assert.equal(attempt,2)
+     assert.deepEqual(finished,{committed:1,failed:false,enabled:true})
+   } finally {proc.stdin.end();proc.kill()}
+   console.log('PASS actual Mac Python partial reporter against real Web claim/complete route and durable dropped-ACK replay')
+ }else p=await request('complete',part)
+ assert.equal(p.persistedRetouched,1);assert.equal(p.remaining,11)
+ assert.ok(Date.now()-global.retouchWorkerHeartbeat.lastSeenAt<10000)
+ assert.equal((await progress(rollingAlbum,rollRun.runId)).remaining,12)
+ assert.equal((await request('complete',part)).remaining,11) // lost ACK replay
+ assert.equal((await one('select count(*) from photo_files where photo_id=$1',[first])).count,'5')
+ await request('complete',{...part,failedPhotoIds:[second]},409) // changed/mixed receipt
+ const next=await request('claim',{...identity,retouchBatchSize:12})
+ assert.equal(next.job.items.length,1);assert.equal(next.job.items[0].photoId,rolling[12])
+ assert.equal((await request('claim',{...identity,retouchBatchSize:12})).job,null)
+ const failPart={...part,retouchedPhotos:[],failedPhotoIds:[second]}
+ assert.equal((await request('complete',failPart)).remaining,10)
+ assert.equal((await request('complete',failPart)).remaining,10)
+ await rows("update snapflare_ai.tasks set deadline=now()-interval '1 minute' where lease=$1 and pid=$2",[lease.leaseId,third])
+ await request('complete',{...failPart,failedPhotoIds:[third]},409)
+ const rest=lease.items.slice(3).map(x=>x.photoId)
+ const disjoint=await Promise.all([request('complete',{...failPart,failedPhotoIds:rest.slice(0,4)}),request('complete',{...failPart,failedPhotoIds:rest.slice(4)})])
+ assert.ok(disjoint.some(x=>x.remaining===0))
+ assert.equal((await one("select count(*) from snapflare_ai.tasks where lease=$1 and finished is not null",[lease.leaseId])).count,'11')
+ await request('complete',{...failPart,leaseId:next.job.leaseId,failedPhotoIds:[rolling[12]]})
+ await rows("update snapflare_ai.tasks set finished=now() where lease=$1 and pid=$2",[lease.leaseId,third])
+ console.log('PASS partial retouch real route: durable capacity, restart, R2 HEAD verification, subset progress, lost ACK, mixed replay denied, expired task denied')
+ assert.equal((await one("select has_function_privilege('anon','snapflare_ai.worker_active(text)','EXECUTE') as allowed")).allowed,false)
  await rows('set role snapflare_ai_api')
  await assert.rejects(rows('select * from public.photo_files'),/permission denied/)
  await assert.rejects(rows('select * from snapflare_ai.tasks'),/permission denied/)

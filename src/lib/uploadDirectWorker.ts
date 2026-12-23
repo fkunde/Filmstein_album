@@ -1,4 +1,8 @@
 import 'server-only'
+import {HeadObjectCommand} from '@aws-sdk/client-s3'
+import {r2} from '@/lib/r2/client'
+import {canonicalOriginalKey} from './r2CanonicalOriginal'
+import {confirmCanonicalOriginal} from './mediaCanonicalOriginal'
 import { open, statfs } from 'node:fs/promises'
 import path from 'node:path'
 import { Client } from 'pg'
@@ -10,11 +14,13 @@ import { publishNewUpload } from './uploadPolicy'
 import { publishStrategy, webPublishPlan } from './publishStrategy'
 import type { UploadSessionRow } from './uploadDirect'
 import { createMediaScratchBudget } from './mediaScratchPg'
-import { MEDIA_SCRATCH_FREE_FLOOR, recoverMediaScratch } from './mediaScratch'
+import { MEDIA_SCRATCH_FREE_FLOOR, recoverMediaScratch, verifyScratchSource } from './mediaScratch'
 import { withR2MediaScratch, streamR2ScratchObject } from './mediaR2ScratchServer'
 import { configuredScratchObjectStore } from './mediaScratchPublishServer'
 import { publishScratchJpeg, publishScratchOriginal } from './mediaScratchPublish'
 import { renderScratchDisplay, renderScratchThumb, type RenderedScratchImage } from './mediaScratchRender'
+import {createMediaTimingReporter,timeMediaPhase,type MediaJobTiming} from './mediaWorkerTiming'
+const reportMediaTiming=createMediaTimingReporter()
 
 type Job = { session: UploadSessionRow; lease: string; originalKey: string; displayKey: string; preferences: unknown }
 const MIB = 1024 * 1024
@@ -42,30 +48,44 @@ async function describeOriginal(file: string, raw: boolean) {
 
 // No DB mutations in the scratch callback. Even release/cleanup must succeed
 // before publication. A lost ACK is replayed with the same conditional keys.
-async function stage(client: Client, job: Job, root: string, signal: AbortSignal) {
+async function stage(client: Client, job: Job, root: string, signal: AbortSignal, timing:MediaJobTiming) {
   const s = job.session
   const bucket = s.source_bucket_name, key = s.source_object_key, sourceBytes = Number(s.file_size_bytes)
   const raw = /\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$/i.test(s.file_name)
   const outputBytes = raw ? 0 : OUTPUT
+  timing.raw=raw
+  const finalOriginalKey=canonicalOriginalKey(s.project_id,s.target_photo_id??'',s.file_name,job.originalKey)
+  const canonical=key===finalOriginalKey
+  timing.canonicalOriginal=canonical
   if (!bucket || bucket !== process.env.R2_BUCKET_NAME || !key || !s.target_photo_id ||
       !/^[A-Za-z0-9_-]+$/.test(s.target_photo_id) ||
-      key !== 'uploads/' + s.project_id + '/' + s.id + '/' + s.file_name.replace(/[^a-zA-Z0-9._-]+/g, '_') ||
+      (!canonical && key !== 'uploads/' + s.project_id + '/' + s.id + '/' + s.file_name.replace(/[^a-zA-Z0-9._-]+/g, '_')) ||
       !/^[a-f0-9]{64}$/.test(s.checksum_sha256) || !Number.isSafeInteger(sourceBytes) ||
       sourceBytes <= 0 || sourceBytes + outputBytes + MIB > 1024 * MIB ||
       !['1600','4000','6000','original'].includes(s.display_preset) || (raw && s.matched_photo_id))
     throw new InvalidInput('Invalid direct source')
+  if(canonical && !(await client.query('select snapflare_direct.assert_canonical_source($1,$2) as ok',[s.id,job.lease])).rows[0]?.ok)
+    throw new InvalidInput('Canonical source not durably bound')
   const base = s.project_id + '/' + s.target_photo_id + '/'
+  const spoolStart=performance.now()
   return withR2MediaScratch({
     root, budget: createMediaScratchBudget(client), jobId: s.id, bucket, key, sourceBytes, outputBytes,
     read: streamR2ScratchObject, signal,
-    async process(file, ws) {
-      const info = await describeOriginal(file, raw)
+    async process(file, ws, source) {
+      timing.phases.getSpool=performance.now()-spoolStart
+      await timeMediaPhase(timing,'verifySource',()=>verifyScratchSource(file,s.checksum_sha256))
+      const info = await timeMediaPhase(timing,'metadata',()=>describeOriginal(file, raw))
       const branch = raw ? 'raw' : 'original'
-      const original = await publishScratchOriginal({
-        root, file, expectedPrefix: base + branch, key: base + branch + '/' + job.originalKey + '.bin',
+      const original = canonical ? await timeMediaPhase(timing,'canonicalHead',()=>confirmCanonicalOriginal({
+        key,bytes:sourceBytes,checksumSha256:s.checksum_sha256,sourceEtag:source.etag,
+      },async()=>{const h=await r2.send(new HeadObjectCommand({Bucket:bucket,Key:key,ChecksumMode:'ENABLED'}),{abortSignal:signal})
+        return {bytes:h.ContentLength,sha256:h.ChecksumSHA256,etag:h.ETag}},
+        ()=>verifyScratchSource(file,s.checksum_sha256),signal))
+      : await timeMediaPhase(timing,'originalPutHead',()=>publishScratchOriginal({
+        root, file, expectedPrefix: base + branch, key: finalOriginalKey,
         bytes: sourceBytes, checksumSha256: s.checksum_sha256,
         store: configuredScratchObjectStore('application/octet-stream'), signal,
-      })
+      }))
       if (raw) return { raw: { ...original, ...info } }
       const store = configuredScratchObjectStore()
       async function persist(image: RenderedScratchImage, branch: string, id: string) {
@@ -75,11 +95,15 @@ async function stage(client: Client, job: Job, root: string, signal: AbortSignal
         })
         return { ...saved, encodes: image.encodes, width: image.width, height: image.height }
       }
-      const thumb = await persist(await renderScratchThumb(file, ws, signal), 'thumb', s.id)
+      const thumbImage=await timeMediaPhase(timing,'thumbRender',()=>renderScratchThumb(file,ws,signal))
+      timing.thumbEncodes=thumbImage.encodes
+      const thumb = await timeMediaPhase(timing,'thumbPutHead',()=>persist(thumbImage,'thumb',s.id))
       // Retouch uploads keep original dimensions. Never expose the original
       // itself as a client-visible display (including GPS/EXIF).
       const preset = s.classification === 'retouch_upload' ? 'original' : s.display_preset
-      const display = await persist(await renderScratchDisplay(file, sourceBytes, preset, ws, signal), 'display', job.displayKey)
+      const displayImage=await timeMediaPhase(timing,'displayRender',()=>renderScratchDisplay(file,sourceBytes,preset,ws,signal))
+      timing.displayEncodes=displayImage.encodes
+      const display = await timeMediaPhase(timing,'displayPutHead',()=>persist(displayImage,'display',job.displayKey))
       return { original: { ...original, ...info }, thumb, display }
     },
   })
@@ -104,12 +128,16 @@ export async function processDirectUploadSession(client: Client, root: string, s
   if (!job) return 'idle'
   const s = job.session
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(240000)])
+  const timing:MediaJobTiming={sourceBytes:Number(s.file_size_bytes),raw:false,phases:{}}
+  const jobStart=performance.now()
+  let completed=false
   try {
-    const outputs = await stage(client, job, root, signal)
+    const outputs = await timeMediaPhase(timing,'stageTotal',()=>stage(client,job,root,signal,timing))
     signal.throwIfAborted()
     const plan = publishNewUpload(s, s.target_photo_id)
       ? webPublishPlan(s.upload_category, publishStrategy(job.preferences)) : 'manual'
-    await client.query('select snapflare_direct.publish($1,$2,$3,$4)', [s.id, job.lease, outputs, plan === 'immediate'])
+    await timeMediaPhase(timing,'dbPublish',()=>client.query('select snapflare_direct.publish($1,$2,$3,$4)', [s.id, job.lease, outputs, plan === 'immediate']))
+    completed=true
     return 'completed'
   } catch (error) {
     // Includes ambiguous COMMIT. CAS cannot demote a completed session, and no
@@ -117,6 +145,9 @@ export async function processDirectUploadSession(client: Client, root: string, s
     const result = await client.query('select snapflare_direct.fail($1,$2,$3) as state',
       [s.id, job.lease, error instanceof InvalidInput])
     return String(result.rows[0].state)
+  } finally {
+    timing.phases.jobTotal=performance.now()-jobStart
+    reportMediaTiming(timing,completed)
   }
 }
 

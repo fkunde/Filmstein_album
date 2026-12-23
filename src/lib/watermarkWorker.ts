@@ -1,8 +1,10 @@
 import 'server-only'
 import type { Client } from 'pg'
+import { createHash } from 'node:crypto'
 import sharp from 'sharp'
 import type { Project } from '@/data/mockData'
 import { BoundedBufferCache } from './boundedBufferCache'
+import { WatermarkOverlayCache } from './watermarkOverlayCache'
 import { getWatermarkVersionSignature } from './clientWatermark'
 import { createMediaScratchBudget } from './mediaScratchPg'
 import { streamR2ScratchObject, withR2MediaScratch } from './mediaR2ScratchServer'
@@ -10,7 +12,9 @@ import { configuredScratchObjectStore, publishScratchJpeg } from './mediaScratch
 import { renderScratchWatermark } from './mediaScratchRender'
 import type { WatermarkSettings } from './clientPreviewAsset'
 
-const logos = new BoundedBufferCache<{buffer:Buffer;expiresAt:number}>(8, 8 * 1024 * 1024)
+// Total retained encoded asset/overlay bytes per worker <=16MiB; no photo cache.
+const logos = new BoundedBufferCache<{buffer:Buffer;expiresAt:number;projectId:string;revision:string;overlayRevision:string;aspectRatio:number}>(8, 8 * 1024 * 1024)
+const overlays = new WatermarkOverlayCache(24, 8 * 1024 * 1024)
 const limit = 5 * 1024 * 1024
 
 type Claim = {
@@ -19,14 +23,16 @@ type Claim = {
 }
 
 // Only object keys owned by this project, never a network fetch to a DB URL.
-async function logoFor(job:Claim, bucket:string, base:string, signal:AbortSignal) {
+async function logoFor(job:Claim, bucket:string, base:string, signature:string, signal:AbortSignal) {
   const logo = job.config.logo
   const prefix = 'projects/' + job.project_id + '/assets/watermark_logo.'
   const key = ['png','svg'].map(ext=>prefix+ext).find(k=>base+'/'+k === logo?.url)
   if (!key) throw new Error('Logo outside authorized project')
-  const cacheKey = job.project_id + ':' + job.generation
+  const revision = JSON.stringify([job.generation,signature,bucket,key])
+  const cacheKey = JSON.stringify([job.project_id,revision])
+  logos.deleteWhere(entry=>entry.projectId===job.project_id && entry.revision!==revision)
   const cached = logos.get(cacheKey)
-  if (cached) return cached.buffer
+  if (cached) return cached
   const response = await streamR2ScratchObject(bucket,key,signal)
   if (!response.body || !response.contentLength || response.contentLength>limit) {
     ;(response.body as {destroy?:()=>void}|undefined)?.destroy?.()
@@ -44,8 +50,12 @@ async function logoFor(job:Claim, bucket:string, base:string, signal:AbortSignal
   const meta = await sharp(bytes,{limitInputPixels:8_000_000}).metadata()
   if (!['png','svg'].includes(meta.format ?? '') || !meta.width || !meta.height || meta.width*meta.height>8_000_000)
     throw new Error('Invalid watermark logo')
-  logos.set(cacheKey,{buffer:bytes,expiresAt:Date.now()+600000})
-  return bytes
+  // Include the fetched content digest so even an unexpectedly changed
+  // object after raw-cache expiry cannot reuse an old prepared bitmap.
+  const overlayRevision=JSON.stringify([revision,createHash('sha256').update(bytes).digest('hex')])
+  const entry={buffer:bytes,expiresAt:Date.now()+600000,projectId:job.project_id,revision,overlayRevision,aspectRatio:meta.width/meta.height}
+  logos.set(cacheKey,entry)
+  return entry
 }
 
 // The same PG connection owns the singleton for uploads and watermark jobs.
@@ -73,8 +83,10 @@ export async function processWatermark(client:Client,root:string,shutdown:AbortS
       outputBytes:64*1024*1024,read:streamR2ScratchObject,signal,
       async process(file,ws){
         code='render_failed'
-        const logo=await logoFor(job,source.bucket,base,signal)
-        const image=await renderScratchWatermark(file,logo,job.config.watermark,ws,signal)
+        const logo=await logoFor(job,source.bucket,base,signature,signal)
+        const image=await renderScratchWatermark(file,logo.buffer,job.config.watermark,ws,signal,{
+          logoAspectRatio:logo.aspectRatio,overlayReuse:{cache:overlays,identity:{projectId:logo.projectId,revision:logo.overlayRevision}},
+        })
         code='storage_unavailable'
         const result=await publishScratchJpeg({root,file:image.path,expectedPrefix:prefix,
           key:prefix+'/'+job.source_file_id+'-'+job.job_id+'.jpg',bytes:image.bytes,

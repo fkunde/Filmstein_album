@@ -1,6 +1,7 @@
 "use client";
 
 import {publishStrategy} from "@/lib/publishStrategy"
+import {downloadPhotoZip} from "@/lib/browserBulkDownload"
 import { useTranslator } from "@/i18n/client";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
 import Link from "next/link";
@@ -44,6 +45,7 @@ import {exportSidecars,LabelNames,type EditReview} from "./BridgeTools";
 import ColorFilterBar from "@/components/ColorFilterBar";
 import {sections} from "./ProjectOperations"
 import {usePhotoPolling} from "./usePhotoPolling"
+import { AI_SCOPED_REFRESH_LIMIT, mergeAiPhotoSubset } from "@/lib/aiProgressRefresh";
 import LivePanel from "./LivePanel";
 import BlinkPanel from "./BlinkPanel";
 import AiRetouchPanel from "./AiRetouchPanel";
@@ -210,6 +212,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [deleting, setDeleting] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
+  const bulkDownloadAbort = useRef<AbortController|null>(null);
+  useEffect(() => () => bulkDownloadAbort.current?.abort(), [projectId]);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [downloadChoiceOpen, setDownloadChoiceOpen] = useState(false);
   const [batchMoreOpen, setBatchMoreOpen] = useState(false);
@@ -526,17 +530,27 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     return () => media.removeEventListener("change", sync);
   }, []);
 
-  const refreshPhotos = useCallback(async () => {
+  const refreshPhotos = useCallback(async (ids?: string[], signal?: AbortSignal) => {
+    const scoped = Array.isArray(ids);
+    const requested = scoped ? [...new Set(ids)].slice(0, AI_SCOPED_REFRESH_LIMIT) : [];
+    if (scoped && !requested.length) return;
     try {
-      const res = await fetch(`/api/projects/${projectId}`);
-      if (!res.ok) return;
+      const query = new URLSearchParams();
+      for (const id of requested) query.append("photo", id);
+      const res = await fetch(`/api/projects/${projectId}${scoped ? "?" + query : ""}`, { signal });
+      if (!res.ok) throw new Error("Unable to refresh photos");
       const body = await res.json();
-      if (body.success && Array.isArray(body.data?.photos)) {
+      if (!body.success || !Array.isArray(body.data?.photos)) throw new Error("Unable to refresh photos");
+      if (signal?.aborted) return;
+      if (scoped) {
+        setPhotos(current => mergeAiPhotoSubset(current, requested, body.data.photos as Photo[]));
+      } else {
         setPhotos(body.data.photos as Photo[]);
         if(body.data.project)setProject(body.data.project);
       }
-    } catch {
-      // ignore
+    } catch (error) {
+      // A scoped AI refresh can be retried on the next bounded queue poll.
+      if (scoped) throw error;
     }
   }, [projectId]);
 
@@ -931,49 +945,19 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   };
 
   const handleBatchDownload = async (variant: 'preview' | 'full' | 'original') => {
-    if (selectedPhotoIds.size === 0) return;
+    if (selectedPhotoIds.size === 0 || bulkDownloadAbort.current) return;
+    const controller = new AbortController();
+    bulkDownloadAbort.current = controller;
     setDownloadingBatch(true);
     try {
-      const res = await fetch('/api/photos/download-zip', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          photoIds: Array.from(selectedPhotoIds),
-          variant,
-        }),
-      });
-
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        toast({ variant: "error", title: body?.error || tr("Download failed") });
-        return;
-      }
-
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `photos-${variant}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.URL.revokeObjectURL(url);
-
-      const skippedCount = Number(res.headers.get('X-Zip-Skipped-Count') || '0');
-      if (skippedCount > 0) {
-        toast({
-          variant: "info",
-          title: `${skippedCount} ${tr("file(s) skipped during download")}`,
-        });
-      } else {
-        toast({ variant: "success", title: tr("Download started") });
-      }
-
+      const result = await downloadPhotoZip({photoIds:Array.from(selectedPhotoIds),variant},controller.signal);
+      toast({variant:"success",title:tr(result==='saved'?"Download completed":"Download started")});
       setDownloadChoiceOpen(false);
-    } catch (err) {
-      console.error('Batch download failed:', err);
-      toast({ variant: "error", title: tr("Download failed") });
+    } catch (error) {
+      if(!controller.signal.aborted && !(error instanceof DOMException && error.name==='AbortError'))
+        toast({variant:"error",title:error instanceof Error?error.message:tr("Download failed")});
     } finally {
+      if(bulkDownloadAbort.current===controller)bulkDownloadAbort.current=null;
       setDownloadingBatch(false);
     }
   };
@@ -2876,7 +2860,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               <Button type="button" onClick={() => void handleBatchDownload('preview')} disabled={downloadingBatch}>{tr("Download HD")}</Button>
               <Button type="button" variant="outline" onClick={() => void handleBatchDownload('full')} disabled={downloadingBatch}>{tr("Download full size")}</Button>
               <Button type="button" variant="outline" onClick={() => void handleBatchDownload('original')} disabled={downloadingBatch}>{tr("Download camera original")}</Button>
-              <Button type="button" variant="ghost" onClick={() => setDownloadChoiceOpen(false)} disabled={downloadingBatch}>{tr("Cancel")}</Button>
+              <Button type="button" variant="ghost" onClick={() => {if(downloadingBatch)bulkDownloadAbort.current?.abort();else setDownloadChoiceOpen(false)}}>{tr("Cancel")}</Button>
             </div>
           </div>
         </div>

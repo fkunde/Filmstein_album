@@ -1,0 +1,87 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import sharp from 'sharp'
+import { WatermarkOverlayCache } from '../src/lib/watermarkOverlayCache.ts'
+import { buildWatermarkedClientPreviewStream } from '../src/lib/clientPreviewAsset.ts'
+
+const v1={projectId:'project',revision:'generation1|signature1|sha256a'}
+const v2={projectId:'project',revision:'generation2|signature2|sha256b'}
+
+test('width, opacity, project, generation/signature and digest isolate exact prepared overlays',async()=>{
+ const cache=new WatermarkOverlayCache(10,100)
+ let builds=0
+ const prepare=async()=>Buffer.from([++builds])
+ const get=(identity=v1,width=100,opacity=1)=>cache.getOrPrepare(identity,width,opacity,prepare)
+ assert.deepEqual(await get(),await get())
+ await get(v1,80);await get(v1,100,0.5)
+ await get({projectId:'other',revision:v1.revision})
+ assert.equal(builds,4)
+ assert.deepEqual(cache.stats(),{entries:4,bytes:4,pending:0})
+ const fresh=await get(v2)
+ assert.equal(builds,5)
+ assert.deepEqual(await get(v2),fresh)
+ // Old generation released immediately; unrelated project retained.
+ assert.deepEqual(cache.stats(),{entries:2,bytes:2,pending:0})
+ await get({projectId:'project',revision:'generation2|signature2|sha256NEW'})
+ assert.equal(builds,6)
+ assert.deepEqual(cache.stats(),{entries:2,bytes:2,pending:0})
+})
+
+test('byte and entry bounds, oversized/failed overlays, TTL and concurrent dedup',async()=>{
+ const cache=new WatermarkOverlayCache(2,8,2_000)
+ let builds=0
+ const make=()=>{builds++;return Promise.resolve(Buffer.alloc(4))}
+ const results=await Promise.all(Array.from({length:6},()=>cache.getOrPrepare(v1,100,1,make)))
+ assert.equal(builds,1);assert.ok(results.every(b=>b===results[0]))
+ await cache.getOrPrepare(v1,101,1,make)
+ await cache.getOrPrepare(v1,102,1,make)
+ assert.deepEqual(cache.stats(),{entries:2,bytes:8,pending:0})
+ await cache.getOrPrepare(v1,100,1,make)
+ assert.equal(builds,4)
+ await cache.getOrPrepare(v1,200,1,async()=>Buffer.alloc(10))
+ assert.deepEqual(cache.stats(),{entries:2,bytes:8,pending:0})
+ await assert.rejects(cache.getOrPrepare(v1,201,1,async()=>{throw Error('invalid logo')}),/invalid logo/)
+ assert.equal(cache.stats().pending,0)
+ await cache.getOrPrepare(v1,201,1,make)
+ assert.equal(cache.stats().bytes,8)
+ const instant=new WatermarkOverlayCache(2,8,0)
+ await instant.getOrPrepare(v1,100,1,make)
+ assert.equal(instant.stats().entries,0)
+})
+
+test('older generation finishing late cannot reinsert obsolete prepared pixels',async()=>{
+ const cache=new WatermarkOverlayCache(4,32)
+ let finish!:(buf:Buffer)=>void
+ const old=cache.getOrPrepare(v1,100,1,()=>new Promise(resolve=>{finish=resolve}))
+ await Promise.resolve()
+ const latest=await cache.getOrPrepare(v2,100,1,async()=>Buffer.from('new'))
+ finish(Buffer.from('old'));assert.equal((await old).toString(),'old')
+ assert.deepEqual(cache.stats(),{entries:1,bytes:3,pending:0})
+ assert.equal(await cache.getOrPrepare(v2,100,1,async()=>{throw Error('must cache')}),latest)
+})
+
+test('cached JPEG output is byte-identical to legacy rendering across RGB/alpha/SVG logos and per-photo position',async()=>{
+ const opaque=await sharp({create:{width:720,height:200,channels:3,background:{r:230,g:60,b:30}}}).png().toBuffer()
+ const transparent=await sharp({create:{width:720,height:200,channels:4,background:{r:70,g:30,b:230,alpha:0.6}}}).png().toBuffer()
+ const svg=Buffer.from('<svg width="720" height="200" xmlns="http://www.w3.org/2000/svg"><rect x="20" y="0" width="600" height="200" fill="#33cc88" fill-opacity="0.7"/></svg>')
+ const sources=await Promise.all([[720,480],[480,720]].map(async([width,height])=>({
+   width,height,buffer:await sharp({create:{width,height,channels:3,background:{r:70,g:100,b:130}}}).jpeg().toBuffer()
+ })))
+ const cache=new WatermarkOverlayCache()
+ for(const [index,logoBuffer] of [opaque,transparent,svg].entries()){
+   const identity={projectId:'fixture',revision:'generation-'+index}
+   const meta=await sharp(logoBuffer).metadata()
+   for(const [x,source] of sources.entries()){
+     const watermark={enabled:true,scale:1.3,opacity:0.45,position:x?'top-left':'bottom-right'}
+     const original=await (await buildWatermarkedClientPreviewStream({sourceBuffer:source.buffer,logoBuffer,watermark})).toBuffer()
+     const cached=await (await buildWatermarkedClientPreviewStream({sourceBuffer:source.buffer,logoBuffer,watermark,
+       sourceDimensions:{width:source.width,height:source.height},logoAspectRatio:meta.width!/meta.height!,
+       overlayReuse:{cache,identity}})).toBuffer()
+     assert.deepEqual(cached,original)
+     // Ensure a watermark actually exists; never substitute unwatermarked source.
+     const unmarked=await sharp(source.buffer).rotate().jpeg({quality:84,mozjpeg:true}).toBuffer()
+     assert.notDeepEqual(cached,unmarked)
+   }
+   assert.equal(cache.stats().entries,1,'same short edge and opacity reuse same prepared overlay')
+ }
+})

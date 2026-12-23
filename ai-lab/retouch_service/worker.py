@@ -16,6 +16,10 @@ Or run without flags for interactive Terminal prompt (with optional save to ~/.s
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from datetime import datetime
+from threading import Condition
 import hashlib
 import io
 from binascii import b2a_base64
@@ -24,6 +28,9 @@ import json
 import os
 import platform
 import socket
+import signal
+import subprocess
+import re
 import sys
 import time
 import tempfile
@@ -38,6 +45,123 @@ from .pipeline import RetouchEngineAdapter, RetouchRequestOptions, decode_bytes_
 from .r2_url_policy import require_signed_r2_url
 
 DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
+
+MAX_RETOUCH_BATCH = 12
+MAX_RETOUCH_CONCURRENCY = 6
+LEGACY_RETOUCH_BATCH = 3
+
+class LeaseDeadlineError(RuntimeError):
+    """Stop running new I/O when the server lease can no longer be completed."""
+
+
+def lease_deadline(job: dict[str, Any]) -> float | None:
+    raw = job.get("leaseExpiresAt")
+    if raw is None:
+        return None  # legacy backend; no advertised lease deadline
+    if not isinstance(raw, str):
+        raise ValueError("Invalid lease deadline")
+    expires = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if expires.tzinfo is None:
+        raise ValueError("Lease deadline must include timezone")
+    return time.monotonic() + (expires.timestamp() - time.time())
+
+
+def lease_timeout(deadline: float | None, cap: float, reserve: float = 25.0) -> float:
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic() - reserve
+    if remaining <= 1:
+        raise LeaseDeadlineError("Lease budget exhausted")
+    return min(cap, remaining)
+
+
+def negotiated_retouch_batch(body: dict[str, Any], requested: int) -> int:
+    caps = body.get("capabilities")
+    max_size = caps.get("retouchBatchSizeMax") if isinstance(caps, dict) else None
+    if type(max_size) is not int or not 1 <= max_size <= MAX_RETOUCH_BATCH:
+        return LEGACY_RETOUCH_BATCH
+    return max(1, min(requested, max_size))
+
+
+def read_throughput_settings(path: Path | None, defaults: tuple[int, int]) -> tuple[int, int]:
+    """Only numeric settings; every claim reads a new atomic snapshot."""
+    if path is None:
+        return defaults
+    try:
+        with path.open("rb") as f:
+            raw = f.read(4097)
+        if len(raw) > 4096:
+            return defaults
+        body = json.loads(raw)
+        if not isinstance(body, dict) or set(body) != {"retouchBatchSize", "retouchConcurrency"}:
+            return defaults
+        batch, jobs = body["retouchBatchSize"], body["retouchConcurrency"]
+        if type(batch) is int and type(jobs) is int and 1 <= batch <= MAX_RETOUCH_BATCH and 1 <= jobs <= MAX_RETOUCH_CONCURRENCY:
+            return batch, jobs
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
+def mac_free_bytes() -> int | None:
+    """Use free + speculative pages only; inactive may be expensive to reclaim."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=1.0, check=True).stdout
+        size = int(re.search(r"page size of (\d+) bytes", output).group(1))
+        pages = sum(int(re.search(rf"^Pages {name}:\s*(\d+)\.", output, re.M).group(1)) for name in ("free", "speculative"))
+        return size * pages
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def effective_retouch_concurrency(requested: int) -> int:
+    # Reserve ~8 GiB installed RAM per slot; free-page guard is intentionally
+    # conservative for full-size originals and competing creative apps.
+    requested = max(1, min(int(requested), MAX_RETOUCH_CONCURRENCY))
+    try:
+        physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        if physical > 0:
+            requested = min(requested, max(1, physical // (8 * 1024**3)))
+    except (ValueError, OSError):
+        # If capacity cannot be measured, retain at most 2 requested slots.
+        requested = min(requested, 2)
+    free = mac_free_bytes()
+    if free is None:
+        requested = min(requested, 4)
+    else:
+        gib = free / 1024**3
+        max_free_slots = 1 if gib < 2 else 2 if gib < 4 else 4 if gib < 10 else 6
+        requested = min(requested, max_free_slots)
+    return int(requested)
+
+
+class OrderedSync:
+    """Ordered album scene-sync gate; failed early items cannot deadlock it."""
+    def __init__(self) -> None:
+        self.condition = Condition()
+        self.next = 0
+        self.finished: set[int] = set()
+
+    def finish(self, index: int) -> None:
+        with self.condition:
+            if index >= self.next:
+                self.finished.add(index)
+            while self.next in self.finished:
+                self.finished.remove(self.next)
+                self.next += 1
+            self.condition.notify_all()
+
+    @contextmanager
+    def turn(self, index: int):
+        with self.condition:
+            self.condition.wait_for(lambda: index == self.next)
+            try:
+                yield
+            finally:
+                self.finish(index)
+
 
 
 def _ts() -> str:
@@ -174,10 +298,10 @@ def _download_photo_bytes(
 
 
 
-def _send_metadata(url: str, key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+def _send_metadata(url: str, key: str, body: dict[str, Any], deadline: float | None = None, reserve: float = 5.0) -> tuple[int, dict[str, Any]]:
     for attempt in range(3):
         try:
-            code, response = _http_json(url, key, body, timeout=40)
+            code, response = _http_json(url, key, body, timeout=lease_timeout(deadline, 40, reserve))
             if code < 500 or attempt == 2:
                 return code, response
         except (OSError, TimeoutError):
@@ -187,8 +311,9 @@ def _send_metadata(url: str, key: str, body: dict[str, Any]) -> tuple[int, dict[
     raise RuntimeError("Request failed")
 
 
-def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[str, Any], jpeg: bytes) -> None:
+def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[str, Any], jpeg: bytes, deadline: float | None = None) -> None:
     from PIL import Image, ImageOps
+    lease_timeout(deadline, 40)
     files, bodies = {}, {}
     with Image.open(io.BytesIO(jpeg)) as image:
         if image.format != 'JPEG' or image.width * image.height > 48_000_000 or image.mode != 'RGB':
@@ -213,15 +338,16 @@ def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[st
         oriented.close()
     for branch, data in bodies.items():
         files[branch].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-    code, response = _send_metadata(server + "/api/retouch-worker/prepare", key, {
-        "leaseId": lease, "photoId": item["photoId"], "workerName": worker,
-        "engineVersion": ENGINE_VERSION, "files": files})
+    body = {"leaseId": lease, "photoId": item["photoId"], "workerName": worker,
+            "engineVersion": ENGINE_VERSION, "files": files}
+    budget = {"deadline": deadline, "reserve": 25.0} if deadline is not None else {}
+    code, response = _send_metadata(server + "/api/retouch-worker/prepare", key, body, **budget)
     if code != 200 or not response.get("success") or set(response["uploads"]) != set(files):
         raise RuntimeError("Upload capability denied")
     for branch, data in bodies.items():
         for attempt in range(3):
             try:
-                _upload_staged_jpeg(response["uploads"][branch], data)
+                _upload_staged_jpeg(response["uploads"][branch], data, **({"timeout": lease_timeout(deadline, 60)} if deadline is not None else {}))
                 break
             except urllib.error.HTTPError as error:
                 # A lost successful PUT may replay as precondition failed.
@@ -246,6 +372,78 @@ def completion_metadata(result: dict[str, Any], worker: str) -> dict[str, Any]:
     return {**result, "workerName": worker, "engineVersion": ENGINE_VERSION, "cullDecisions": compact}
 
 
+class PartialResultReporter:
+    """Serialize compact result commits; send after 2 seconds or 4 outcomes.
+
+    Never downgrade to all-at-once after a possibly successful partial write.
+    A lost acknowledgement must be safely retried using the identical body.
+    """
+    def __init__(self, job, server, key, worker):
+        self.job, self.server, self.key, self.worker = job, server, key, worker
+        self.deadline = lease_deadline(job)
+        self.pending = []
+        self.first_at = None
+        self.failed = False
+        self.committed = 0
+
+    def add(self, pid, result):
+        if self.failed:
+            return
+        self.pending.append((pid, result))
+        if self.first_at is None:
+            self.first_at = time.monotonic()
+        self.flush_if_due()
+
+    def timeout(self):
+        if self.first_at is None or self.failed:
+            return None
+        return max(0.0, 2.0 - (time.monotonic() - self.first_at))
+
+    def flush_if_due(self, force=False):
+        if self.failed or not self.pending:
+            return
+        if not force and len(self.pending) < 4 and self.timeout() > 0:
+            return
+        chunk = self.pending[:]
+        payload = completion_metadata({
+            "leaseId": self.job["leaseId"], "retouchedPhotos": [r for _,r in chunk if r is not None],
+            "failedPhotoIds": sorted(pid for pid,r in chunk if r is None),
+            "cullDecisions": [], "deferredPhotoIds": [], "partial": True,
+        }, self.worker)
+        try:
+            code, response = _send_metadata(f"{self.server}/api/retouch-worker/complete", self.key,
+                                            payload, deadline=self.deadline)
+            if code != 200 or not response.get("success"):
+                raise RuntimeError(f"HTTP {code}")
+        except Exception as exc:
+            self.failed = True
+            print(f"[{_ts()}] ⚠️ 增量结果提交失败 ({type(exc).__name__})，不再继续领取；剩余由租约恢复。", flush=True)
+            return
+        self.pending.clear()
+        self.first_at = None
+        self.committed += len(chunk)
+        print(f"[{_ts()}] ✅ 增量入库 {len(chunk)} 张（本批累计 {self.committed} 张）", flush=True)
+
+
+def supports_partial_retouch(response):
+    caps = response.get("capabilities")
+    return isinstance(caps, dict) and caps.get("partialRetouchComplete") is True
+
+
+def pure_retouch_job(job):
+    # Actions alone are not sufficient: an already-screened combined run can
+    # contain only retouch actions even though the durable stream is cull-bound.
+    return bool(job.get("partialRetouchComplete") is True and job.get("retouch") and
+                not job.get("cull") and job.get("items") and
+                all(item.get("action") == "retouch" for item in job["items"]))
+
+
+def prefetch_headroom(response, requested, remaining):
+    limit = negotiated_retouch_batch(response, requested)
+    headroom = max(0, limit - remaining)
+    return headroom if headroom >= max(2, limit // 2) else 0
+
+
 def process_claimed_job(
     job: dict[str, Any],
     server_url: str,
@@ -253,6 +451,9 @@ def process_claimed_job(
     adapter: RetouchEngineAdapter,
     get_landmarker: Any,
     worker_name: str = "Mac Worker",
+    retouch_concurrency: int = 1,
+    reporter: PartialResultReporter | None = None,
+    prefetch=None,
 ) -> dict[str, Any]:
     """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
     lease_id = str(job["leaseId"])
@@ -261,6 +462,7 @@ def process_claimed_job(
     items = list(job.get("items") or [])
     do_cull = bool(job.get("cull"))
     do_retouch = bool(job.get("retouch"))
+    deadline = lease_deadline(job)
 
     print(
         f"[{_ts()}] 领到批次 {lease_id[:8]} | 项目 {str(job.get('projectId', ''))[:8]} | "
@@ -283,7 +485,9 @@ def process_claimed_job(
             download_url=str(item["downloadUrl"]),
             requires_worker_auth=bool(item.get("requiresWorkerAuth")),
             worker_key=worker_key,
+            **({"timeout": lease_timeout(deadline, 90)} if deadline is not None else {}),
         )
+        lease_timeout(deadline, 90)
 
         if item.get("sourceSha256") and hashlib.sha256(received).hexdigest() != item["sourceSha256"]:
             raise ValueError("Source checksum mismatch")
@@ -352,10 +556,21 @@ def process_claimed_job(
 
     retouched_photos: list[dict[str, Any]] = []
     if do_retouch and retouch_targets:
-        for idx, it in enumerate(retouch_targets, start=1):
+        # Never change ordering or memory bounds for cull/burst and mixed jobs.
+        parallelism = 1 if do_cull or cull_items else min(
+            effective_retouch_concurrency(retouch_concurrency), len(retouch_targets))
+        gate = OrderedSync() if parallelism > 1 else None
+        print(f"  本批精修并发 {parallelism} · {len(retouch_targets)} 张", flush=True)
+
+        def retouch_one(entry: tuple[int, dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
+            index, it = entry
             pid = str(it["photoId"])
             fname = str(it.get("fileName") or pid)
+            raw = res = None
             try:
+                # The advertised deadline is authoritative. Leave time to send
+                # all per-item completion metadata instead of starting stale work.
+                lease_timeout(deadline, 90)
                 opts = RetouchRequestOptions(
                     max_edge=0,
                     jpeg_quality=95,
@@ -367,32 +582,86 @@ def process_claimed_job(
                     session_id=session_id,
                     timestamp=float(it["timestamp"]) if it.get("timestamp") is not None else None,
                 )
-                # Winners are re-fetched rather than retaining every original in RAM.
                 raw = download(it)
-                res = adapter.process_bytes(raw, opts)
-                del raw
+                # Independent original decode/analyze/render/upload; shared
+                # scene color cache sync remains in exact claim order.
+                if gate is None:
+                    res = adapter.process_bytes(raw, opts)
+                else:
+                    res = adapter.process_bytes(raw, opts, sync_turn=gate.turn(index))
+                raw = None
+                lease_timeout(deadline, 90)
                 route = (res.params.get("scene_route") or {}).get("route", "default")
                 print(
-                    f"  [修图 {idx}/{len(retouch_targets)}] {fname} -> route={route}, "
+                    f"  [修图 {index + 1}/{len(retouch_targets)}] {fname} -> route={route}, "
                     f"{res.timing_ms['total']:.0f} ms, {len(res.jpeg_bytes) / 1024:.0f} KB, "
                     f"QC={'OK' if res.qc.get('passed') else 'WARN'}",
                     flush=True,
                 )
-                _publish_jpegs(server_url, worker_key, worker_name, lease_id, it, res.jpeg_bytes)
+                _publish_jpegs(server_url, worker_key, worker_name, lease_id, it, res.jpeg_bytes,
+                               **({"deadline": deadline} if deadline is not None else {}))
                 crop = res.params.get("crop") or {}
-                retouched_photos.append({
+                return pid, {
                     "photoId": pid, "qc_passed": bool(res.qc.get("passed")),
                     "timing_ms": float(res.timing_ms["total"]), "route": str(route)[:128],
                     "is_group_photo": bool((res.params.get("scene_route") or {}).get("is_group_photo")),
                     "crop_applied": bool(crop.get("applied")), "crop_deg": float(crop.get("rotate_deg") or 0),
                     "moire_applied": bool((res.screen_moire_meta or {}).get("applied")),
-                })
+                }
             except Exception as exc:
                 print(f"  [修图失败] {fname}: {type(exc).__name__}", flush=True)
-                failed_ids.append(pid)
+                return pid, None
             finally:
-                raw = None
-                res = None
+                if gate is not None:
+                    gate.finish(index)
+                raw = res = None
+
+        def collect(results: Any) -> None:
+            for pid, result in results:
+                if result is None:
+                    failed_ids.append(pid)
+                else:
+                    retouched_photos.append(result)
+
+        if reporter is not None:
+            # Advance independent local slots; report network-complete outcomes
+            # without waiting for an earlier slow image. The SceneSync gate still
+            # observes claim order. Do not retain decoded pixels in the reporter.
+            outcomes = {}
+            in_flight = {}
+            next_index = 0
+            prefetched = False
+            with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="snapflare-retouch") as pool:
+                while in_flight or next_index < len(retouch_targets):
+                    if reporter.failed:
+                        # Complete current active I/O gracefully, but do not
+                        # initiate any more work on a broken lease connection.
+                        if not in_flight:
+                            break
+                    else:
+                        while len(in_flight) < parallelism and next_index < len(retouch_targets):
+                            future = pool.submit(retouch_one, (next_index, retouch_targets[next_index]))
+                            in_flight[future] = next_index
+                            next_index += 1
+                    if not in_flight:
+                        break
+                    if prefetch and not prefetched and not reporter.failed and len(retouch_targets)-len(outcomes) <= parallelism:
+                        prefetched = bool(prefetch())
+                    finished, _ = wait(in_flight, timeout=reporter.timeout(), return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        index = in_flight.pop(future)
+                        outcome = future.result()
+                        outcomes[index] = outcome
+                        reporter.add(*outcome)
+                    reporter.flush_if_due()
+            reporter.flush_if_due(force=True)
+            collect(outcomes[index] for index in sorted(outcomes))
+        elif parallelism == 1:
+            collect(map(retouch_one, enumerate(retouch_targets)))
+        else:
+            # Legacy backend requires complete outcomes for every lease item.
+            with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="snapflare-retouch") as pool:
+                collect(pool.map(retouch_one, enumerate(retouch_targets)))
 
     return {
         "leaseId": lease_id,
@@ -453,6 +722,12 @@ def main() -> None:
     parser.add_argument("--no-saved", action="store_true", help="Ignore saved credentials and prompt")
     parser.add_argument("--no-save", action="store_true", help="Do not prompt to save credentials")
     parser.add_argument("--once", action="store_true", help="Claim and process at most one batch, then exit")
+    parser.add_argument("--retouch-batch-size", type=int, choices=range(1, MAX_RETOUCH_BATCH + 1), default=3,
+                        metavar="1..12", help="Requested server retouch claim size when supported")
+    parser.add_argument("--retouch-concurrency", type=int, choices=range(1, MAX_RETOUCH_CONCURRENCY + 1), default=4,
+                        metavar="1..6", help="Maximum concurrent pure-retouch items on this Mac")
+    parser.add_argument("--throughput-settings", type=Path, default=None,
+                        help="Optional local atomic JSON containing only batch size and concurrency (read each claim)")
     parser.add_argument("--yunet", type=Path, default=Path(os.environ.get("YUNET_PATH", str(default_yunet))))
     parser.add_argument(
         "--landmarker",
@@ -472,6 +747,10 @@ def main() -> None:
     print(f" Snapflare Mac 本地修图引擎 ({ENGINE_VERSION}) — 主动拉取模式", flush=True)
     print(f" 云相册地址: {server_url}", flush=True)
     print(f" 本机标识:   {args.name}", flush=True)
+    throughput_defaults = (args.retouch_batch_size, args.retouch_concurrency)
+    requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
+    concurrency = effective_retouch_concurrency(requested_parallel)
+    print(f" 每批请求: {requested_batch} 张 · 本机精修并发上限: {concurrency} · 筛选始终串行", flush=True)
     print(" 模式:       仅出站 HTTPS（无需公网 IP / 无需内网穿透）", flush=True)
     print("============================================================", flush=True)
 
@@ -495,17 +774,60 @@ def main() -> None:
     complete_url = f"{server_url}/api/retouch-worker/complete"
     connected_announced = False
     consecutive_errors = 0
+    stop_requested = False
+    capability_response: dict[str, Any] = {}
+    capability_rejected = False
+    last_claim_size = LEGACY_RETOUCH_BATCH
+    last_concurrency = 1
+    original_cv_threads: int | None = None
+    prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snapflare-claim")
+    prefetched_future = None
 
+    def claim(size):
+        body = {"workerName": args.name, "engineVersion": ENGINE_VERSION}
+        if size != LEGACY_RETOUCH_BATCH:
+            body["retouchBatchSize"] = size
+        return _http_json(claim_url, worker_key, body, timeout=30.0)
+
+    def request_graceful_stop(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    # AppKit launcher sends SIGTERM: complete an already claimed batch, then
+    # leave without pulling another lease. Ctrl+C retains its existing semantics.
+    previous_sigterm_handler = signal.signal(signal.SIGTERM, request_graceful_stop)
     try:
-        while True:
+        while not stop_requested or prefetched_future is not None:
+            requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
+            claim_size = LEGACY_RETOUCH_BATCH if capability_rejected else negotiated_retouch_batch(capability_response, requested_batch)
+            concurrency = effective_retouch_concurrency(requested_parallel)
+            if concurrency != last_concurrency:
+                # This is a safe batch boundary: no previous thread pool lives.
+                import cv2
+                if original_cv_threads is None:
+                    original_cv_threads = cv2.getNumThreads()
+                cv2.setNumThreads(max(1, (os.cpu_count() or 1) // concurrency) if concurrency > 1 else original_cv_threads)
+                last_concurrency = concurrency
+                print(f"  下一批本机精修并发上限 {concurrency}", flush=True)
+            if claim_size != last_claim_size:
+                last_claim_size = claim_size
+                print(f"  服务端精修每批请求调整为 {claim_size} 张", flush=True)
             try:
-                code, res = _http_json(
-                    claim_url,
-                    worker_key,
-                    {"workerName": args.name, "engineVersion": ENGINE_VERSION},
-                    timeout=30.0,
-                )
+                if prefetched_future is not None:
+                    future, actual_size = prefetched_future
+                    prefetched_future = None
+                    code, res = future.result()
+                else:
+                    actual_size = claim_size
+                    code, res = claim(actual_size)
+                # New release advertised capability may disappear after server
+                # rollback. Revert to legacy only after explicit validation rejection.
+                if actual_size != LEGACY_RETOUCH_BATCH and code in (400, 422):
+                    capability_response = {}
+                    capability_rejected = True
+                    continue
             except Exception as exc:
+                connected_announced = False
                 consecutive_errors += 1
                 wait_s = min(15.0, 3.0 * consecutive_errors)
                 print(f"[{_ts()}] 连接云端失败（{type(exc).__name__}），{wait_s:.0f}s 后自动重连...", flush=True)
@@ -521,16 +843,18 @@ def main() -> None:
                 sys.exit(1)
 
             if code != 200 or not res.get("success"):
+                connected_announced = False
                 consecutive_errors += 1
                 wait_s = min(15.0, 3.0 * consecutive_errors)
                 print(
-                    f"[{_ts()}] 云端返回异常 HTTP {code}: {res.get('error', res)}，{wait_s:.0f}s 后重试...",
+                    f"[{_ts()}] 云端返回异常 HTTP {code}，{wait_s:.0f}s 后重试...",
                     flush=True,
                 )
                 time.sleep(wait_s)
                 continue
 
             consecutive_errors = 0
+            capability_response = res
             if not connected_announced:
                 connected_announced = True
                 print(f"[{_ts()}] ✅ 已成功连上云相册！等待待修照片（按 Ctrl+C 安全退出）...", flush=True)
@@ -545,17 +869,44 @@ def main() -> None:
                 continue
 
             t_batch = time.perf_counter()
+            reporter = (PartialResultReporter(job, server_url, worker_key, args.name.strip())
+                        if supports_partial_retouch(res) and pure_retouch_job(job) else None)
+            def prefetch_next():
+                nonlocal prefetched_future
+                if args.once or stop_requested or reporter is None or prefetched_future is not None:
+                    return
+                next_requested, _ = read_throughput_settings(args.throughput_settings, throughput_defaults)
+                remaining = len(job["items"]) - reporter.committed
+                headroom = prefetch_headroom(res, next_requested, remaining)
+                # The durable server also enforces its own outstanding cap.
+                # Avoid one-photo chatter; let a nearly full batch drain.
+                if headroom:
+                    prefetched_future = (prefetch_pool.submit(claim, headroom), headroom)
+                    print(f"  剩余 {remaining} 张，后台预取下一批最多 {headroom} 张", flush=True)
+                    return True
+                return False
+
             completion = process_claimed_job(
                 job=job,
                 server_url=server_url,
                 worker_key=worker_key,
                 adapter=adapter,
                 get_landmarker=get_landmarker, worker_name=args.name.strip(),
+                retouch_concurrency=concurrency, reporter=reporter, prefetch=prefetch_next,
             )
+            if reporter is not None:
+                if reporter.failed:
+                    break
+                print(f"[{_ts()}] ✅ 批次完成 ({time.perf_counter()-t_batch:.1f}s) | 增量结果入库 {reporter.committed} 张", flush=True)
+                if args.once or (stop_requested and prefetched_future is None):
+                    break
+                continue
             completion = completion_metadata(completion, args.name.strip())
 
             try:
-                c_code, c_res = _send_metadata(complete_url, worker_key, completion)
+                deadline = lease_deadline(job)
+                c_code, c_res = _send_metadata(complete_url, worker_key, completion,
+                                                **({"deadline": deadline} if deadline is not None else {}))
                 dt_s = time.perf_counter() - t_batch
                 if c_code == 200 and c_res.get("success"):
                     print(
@@ -570,16 +921,20 @@ def main() -> None:
                         )
                 else:
                     print(
-                        f"[{_ts()}] ⚠️ 回传结果异常 HTTP {c_code}: {c_res}",
+                        f"[{_ts()}] ⚠️ 回传结果异常 HTTP {c_code}",
                         flush=True,
                     )
             except Exception as exc:
                 print(f"[{_ts()}] ⚠️ 回传云端失败（任务会在租约到期后自动重试）: {type(exc).__name__}", flush=True)
 
-            if args.once:
+            if args.once or stop_requested:
                 break
             time.sleep(0.3)
     except KeyboardInterrupt:
+        pass
+    finally:
+        prefetch_pool.shutdown(wait=True, cancel_futures=True)
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
         print(f"\n[{_ts()}] 已安全停止 Mac 修图引擎。", flush=True)
 
 

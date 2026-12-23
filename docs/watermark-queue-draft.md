@@ -41,3 +41,9 @@ Rollback scripts fail closed while jobs, active work or publication metadata
 exist. Stop an isolated worker and explicitly reconcile its objects first;
 never erase production data to force rollback. The synthetic test does not
 establish real R2 interoperability, web permission parity or deployment safety.
+
+### Headline progress origin (`20261223160000_watermark_progress_origin.sql`)
+
+The existing generation identifies album watermark settings, not why a photo's source changed. A committed AI edit inserts an explicitly marked `display` file (`processing_meta.derived_from = 'ai_retouch'`), which requeues that photo in the same generation. The migration records `jobs.progress_origin` (`album` by default, `ai_retouch` only when an AI-derived display supersedes a completed album job or another AI-origin job). A still-unfinished album job remains album work if AI replaces its source; a new generation (user saves watermark settings/logo), a new upload or a non-AI source update is visible album work. Worker leases, retry logic, R2 publishing and cleanup are unchanged. Existing rows keep the safe `album` default: historical source metadata alone cannot identify origin without risking hiding a real album job.
+
+`progress(project_id)` performs the existing aggregate and also returns `album` (same count fields, generation, enabled) filtered by `progress_origin='album'` in the same scan. The inline album headline uses only `album`; an older backend without this field falls back to the original aggregate. Malformed projections fail closed. The separate AI queue retains its own display. Rollback restores the old function definitions and drops only the metadata field; queued processing is untouched. Apply SQL before publishing the web candidate, and record the usual migration check.

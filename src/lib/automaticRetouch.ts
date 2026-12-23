@@ -1,11 +1,12 @@
 import { join } from 'node:path'
-import { PhotoJobQueue, RETOUCH_BATCH_DEFAULT, type ManualOptions, type PhotoJob, type PhotoTarget } from './photoJobQueue'
+import { PhotoJobQueue, RETOUCH_BATCH_DEFAULT, RETOUCH_BATCH_MAX, type ManualOptions, type PhotoJob, type PhotoTarget } from './photoJobQueue'
 import { extractProjectAiRetouchConfig, nextUploadAction, uploadActions } from './aiRetouchConfig'
 import {aiDB, specification, signSource, publishResults} from './aiWorkerTransport'
 import {publishStrategy, webPublishPlan} from './publishStrategy'
 import {invalidateProjectReadCaches} from './projectReadCache'
 import { getFirstVersionFiles, type PhotoFileRow } from './photoVersions'
 import {
+  completeWorkerLeaseSubset,
   createWorkerLease,
   getLeasedPhotoKeys,
   recordWorkerHeartbeat,
@@ -172,6 +173,7 @@ async function drainInbox(){
 export type ClaimedWorkerBatch = {
   leaseId: string
   leaseExpiresAt: string
+  partialRetouchComplete: boolean
   projectId: string
   runId: string | null
   sessionId: string
@@ -211,8 +213,14 @@ async function claimWorkerBatchLocked(
   recordWorkerHeartbeat(workerName, engineVersion)
   if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1') return null
 
+  // Durable state survives a web restart and is limited to this worker identity.
+  const active = await aiDB(async db => (await db.query('SELECT * FROM snapflare_ai.worker_active($1)',[worker])).rows)
+  const remainingSlots=RETOUCH_BATCH_MAX-active.length
+  if(active.some(row=>row.cull) || remainingSlots<=0) return null
+  const exclude=getLeasedPhotoKeys()
+  for(const row of active) exclude.add(`${row.project_id}:${row.pid}:${row.original_id}`)
   await ingest()
-  const batch = await queue.claimBatch(getLeasedPhotoKeys(), Date.now(), retouchBatchSize)
+  const batch = await queue.claimBatch(exclude, Date.now(), Math.min(retouchBatchSize,remainingSlots),active.length>0)
   if (!batch.length) return null
 
   const { projectId, runId } = batch[0]
@@ -328,7 +336,13 @@ async function claimWorkerBatchLocked(
   const leaseSeconds = Math.floor((lease.expiresAt - lease.claimedAt) / 1000)
   try {
     if(candidates.length)await aiDB(async db=>{
-      for(const {job,spec,item} of candidates){
+      // Recheck capacity while holding the database's per-worker transaction
+      // lock: concurrent/restarted processes cannot over-reserve the same worker.
+      const current=(await db.query('SELECT * FROM snapflare_ai.worker_active($1)',[worker])).rows
+      const isCull=batch[0].cull
+      if(current.some(row=>row.cull) || (isCull && current.length)) return
+      const slots=isCull ? 14 : Math.max(0, RETOUCH_BATCH_MAX-current.length)
+      for(const {job,spec,item} of candidates.slice(0,slots)){
         const {rows}=await db.query('SELECT snapflare_ai.reserve($1,$2,$3,$4) AS state, statement_timestamp() AS started_at',
           [lease.leaseId,worker,leaseSeconds,{...spec,moreFrames,timestamp:item.timestamp}])
         switch(rows[0].state){
@@ -363,6 +377,7 @@ async function claimWorkerBatchLocked(
   return {
     leaseId: lease.leaseId,
     leaseExpiresAt: new Date(leaseDeadline).toISOString(),
+    partialRetouchComplete: !batch[0].cull && retouch && items.every(i=>i.action==="retouch"),
     projectId,
     runId: runId ?? null,
     sessionId: `project-${projectId}`,
@@ -376,9 +391,11 @@ async function claimWorkerBatchLocked(
 }
 
 export async function completeWorkerBatch(body:Record<string,unknown>,worker:string){
-  const {lease,batch,done,result}=await publishResults(body,worker)
-  if(batch.length)invalidateProjectReadCaches(batch[0].projectId)
-  await queue.acknowledgeBatch(batch,{done})
-  releaseWorkerLease(lease)
+  const {lease,batch,done,remaining,result}=await publishResults(body,worker)
+  await withQueueControl(async()=>{
+    if(batch.length)invalidateProjectReadCaches(batch[0].projectId)
+    await queue.acknowledgeBatch(batch,{done})
+    completeWorkerLeaseSubset(lease,new Set(batch.map(j=>j.photoId)),remaining)
+  })
   return result
 }

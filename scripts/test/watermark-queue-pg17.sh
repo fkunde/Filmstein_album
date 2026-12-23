@@ -13,6 +13,7 @@ P=("$PG_BIN/psql" -XAt -v ON_ERROR_STOP=1)
 "${P[@]}" -f supabase/migrations/20261223050000_media_scratch_budget.sql >/dev/null
 "${P[@]}" -f supabase/migrations/20261223060000_watermark_queue.sql >/dev/null
 "${P[@]}" -f supabase/migrations/20261223070000_watermark_publish.sql >/dev/null
+"${P[@]}" -f supabase/migrations/20261223160000_watermark_progress_origin.sql >/dev/null
 "${P[@]}" -c "INSERT INTO snapflare_watermark.settings(bucket) VALUES ('fixture-bucket');" >/dev/null
 "${P[@]}" -c "INSERT INTO projects VALUES('00000000-0000-4000-8000-000000000001','{}','{}'); INSERT INTO photos(global_photo_id,project_id) SELECT 'p'||lpad(n::text,4,'0'),'00000000-0000-4000-8000-000000000001' FROM generate_series(1,500) n; INSERT INTO photo_files(photo_id,branch_type,version_no) SELECT 'p'||lpad(n::text,4,'0'),'display',1 FROM generate_series(1,495) n; UPDATE projects SET visual_settings=jsonb_build_object('watermark',jsonb_build_object('enabled',true)),project_assets=jsonb_build_object('watermark_logo',jsonb_build_object('url','https://fixture.invalid/logo'));" >/dev/null
 # Simulate a project predating queue installation; initialize without editing project settings.
@@ -115,3 +116,46 @@ check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_waterm
 [ "$check" = 'false:0' ] || { echo 'FAIL disable'; exit 1; }
 if "${P[@]}" -c 'SET ROLE snapflare_watermark_api; SELECT * FROM snapflare_watermark.jobs;' >"$D/denied.log" 2>&1; then echo 'FAIL api table access'; exit 1; fi
 echo 'PASS PG17 synthetic: 500-photo progress, source arrival, priority, singleton gate, generation change, disable and role isolation'
+
+# Explicit origin integration: real project trigger, upload/source display trigger,
+# worker claim/publication, AI-derived display metadata and generation replacement.
+origin_pid='00000000-0000-4000-8000-000000000003'
+"${P[@]}" -c "INSERT INTO projects VALUES('$origin_pid','{}','{}'); INSERT INTO photos(global_photo_id,project_id,metadata) VALUES('origin-completed','$origin_pid','{}'),('origin-inflight','$origin_pid','{}'),('origin-upload','$origin_pid','{\"pending_upload\":{\"status\":\"uploaded\"}}'),('origin-oldai','$origin_pid','{}'); INSERT INTO photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,file_size_bytes,mime_type,processing_meta) VALUES('origin-completed','display',1,'r2','fixture-bucket','fixture/origin-completed.jpg',100,'image/jpeg','{}'),('origin-inflight','display',1,'r2','fixture-bucket','fixture/origin-inflight.jpg',100,'image/jpeg','{}'),('origin-oldai','display',1,'r2','fixture-bucket','fixture/origin-oldai.jpg',100,'image/jpeg','{\"derived_from\":\"ai_retouch\"}'); UPDATE projects SET visual_settings='{\"watermark\":{\"enabled\":true}}',project_assets='{\"watermark_logo\":{\"url\":\"https://fixture.invalid/logo\"}}' WHERE id='$origin_pid';" >/dev/null
+album_counts(){ "${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (p->>'queued')||':'||(p->'album'->>'queued')||':'||(p->'album'->>'waiting')||':'||(p->'album'->>'completed') FROM snapflare_watermark.progress('$origin_pid') p;" | tail -1; }
+[ "$(album_counts)" = '3:3:1:0' ] || { echo 'FAIL fresh album scope'; exit 1; }
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('$origin_pid','origin-completed');" >/dev/null
+publish_origin(){ "${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); WITH c AS (SELECT * FROM snapflare_watermark.claim()) SELECT c.photo_id||':'||snapflare_watermark.complete(c.job_id,c.lease_token,'fixture-bucket',c.project_id::text||'/'||c.photo_id||'/client-preview/'||c.generation::text||'/'||c.source_file_id::text||'-'||c.job_id::text||'.jpg',100,20,20,repeat('a',64),'origin-signature') FROM c;" | tail -1; }
+[ "$(publish_origin)" = 'origin-completed:true' ] || { echo 'FAIL origin first publish'; exit 1; }
+[ "$(album_counts)" = '2:2:1:1' ] || { echo 'FAIL initial completed album'; exit 1; }
+# AI applied after finished album work: keep real queue job, exclude only headline.
+"${P[@]}" -c "INSERT INTO photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,file_size_bytes,mime_type,processing_meta) VALUES('origin-completed','display',2,'r2','fixture-bucket','fixture/origin-completed-ai.jpg',100,'image/jpeg','{\"derived_from\":\"ai_retouch\"}');" >/dev/null
+[ "$(album_counts)" = '3:2:1:0' ] || { echo 'FAIL AI requeue headline'; exit 1; }
+[ "$("${P[@]}" -c "SELECT progress_origin FROM snapflare_watermark.jobs WHERE photo_id='origin-completed' AND status='queued';")" = ai_retouch ] || { echo 'FAIL AI origin recorded'; exit 1; }
+# Concurrent AI change while album job unfinished does not erase real pending work.
+# Clear the other fixture priority before issuing the concurrent claim.
+"${P[@]}" -c "UPDATE snapflare_watermark.jobs SET priority=0 WHERE photo_id='origin-completed' AND status='queued';" >/dev/null
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('$origin_pid','origin-inflight');" >/dev/null
+inflight_claim=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT photo_id||'|'||job_id::text||'|'||lease_token::text||'|'||project_id::text||'/'||photo_id||'/client-preview/'||generation::text||'/'||source_file_id::text||'-'||job_id::text||'.jpg' FROM snapflare_watermark.claim();" | tail -1)
+IFS='|' read -r inflight_photo inflight_job inflight_lease inflight_key <<<"$inflight_claim"
+[ "$inflight_photo" = origin-inflight ] || { echo 'FAIL concurrent real worker claim'; exit 1; }
+[ "$("${P[@]}" -c "SELECT progress_origin||':'||status FROM snapflare_watermark.jobs WHERE id='$inflight_job';")" = 'album:processing' ] || { echo 'FAIL concurrent original scope'; exit 1; }
+"${P[@]}" -c "INSERT INTO photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,file_size_bytes,mime_type,processing_meta) VALUES('origin-inflight','display',2,'r2','fixture-bucket','fixture/origin-inflight-ai.jpg',100,'image/jpeg','{\"derived_from\":\"ai_retouch\"}'),('origin-upload','display',1,'r2','fixture-bucket','fixture/origin-upload.jpg',100,'image/jpeg','{}'); UPDATE photos SET metadata='{}' WHERE global_photo_id='origin-upload';" >/dev/null
+[ "$(album_counts)" = '4:3:0:0' ] || { echo 'FAIL unfinished album/normal upload scope'; exit 1; }
+[ "$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.complete('$inflight_job','$inflight_lease','fixture-bucket','$inflight_key',100,20,20,repeat('c',64),'stale-origin-signature');" | tail -1)" = f ] || { echo 'FAIL stale concurrent publication'; exit 1; }
+[ "$("${P[@]}" -c "SELECT progress_origin||':'||status FROM snapflare_watermark.jobs WHERE id='$inflight_job';")" = 'album:queued' ] || { echo 'FAIL concurrent replacement no longer visible'; exit 1; }
+# Clear fixture-only priority so the following independent hidden-job claim is deterministic.
+"${P[@]}" -c "UPDATE snapflare_watermark.jobs SET priority=0 WHERE id='$inflight_job';" >/dev/null
+
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('$origin_pid','origin-completed');" >/dev/null
+[ "$(publish_origin)" = 'origin-completed:true' ] || { echo 'FAIL hidden job actual publish'; exit 1; }
+[ "$(album_counts)" = '3:3:0:0' ] || { echo 'FAIL AI completed leaked into album ETA'; exit 1; }
+# Requeue AI again then user changes settings: new generation must count every
+# photo, including AI sources/currently queued incidental tasks.
+"${P[@]}" -c "INSERT INTO photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,file_size_bytes,mime_type,processing_meta) VALUES('origin-completed','display',3,'r2','fixture-bucket','fixture/origin-completed-ai3.jpg',100,'image/jpeg','{\"derived_from\":\"ai_retouch\"}'); UPDATE projects SET visual_settings='{\"watermark\":{\"enabled\":true,\"opacity\":0.6}}' WHERE id='$origin_pid';" >/dev/null
+[ "$(album_counts)" = '4:4:0:0' ] || { echo 'FAIL new settings generation scope'; exit 1; }
+# Rollback and reapply preserve all queued work and restore legacy API behavior.
+"${P[@]}" -f supabase/rollback/20261223160000_watermark_progress_origin.sql >/dev/null
+[ "$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (p->>'queued')||':'||(p ? 'album')::text FROM snapflare_watermark.progress('$origin_pid') p;" | tail -1)" = '4:false' ] || { echo 'FAIL rollback counts'; exit 1; }
+"${P[@]}" -f supabase/migrations/20261223160000_watermark_progress_origin.sql >/dev/null
+[ "$(album_counts)" = '4:4:0:0' ] || { echo 'FAIL reapply conservative counts'; exit 1; }
+echo 'PASS actual PostgreSQL watermark progress origin: source trigger, AI requeue, worker publication, concurrent album scope, generation, rollback'

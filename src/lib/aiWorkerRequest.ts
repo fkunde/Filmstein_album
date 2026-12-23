@@ -1,6 +1,6 @@
 import {completeWorkerBatch} from '@/lib/automaticRetouch'
 import {identity,prepareWorker} from '@/lib/aiWorkerTransport'
-import { extractWorkerKeyFromRequest, verifyWorkerKey } from '@/lib/retouchWorkerStore'
+import { extractWorkerKeyFromRequest, recordWorkerHeartbeat, verifyWorkerKey } from '@/lib/retouchWorkerStore'
 
 export async function workerRequest(req: Request, prepare:boolean) {
   const rawKey = extractWorkerKeyFromRequest(req)
@@ -30,6 +30,9 @@ export async function workerRequest(req: Request, prepare:boolean) {
     const body=JSON.parse(json)
     const worker=identity(rawKey,body.workerName,body.engineVersion)
     const result=prepare?{uploads:await prepareWorker(body,worker)}:await completeWorkerBatch(body,worker)
+    // A worker processing a long lease may not claim again for minutes;
+    // validated prepare/completion traffic is an actual heartbeat, no polling.
+    recordWorkerHeartbeat(body.workerName,body.engineVersion)
     return Response.json({success:true,...result},{headers:{'Cache-Control':'private, no-store'}})
   } catch {
     return Response.json({success:false,error:'Invalid or expired lease, asset or result'},{status:409})

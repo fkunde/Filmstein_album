@@ -9,6 +9,6 @@ export const streamR2ScratchObject:R2ScratchReader=async(bucket,key,signal)=>{
   const result=await r2.send(new GetObjectCommand({Bucket:bucket,Key:key}),{abortSignal:signal})
   const body=result.Body as AsyncIterable<Uint8Array>|undefined
   if(!body || typeof body[Symbol.asyncIterator]!=='function') throw new Error('R2 response is not streamable')
-  return {contentLength:result.ContentLength,body}
+  return {contentLength:result.ContentLength,body,etag:result.ETag}
 }
 export {withR2MediaScratch}

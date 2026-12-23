@@ -49,7 +49,8 @@ function writeRequestBody(req: http.ClientRequest, body: BodyInit | null | undef
 }
 
 type LegacyClaimScope = {directOverwrite?:boolean;projectId:string;checksum:string;photoId:string|null}
-const makeServerFetch = (scope?:LegacyClaimScope): typeof fetch => async (input, init = {}) => {
+type CanonicalIntakeScope = {canonicalIntake:true;projectId:string;sessionId:string;actorId:string}
+const makeServerFetch = (scope?:LegacyClaimScope|CanonicalIntakeScope): typeof fetch => async (input, init = {}) => {
   const request = input instanceof Request ? input : null
   const url = new URL(request?.url ?? String(input))
   const method = init.method ?? request?.method ?? 'GET'
@@ -58,14 +59,17 @@ const makeServerFetch = (scope?:LegacyClaimScope): typeof fetch => async (input,
     ...headersToRecord(init.headers),
   }
   const body = init.body ?? null
-  if (scope && (!internalSocket || method.toUpperCase() !== 'POST' || url.pathname !== '/rest/v1/upload_sessions')) throw new Error('Legacy claim scope refused')
+  if (scope && (!internalSocket || method.toUpperCase() !== 'POST' ||
+    url.pathname !== ('canonicalIntake' in scope ? '/rest/v1/rpc/snapflare_prepare_canonical_original' : '/rest/v1/upload_sessions')))
+    throw new Error('Scoped claim refused')
   if (internalSocket) {
     if (url.origin !== 'http://snapflare.internal' || !/^\/rest\/v1(?:\/|$)/.test(url.pathname)) throw new Error('Internal PostgREST origin refused')
     const secret = process.env.SNAPFLARE_POSTGREST_JWT_SECRET
     if (!secret || Buffer.byteLength(secret, 'utf8') < 32) throw new Error('Internal PostgREST secret missing or too short')
     delete headers.authorization
     delete headers.apikey
-    headers.authorization = `Bearer ${await new SignJWT({ role: 'anon', ...(scope ? {[scope.directOverwrite ? "sf_direct_overwrite" : "sf_legacy_claim"]:{project_id:scope.projectId,checksum:scope.checksum,photo_id:scope.photoId}} : {}) }).setProtectedHeader({ alg: 'HS256', typ: 'JWT' }).setIssuedAt().setExpirationTime('60s').sign(new TextEncoder().encode(secret))}`
+    headers.authorization = `Bearer ${await new SignJWT({ role: 'anon', ...(scope ? ('canonicalIntake' in scope ? {sf_canonical_intake:{project_id:scope.projectId,session_id:scope.sessionId,actor_id:scope.actorId}} :
+      {[scope.directOverwrite ? "sf_direct_overwrite" : "sf_legacy_claim"]:{project_id:scope.projectId,checksum:scope.checksum,photo_id:scope.photoId}}) : {}) }).setProtectedHeader({ alg: 'HS256', typ: 'JWT' }).setIssuedAt().setExpirationTime('60s').sign(new TextEncoder().encode(secret))}`
   }
   const transport = url.protocol === 'http:' ? http : https
 
@@ -111,6 +115,11 @@ const serverFetch = makeServerFetch()
 export function createScopedLegacyClaimClient(scope:LegacyClaimScope) {
   if(!internalSocket || databaseMode !== 'postgres') throw new Error('Scoped claims require the private PostgreSQL bridge')
   return createClient(supabaseUrl, supabaseServerKey, {global:{fetch:makeServerFetch(scope)}})
+}
+
+export function createScopedCanonicalIntakeClient(scope:Omit<CanonicalIntakeScope,'canonicalIntake'>) {
+  if(!internalSocket || databaseMode !== 'postgres') throw new Error('Canonical intake requires the private PostgreSQL bridge')
+  return createClient(supabaseUrl, supabaseServerKey, {global:{fetch:makeServerFetch({...scope,canonicalIntake:true})}})
 }
 
 export const supabase = createClient(supabaseUrl, supabaseServerKey, {

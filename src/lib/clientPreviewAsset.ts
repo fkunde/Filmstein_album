@@ -1,4 +1,5 @@
 import sharp from 'sharp'
+import type { WatermarkOverlayReuse } from './watermarkOverlayCache.ts'
 import { clampWatermarkOpacity, clampWatermarkScale, getWatermarkLayout } from './clientWatermark.ts'
 
 export const BRANCH_TYPE_CLIENT_PREVIEW = 'client_preview'
@@ -30,10 +31,14 @@ export async function buildWatermarkedClientPreviewStream(params: {
   logoAspectRatio?: number
   watermark: WatermarkSettings
   mode?: 'preview' | 'download'
+  // Only for the scratch worker which has already read and validated this
+  // immutable local source and logo. Never accept dimensions from a client.
+  sourceDimensions?: { width: number; height: number }
+  overlayReuse?: WatermarkOverlayReuse
 }) {
   const mode = params.mode ?? 'preview'
-  const normalizedSource = sharp(params.sourceBuffer).rotate()
-  const baseMeta = await normalizedSource.metadata()
+  const normalizedSource = sharp(params.sourceBuffer, params.sourceDimensions ? {limitInputPixels:48_000_000} : {}).rotate()
+  const baseMeta = params.sourceDimensions ?? await normalizedSource.metadata()
   const width = baseMeta.width || 1600
   const height = baseMeta.height || 1200
   const scale = clampWatermarkScale(Number(params.watermark.scale ?? 1))
@@ -59,12 +64,19 @@ export async function buildWatermarkedClientPreviewStream(params: {
     mode: mode === 'download' ? 'download' : 'preview',
   })
 
-  const resizedLogo = await sharp(params.logoBuffer)
-    .resize({ width: layout.width, withoutEnlargement: true })
-    .png()
-    .toBuffer()
-
-  const logoWithOpacity = await sharp(resizedLogo).ensureAlpha(layout.opacity).png().toBuffer()
+  // Keep the existing two-stage PNG/ensureAlpha pipeline exactly: cached
+  // overlays must not change alpha/color or persisted watermark appearance.
+  const prepare = async () => {
+    const resizedLogo = await sharp(params.logoBuffer)
+      .resize({ width: layout.width, withoutEnlargement: true })
+      .png()
+      .toBuffer()
+    return sharp(resizedLogo).ensureAlpha(layout.opacity).png().toBuffer()
+  }
+  const reuse = params.overlayReuse
+  const logoWithOpacity = reuse
+    ? await reuse.cache.getOrPrepare(reuse.identity, layout.width, layout.opacity, prepare)
+    : await prepare()
   return normalizedSource
     .clone()
     .composite([
