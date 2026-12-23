@@ -1,6 +1,7 @@
 "use client";
 
 import {useGalleryPosition} from "./useGalleryPosition";
+import {downloadPhotoZip} from "@/lib/browserBulkDownload";
 import {useLiveGallery} from "./useLiveGallery";
 import {MyPicks,useSelectionDraft} from "./ClientSelections";
 import { useTranslator,useLocale } from "@/i18n/client";
@@ -196,6 +197,8 @@ const ClientGallery = ({
   const [activeTag, setActiveTag] = useState<ColorLabel | "all">("all");
   const [downloading, setDownloading] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
+  const bulkDownloadAbort = useRef<AbortController|null>(null);
+  useEffect(() => () => bulkDownloadAbort.current?.abort(), [id]);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortKey, setSortKey] = useState<"date" | "name">("date");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
@@ -368,36 +371,23 @@ const ClientGallery = ({
 
   const timelineGroups = useMemo<TimelineGroup[]>(() => groupPhotosForTimeline(filtered, sortDir,locale), [filtered, sortDir,locale])
 
-  const downloadSelected = async () => {
-    if (selections.size === 0) return;
-    setDownloading(true);
+  const downloadClientPhotos = async (photoIds:string[], all=false) => {
+    if(!photoIds.length || bulkDownloadAbort.current)return;
+    const controller=new AbortController();
+    bulkDownloadAbort.current=controller;
+    (all?setDownloadingAll:setDownloading)(true);
     try {
-      const photoIds = Array.from(selections);
-      const res = await fetch("/api/photos/download-zip", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ photoIds, clientSafe: true }),
-      });
-      if (!res.ok) {
-        const errBody = await res.json();
-        throw new Error(errBody.error || "Download failed");
-      }
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "photos.zip";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error("Download error:", err);
-      toast({ variant: "error", title: err instanceof Error ? err.message : tr("Download failed") });
-    } finally {
-      setDownloading(false);
+      const result=await downloadPhotoZip({photoIds,clientSafe:true,variant:"preview"},controller.signal);
+      toast({variant:"success",title:tr(result==="saved"?"Download completed":"Download started")});
+    }catch(error){
+      if(!controller.signal.aborted && !(error instanceof DOMException&&error.name==="AbortError"))
+        toast({variant:"error",title:error instanceof Error?error.message:tr("Download failed")});
+    }finally{
+      if(bulkDownloadAbort.current===controller)bulkDownloadAbort.current=null;
+      (all?setDownloadingAll:setDownloading)(false);
     }
   };
+  const downloadSelected = () => downloadClientPhotos(Array.from(selections));
 
   const handleRefresh = async (keepFolders=false) => {
     if (!id || !viewerSessionId) return;
@@ -793,41 +783,13 @@ const ClientGallery = ({
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <Button type="button" variant="ghost" size="icon" className="h-9 w-9" title={tr("Refresh")} onClick={()=>void handleRefresh()}><RefreshCw className="h-4 w-4" /></Button>
-            <Button size="sm" variant="outline" onClick={downloadSelected} disabled={downloading || selections.size === 0}>
+            <Button size="sm" variant="outline" onClick={downloadSelected} disabled={downloading || downloadingAll || selections.size === 0}>
               {downloading ? <><Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />{tr("Downloading…")}</> : <><Download className="mr-1.5 h-3.5 w-3.5" />{tr("Download")}</>}
             </Button>
-            <Button size="sm" variant="outline" onClick={async () => {
-              if (filtered.length === 0) return;
-              setDownloadingAll(true);
-              try {
-                const photoIds = filtered.map((p) => p.id);
-                const res = await fetch("/api/photos/download-zip", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ photoIds, clientSafe: true }),
-                });
-                if (!res.ok) {
-                  const errBody = await res.json().catch(() => ({}));
-                  throw new Error(errBody.error || "Download failed");
-                }
-                const blob = await res.blob();
-                const url = window.URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = "photos.zip";
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                window.URL.revokeObjectURL(url);
-              } catch (err) {
-                console.error("Download all error:", err);
-                toast({ variant: "error", title: err instanceof Error ? err.message : tr("Download failed") });
-              } finally {
-                setDownloadingAll(false);
-              }
-            }} disabled={downloadingAll}>
+            <Button size="sm" variant="outline" onClick={() => void downloadClientPhotos(filtered.map(p=>p.id),true)} disabled={downloadingAll||downloading}>
               {downloadingAll ? <><Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />…</> : <><Download className="mr-1.5 h-3.5 w-3.5" />{tr("Download All")}</>}
             </Button>
+            {(downloading||downloadingAll)&&<Button size="sm" variant="ghost" onClick={()=>bulkDownloadAbort.current?.abort()}>{tr("Cancel")}</Button>}
           </div>
         </div>
       </header>}

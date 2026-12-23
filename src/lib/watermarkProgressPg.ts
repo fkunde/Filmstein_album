@@ -43,3 +43,20 @@ export async function requestCurrentPreview(project:string,photo:string,signatur
   pending.set(identity,task)
   try { return await task } finally { pending.delete(identity) }
 }
+
+/** Read-only batch lookup, unlike requestCurrentPreview: never prioritizes or
+ * starts a render from a download request. Existing peer grants only permit
+ * the scoped current_preview function. */
+export async function readReadyWatermarkPreviews(entries: readonly {projectId:string;photoId:string;signature:string}[]) {
+  const result = new Map<string,string>()
+  for (let i=0; i<entries.length; i+=50) {
+    const rows = entries.slice(i,i+50)
+    if (rows.some(x=>x.signature.length>4096)) throw new Error('Invalid watermark signature')
+    const query = await database().query(
+      'select x.photo_id, snapflare_watermark.current_preview(x.project_id::uuid,x.photo_id,x.signature) as key from jsonb_to_recordset($1::jsonb) as x(project_id text,photo_id text,signature text)',
+      [JSON.stringify(rows.map(x=>({project_id:x.projectId,photo_id:x.photoId,signature:x.signature})))],
+    )
+    for (const row of query.rows) if (typeof row.key==='string') result.set(row.photo_id,row.key)
+  }
+  return result
+}
