@@ -6,6 +6,7 @@ DO $$ BEGIN
 END $$;
 DROP TRIGGER IF EXISTS snapflare_watermark_track_abandoned ON snapflare_watermark.jobs;
 DROP FUNCTION IF EXISTS snapflare_watermark.track_abandoned();
+DROP FUNCTION IF EXISTS snapflare_watermark.source_info(uuid,uuid);
 DROP FUNCTION IF EXISTS snapflare_watermark.complete(uuid,uuid,text,text,bigint,integer,integer,text,text);
 ALTER TABLE snapflare_watermark.jobs DROP COLUMN IF EXISTS output_key;
 DROP TABLE snapflare_watermark.garbage;

@@ -67,6 +67,21 @@ BEGIN
  UPDATE snapflare_watermark.worker_slot SET job_id=NULL,lease_token=NULL,lease_until=NULL WHERE singleton=true;
  RETURN true;
 END $$;
+-- Only the active singleton lease may read the source reference. The worker
+-- still rejects sources outside its explicitly configured R2 bucket.
+CREATE FUNCTION snapflare_watermark.source_info(p_job uuid,p_lease uuid)
+RETURNS TABLE(bucket text,object_key text,bytes bigint,mime text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,snapflare_watermark AS $$
+ SELECT f.bucket_name,f.object_key,f.file_size_bytes,f.mime_type
+ FROM snapflare_watermark.worker_slot s
+ JOIN snapflare_watermark.jobs j ON j.id=s.job_id AND j.lease_token=s.lease_token
+ JOIN snapflare_watermark.targets t ON t.project_id=j.project_id AND t.generation=j.generation AND t.enabled
+ JOIN public.photo_files f ON f.id=j.source_file_id AND f.photo_id=j.photo_id AND f.branch_type='display'
+ WHERE s.singleton AND s.job_id=p_job AND s.lease_token=p_lease AND s.lease_until>now()
+   AND j.status='processing' AND j.lease_until>now() AND f.storage_provider='r2'
+   AND f.bucket_name IS NOT NULL AND f.object_key IS NOT NULL AND f.file_size_bytes>0
+   AND (f.processing_meta->>'bin_id') IS NULL
+$$;
 -- Record possible uploaded-but-uncommitted artifacts before obsolete/terminal
 -- jobs lose their lease. Nothing is deleted by this trigger.
 CREATE FUNCTION snapflare_watermark.track_abandoned()
@@ -84,7 +99,8 @@ BEGIN
 END $$;
 CREATE TRIGGER snapflare_watermark_track_abandoned AFTER UPDATE OF status ON snapflare_watermark.jobs FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status) EXECUTE FUNCTION snapflare_watermark.track_abandoned();
 REVOKE ALL ON ALL TABLES IN SCHEMA snapflare_watermark FROM PUBLIC;
-REVOKE ALL ON FUNCTION snapflare_watermark.complete(uuid,uuid,text,text,bigint,integer,integer,text,text),snapflare_watermark.track_abandoned() FROM PUBLIC;
+REVOKE ALL ON FUNCTION snapflare_watermark.complete(uuid,uuid,text,text,bigint,integer,integer,text,text),snapflare_watermark.track_abandoned(),snapflare_watermark.source_info(uuid,uuid) FROM PUBLIC;
 RESET ROLE;
 GRANT EXECUTE ON FUNCTION snapflare_watermark.complete(uuid,uuid,text,text,bigint,integer,integer,text,text) TO snapflare_media_worker;
+GRANT EXECUTE ON FUNCTION snapflare_watermark.source_info(uuid,uuid) TO snapflare_media_worker;
 COMMIT;

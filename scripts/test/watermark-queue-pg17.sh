@@ -28,6 +28,7 @@ check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_waterm
 check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'waiting')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'failed');" | tail -1)
 [ "$check" = '5:0' ] || { echo 'FAIL source recovery status'; exit 1; }
 
+"${P[@]}" -c "UPDATE photo_files SET storage_provider='r2',bucket_name='fixture-bucket',object_key='fixture/p0495.jpg',file_size_bytes=100,mime_type='image/jpeg' WHERE photo_id='p0495' AND branch_type='display';" >/dev/null
 "${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('00000000-0000-4000-8000-000000000001','p0495');" >/dev/null
 if "${P[@]}" -c 'SET ROLE snapflare_media_worker; SELECT * FROM snapflare_watermark.claim();' >"$D/unlocked.log" 2>&1; then echo 'FAIL unlocked claim'; exit 1; fi
 grep -q 'worker singleton lock required' "$D/unlocked.log"
@@ -46,6 +47,8 @@ check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_waterm
 # First claim is p0495; invalid lease must not alter it, valid failure requeues.
 job=$("${P[@]}" -c "SELECT id FROM snapflare_watermark.jobs WHERE photo_id='p0495' AND status='processing';")
 lease=$("${P[@]}" -c "SELECT lease_token FROM snapflare_watermark.jobs WHERE id='$job';")
+source_info=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT count(*) FROM snapflare_watermark.source_info('$job','00000000-0000-4000-8000-000000000099'); SELECT count(*) FROM snapflare_watermark.source_info('$job','$lease');" | tail -2 | tr '\n' ':')
+[ "$source_info" = '0:1:' ] || { echo 'FAIL source reference lease isolation'; exit 1; }
 wrong=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.fail('$job','00000000-0000-4000-8000-000000000099','render_failed');" | tail -1)
 [ "$wrong" = f ] || { echo 'FAIL wrong lease accepted'; exit 1; }
 correct=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.fail('$job','$lease','render_failed');" | tail -1)
