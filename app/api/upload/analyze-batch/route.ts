@@ -1,6 +1,6 @@
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
-import { analyzeUploadMetadata } from '@/lib/uploadDirect'
+import { analyzeUploadMetadata, prefetchUploadChecksums } from '@/lib/uploadDirect'
 import { analyzeUploadBatch } from '@/lib/analyzeUploadBatch'
 
 export async function POST(req: Request) {
@@ -23,7 +23,8 @@ export async function POST(req: Request) {
     const permission=await getProjectPermissionContext(auth,projectId)
     if(!permission.exists)return Response.json({success:false,error:'Project not found'},{status:404})
     if(!permission.canManageProject)return Response.json({success:false,error:'Forbidden'},{status:403})
-    const results=await analyzeUploadBatch(items,item=>analyzeUploadMetadata({projectId,...item}))
+    const matches=await prefetchUploadChecksums(projectId,items.map(item=>item.checksumSha256))
+    const results=await analyzeUploadBatch(items,item=>analyzeUploadMetadata({projectId,...item,...(matches?.has(item.checksumSha256) ? {prefetchedDuplicate:matches.get(item.checksumSha256)} : {})}))
     return Response.json({success:true,results})
   } catch {return Response.json({success:false,error:'Analysis unavailable'},{status:500})}
 }

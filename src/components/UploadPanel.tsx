@@ -214,50 +214,40 @@ const UploadPanelContent = ({delivery, initialFiles,
     if (!projectId) return;
 
     while (activeAnalyzeCountRef.current < ANALYZE_CONCURRENCY && analyzeQueueRef.current.length > 0) {
-      const nextFile = analyzeQueueRef.current.shift();
-      if (!nextFile?._raw) continue;
-
+      const group = analyzeQueueRef.current.splice(0, 25).filter(file => Boolean(file._raw));
+      if (!group.length) continue;
       activeAnalyzeCountRef.current += 1;
-      setFiles((prev) => prev.map((file) => file.id === nextFile.id ? { ...file, status: "Analyzing", reason: "Computing checksum and checking duplicates…" } : file));
-
-      sha256Hex(nextFile._raw)
-        .then(async ({checksumSha256,bridge}) => {
-          setFiles(old=>old.map(f=>f.id===nextFile.id?{...f,bridge}:f));
-          const res = await fetch("/api/upload/analyze", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              projectId,
-              fileName: nextFile._raw?.name,
-              checksumSha256,
-            }),
+      const ids = new Set(group.map(file => file.id));
+      setFiles(prev => prev.map(file => ids.has(file.id) ? { ...file, status: "Analyzing", reason: "Computing checksums and checking duplicates…" } : file));
+      void (async () => {
+        const prepared: Array<{file:UploadFile;checksumSha256:string}> = [];
+        for (const file of group) {
+          if (stop.current) return;
+          try {
+            const {checksumSha256,bridge} = await sha256Hex(file._raw!);
+            setFiles(old=>old.map(f=>f.id===file.id?{...f,bridge}:f));
+            prepared.push({file,checksumSha256});
+          } catch { applyAnalysisResult(file.id,{classification:"unknown",reason:"Checksum failed"}); }
+        }
+        if (!prepared.length || stop.current) return;
+        try {
+          const res=await fetch("/api/upload/analyze-batch",{
+            method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(30000),
+            body:JSON.stringify({projectId,items:prepared.map(({file,checksumSha256})=>({fileName:file._raw!.name,checksumSha256}))}),
           });
-
-          const body = await res.json().catch(() => null);
-          if (res.ok && body?.success && body?.data) {
-            applyAnalysisResult(nextFile.id, {
-              ...body.data,
-              checksumSha256,
-            });
-            return;
-          }
-
-          applyAnalysisResult(nextFile.id, {
-            classification: "unknown",
-            checksumSha256,
-            reason: body?.error || body?.message || "Analyze failed",
+          const body=await res.json().catch(()=>null);
+          prepared.forEach(({file,checksumSha256},index)=>{
+            const result=body?.results?.[index];
+            if(res.ok && body?.success && result?.ok && result.value) applyAnalysisResult(file.id,{...result.value,checksumSha256});
+            else applyAnalysisResult(file.id,{classification:"unknown",checksumSha256,reason:result?.error || body?.error || "Analyze failed"});
           });
-        })
-        .catch(() => {
-          applyAnalysisResult(nextFile.id, {
-            classification: "unknown",
-            reason: "Analyze failed",
-          });
-        })
-        .finally(() => {
-          activeAnalyzeCountRef.current = Math.max(0, activeAnalyzeCountRef.current - 1);
-          runAnalyzeQueueRef.current();
-        });
+        } catch {
+          prepared.forEach(({file,checksumSha256})=>applyAnalysisResult(file.id,{classification:"unknown",checksumSha256,reason:"Analyze failed"}));
+        }
+      })().finally(() => {
+        activeAnalyzeCountRef.current = Math.max(0, activeAnalyzeCountRef.current - 1);
+        runAnalyzeQueueRef.current();
+      });
     }
   }, [applyAnalysisResult, projectId]);
 

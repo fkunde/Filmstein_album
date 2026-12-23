@@ -229,10 +229,27 @@ export function buildUploadTempKey(params: { projectId: string; sessionId: strin
   return `uploads/${params.projectId}/${params.sessionId}/${sanitizeFileName(params.fileName)}`
 }
 
+type DuplicateMatch = { photo_id: string; version_no: number | null }
+
+/** A bounded bulk prefetch; null means cardinality exceeded and callers must fall back. */
+export async function prefetchUploadChecksums(projectId: string, checksums: string[]): Promise<Map<string, DuplicateMatch> | null> {
+  const { data, error } = await supabase.from('photo_files')
+    .select('checksum_sha256, photo_id, version_no, photos!photo_id!inner(project_id)')
+    .is('processing_meta->>bin_id',null).eq('photos.project_id',projectId)
+    .in('checksum_sha256',[...new Set(checksums)]).limit(1001)
+  if(error) throw error
+  if((data?.length ?? 0)>=1001) return null
+  const matches = new Map<string, DuplicateMatch>()
+  for(const row of data ?? []) if(row.checksum_sha256 && !matches.has(row.checksum_sha256))
+    matches.set(row.checksum_sha256,{photo_id:row.photo_id,version_no:row.version_no})
+  return matches
+}
+
 export async function analyzeUploadMetadata(params: {
   projectId?: string | null
   fileName: string
   checksumSha256: string
+  prefetchedDuplicate?: DuplicateMatch | null
 }): Promise<UploadAnalysisResult> {
   const embeddedPhotoId = extractPhotoIdFromFileName(params.fileName)
   const embeddedVersionNo = extractVersionNoFromFileName(params.fileName)
@@ -245,14 +262,16 @@ export async function analyzeUploadMetadata(params: {
   let reason = 'no matching rule'
   let targetProjectId = params.projectId?.trim() || null
 
-  const { data: duplicateFileRows, error: duplicateError } = await supabase
-    .from('photo_files')
-    .select('photo_id, version_no, photos!photo_id!inner(project_id)')
-    .is("processing_meta->>bin_id",null)
-    .eq('photos.project_id', targetProjectId)
-    .eq('checksum_sha256', params.checksumSha256)
-    .limit(1)
-  if (duplicateError) throw duplicateError
+  let duplicateFileRows: DuplicateMatch[]
+  if(params.prefetchedDuplicate !== undefined) duplicateFileRows = params.prefetchedDuplicate ? [params.prefetchedDuplicate] : []
+  else {
+    const { data, error } = await supabase.from('photo_files')
+      .select('photo_id, version_no, photos!photo_id!inner(project_id)')
+      .is('processing_meta->>bin_id',null).eq('photos.project_id',targetProjectId)
+      .eq('checksum_sha256',params.checksumSha256).limit(1)
+    if(error) throw error
+    duplicateFileRows = data ?? []
+  }
 
   if (duplicateFileRows && duplicateFileRows.length > 0) {
     matchedPhotoId = String(duplicateFileRows[0].photo_id)
