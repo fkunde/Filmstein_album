@@ -12,7 +12,11 @@ export async function withR2MediaScratch<T>(args:{
   const signal=args.signal?AbortSignal.any([deadline,args.signal]):deadline
   return withMediaScratch(args.root,args.budget,args.jobId,args.sourceBytes,args.outputBytes,async workspace=>{
     const source=await args.read(args.bucket,args.key,signal)
-    if(source.contentLength!==args.sourceBytes || !source.body)throw new Error('R2 object size unavailable or changed')
+    if(source.contentLength!==args.sourceBytes || !source.body){
+      const body=source.body as {destroy?:()=>void}|undefined
+      body?.destroy?.()
+      throw new Error('R2 object size unavailable or changed')
+    }
     const sourcePath=await workspace.writeSource(source.body,signal)
     return args.process(sourcePath,workspace)
   })

@@ -25,5 +25,9 @@ test('private bridge signs scoped legacy claims only for session insert; normal 
   assert.deepEqual(seen[0].sf_legacy_claim,{project_id:scope.projectId,checksum:scope.checksum,photo_id:scope.photoId})
   const b=await supabase.from('upload_sessions').insert([{id:'fixture'}]).select('id').single();assert.equal(b.error,null);assert.equal(seen[1].sf_legacy_claim,undefined)
   const blocked=await scoped.from('photos').select('id');assert.ok(blocked.error);assert.equal(seen.length,2)
+  const overwrite=createScopedLegacyClaimClient({...scope,directOverwrite:true})
+  const c=await overwrite.from('upload_sessions').insert([{id:'fixture'}]).select('id').single()
+  assert.equal(c.error,null);assert.equal(seen[2].sf_legacy_claim,undefined)
+  assert.deepEqual(seen[2].sf_direct_overwrite,seen[0].sf_legacy_claim)
  } finally {await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));await unlink(socket).catch(()=>{});await rmdir(dir)}
 })

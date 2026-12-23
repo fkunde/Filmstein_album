@@ -48,7 +48,7 @@ function writeRequestBody(req: http.ClientRequest, body: BodyInit | null | undef
   }
 }
 
-type LegacyClaimScope = {projectId:string;checksum:string;photoId:string|null}
+type LegacyClaimScope = {directOverwrite?:boolean;projectId:string;checksum:string;photoId:string|null}
 const makeServerFetch = (scope?:LegacyClaimScope): typeof fetch => async (input, init = {}) => {
   const request = input instanceof Request ? input : null
   const url = new URL(request?.url ?? String(input))
@@ -65,7 +65,7 @@ const makeServerFetch = (scope?:LegacyClaimScope): typeof fetch => async (input,
     if (!secret || Buffer.byteLength(secret, 'utf8') < 32) throw new Error('Internal PostgREST secret missing or too short')
     delete headers.authorization
     delete headers.apikey
-    headers.authorization = `Bearer ${await new SignJWT({ role: 'anon', ...(scope ? {sf_legacy_claim:{project_id:scope.projectId,checksum:scope.checksum,photo_id:scope.photoId}} : {}) }).setProtectedHeader({ alg: 'HS256', typ: 'JWT' }).setIssuedAt().setExpirationTime('60s').sign(new TextEncoder().encode(secret))}`
+    headers.authorization = `Bearer ${await new SignJWT({ role: 'anon', ...(scope ? {[scope.directOverwrite ? "sf_direct_overwrite" : "sf_legacy_claim"]:{project_id:scope.projectId,checksum:scope.checksum,photo_id:scope.photoId}} : {}) }).setProtectedHeader({ alg: 'HS256', typ: 'JWT' }).setIssuedAt().setExpirationTime('60s').sign(new TextEncoder().encode(secret))}`
   }
   const transport = url.protocol === 'http:' ? http : https
 

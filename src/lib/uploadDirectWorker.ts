@@ -1,0 +1,145 @@
+import 'server-only'
+import { open, statfs } from 'node:fs/promises'
+import path from 'node:path'
+import { Client } from 'pg'
+import sharp from 'sharp'
+import { cameraDate } from './cameraDate'
+import { readCapture } from './captureMatch'
+import { publishNewUpload } from './uploadPolicy'
+import { publishStrategy, webPublishPlan } from './publishStrategy'
+import type { UploadSessionRow } from './uploadDirect'
+import { createMediaScratchBudget } from './mediaScratchPg'
+import { MEDIA_SCRATCH_FREE_FLOOR, recoverMediaScratch } from './mediaScratch'
+import { withR2MediaScratch, streamR2ScratchObject } from './mediaR2ScratchServer'
+import { configuredScratchObjectStore } from './mediaScratchPublishServer'
+import { publishScratchJpeg, publishScratchOriginal } from './mediaScratchPublish'
+import { renderScratchDisplay, renderScratchThumb, type RenderedScratchImage } from './mediaScratchRender'
+
+type Job = { session: UploadSessionRow; lease: string; originalKey: string; displayKey: string; preferences: unknown }
+const MIB = 1024 * 1024
+const OUTPUT = 128 * MIB
+class InvalidInput extends Error {}
+
+async function describeOriginal(file: string, raw: boolean) {
+  if (raw) return { mime: 'application/octet-stream' }
+  const m = await sharp(file, { limitInputPixels: 48_000_000 }).metadata()
+  if (!m.width || !m.height || !m.format || !['jpeg','png','webp'].includes(m.format) || (m.pages ?? 1) !== 1)
+    throw new InvalidInput('Unsupported or animated image')
+  const fd = await open(file, 'r')
+  try {
+    const header = Buffer.alloc(512 * 1024)
+    const { bytesRead } = await fd.read(header, 0, header.length, 0)
+    const bytes = header.subarray(0, bytesRead)
+    return {
+      mime: 'image/' + m.format, width: m.width, height: m.height,
+      exif: { captured_at: cameraDate(bytes), capture: await readCapture(bytes), format: m.format,
+        space: m.space, channels: m.channels, density: m.density, hasProfile: m.hasProfile,
+        hasAlpha: m.hasAlpha, orientation: m.orientation },
+    }
+  } finally { await fd.close() }
+}
+
+// No DB mutations in the scratch callback. Even release/cleanup must succeed
+// before publication. A lost ACK is replayed with the same conditional keys.
+async function stage(job: Job, root: string, signal: AbortSignal) {
+  const s = job.session
+  const bucket = s.source_bucket_name, key = s.source_object_key, sourceBytes = Number(s.file_size_bytes)
+  const raw = /\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$/i.test(s.file_name)
+  const outputBytes = raw ? 0 : OUTPUT
+  if (!bucket || bucket !== process.env.R2_BUCKET_NAME || !key || !s.target_photo_id ||
+      !/^[A-Za-z0-9_-]+$/.test(s.target_photo_id) ||
+      key !== 'uploads/' + s.project_id + '/' + s.id + '/' + s.file_name.replace(/[^a-zA-Z0-9._-]+/g, '_') ||
+      !/^[a-f0-9]{64}$/.test(s.checksum_sha256) || !Number.isSafeInteger(sourceBytes) ||
+      sourceBytes <= 0 || sourceBytes + outputBytes + MIB > 1024 * MIB ||
+      !['4000','6000','original'].includes(s.display_preset) || (raw && s.matched_photo_id))
+    throw new InvalidInput('Invalid direct source')
+  const base = s.project_id + '/' + s.target_photo_id + '/'
+  return withR2MediaScratch({
+    root, budget: createMediaScratchBudget(), jobId: s.id, bucket, key, sourceBytes, outputBytes,
+    read: streamR2ScratchObject, signal,
+    async process(file, ws) {
+      const info = await describeOriginal(file, raw)
+      const branch = raw ? 'raw' : 'original'
+      const original = await publishScratchOriginal({
+        root, file, expectedPrefix: base + branch, key: base + branch + '/' + job.originalKey + '.bin',
+        bytes: sourceBytes, checksumSha256: s.checksum_sha256,
+        store: configuredScratchObjectStore('application/octet-stream'), signal,
+      })
+      if (raw) return { raw: { ...original, ...info } }
+      const store = configuredScratchObjectStore()
+      async function persist(image: RenderedScratchImage, branch: string, id: string) {
+        const saved = await publishScratchJpeg({
+          root, file: image.path, key: base + branch + '/' + id + '.jpg', expectedPrefix: base + branch,
+          bytes: image.bytes, checksumSha256: image.checksumSha256, store, signal,
+        })
+        return { ...saved, width: image.width, height: image.height }
+      }
+      const thumb = await persist(await renderScratchThumb(file, ws, signal), 'thumb', s.id)
+      // Retouch uploads keep original dimensions. Never expose the original
+      // itself as a client-visible display (including GPS/EXIF).
+      const preset = s.classification === 'retouch_upload' ? 'original' : s.display_preset
+      const display = await persist(await renderScratchDisplay(file, sourceBytes, preset, ws, signal), 'display', job.displayKey)
+      return { original: { ...original, ...info }, thumb, display }
+    },
+  })
+}
+
+export function mediaDBClient() {
+  const host = process.env.SNAPFLARE_MEDIA_DB_SOCKET_DIR
+  const database = process.env.SNAPFLARE_MEDIA_DB_NAME
+  const port = Number(process.env.SNAPFLARE_MEDIA_DB_PORT || 5432)
+  if (process.env.SNAPFLARE_DATABASE_MODE !== 'postgres' || !host || !path.isAbsolute(host) ||
+      !database || !/^[a-zA-Z0-9_]+$/.test(database) || !Number.isInteger(port) || port < 1 || port > 65535)
+    throw new Error('Invalid private media database')
+  return new Client({ host, database, port, user: 'snapflare_media_worker', connectionTimeoutMillis: 3000,
+    statement_timeout: 15000, query_timeout: 20000, application_name: 'snapflare-media' })
+}
+
+export async function processDirectUploadSession(client: Client, root: string, shutdown: AbortSignal, id?: string) {
+  const stat = await statfs(root)
+  if (Number(stat.bavail) * Number(stat.bsize) < MEDIA_SCRATCH_FREE_FLOOR + OUTPUT + MIB ||
+      (await createMediaScratchBudget().list()).length) return 'pressure'
+  const { rows } = await client.query('select snapflare_direct.claim($1) as job', [id ?? null])
+  const job: Job | null = rows[0].job
+  if (!job) return 'idle'
+  const s = job.session
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(240000)])
+  try {
+    const outputs = await stage(job, root, signal)
+    signal.throwIfAborted()
+    const plan = publishNewUpload(s, s.target_photo_id)
+      ? webPublishPlan(s.upload_category, publishStrategy(job.preferences)) : 'manual'
+    await client.query('select snapflare_direct.publish($1,$2,$3,$4)', [s.id, job.lease, outputs, plan === 'immediate'])
+    return 'completed'
+  } catch (error) {
+    // Includes ambiguous COMMIT. CAS cannot demote a completed session, and no
+    // worker exception ever issues an R2 delete.
+    const result = await client.query('select snapflare_direct.fail($1,$2,$3) as state',
+      [s.id, job.lease, error instanceof InvalidInput])
+    return String(result.rows[0].state)
+  }
+}
+
+export async function runMediaWorker(signal: AbortSignal, once = false, requested?: string) {
+  if (process.env.SNAPFLARE_MEDIA_WORKER !== 'enabled') return 'paused'
+  const root = process.env.SNAPFLARE_MEDIA_SCRATCH_ROOT
+  if (!root || !path.isAbsolute(root)) throw new Error('Missing private scratch root')
+  const client = mediaDBClient()
+  const disconnected = new AbortController()
+  client.on('error', () => disconnected.abort())
+  const stop = AbortSignal.any([signal, disconnected.signal])
+  await client.connect()
+  try {
+    if (!(await client.query('select pg_try_advisory_lock(734992145::bigint) as ok')).rows[0].ok) return 'busy'
+    sharp.concurrency(1)
+    sharp.cache(false)
+    await recoverMediaScratch(root, createMediaScratchBudget())
+    while (!stop.aborted) {
+      const result = await processDirectUploadSession(client, root, stop, requested)
+      if (once) return result
+      if (result !== 'completed') await new Promise(resolve => setTimeout(resolve, result === 'pressure' ? 10000 : 2000))
+    }
+    if (disconnected.signal.aborted) throw new Error('Media database disconnected')
+    return 'stopped'
+  } finally { await client.end() }
+}

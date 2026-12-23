@@ -20,14 +20,17 @@ async function hashStream(stream:AsyncIterable<Uint8Array>,maxBytes:number,signa
  return {bytes,hex:hash.digest('hex')}
 }
 /** Caller must supply a unique, configuration-versioned key within its authorized prefix. */
-export async function publishScratchJpeg(args:{root:string;file:string;key:string;expectedPrefix:string;bytes:number;checksumSha256:string;store:ScratchObjectStore;signal?:AbortSignal}):Promise<{key:string;bytes:number;checksumSha256:string}> {
+type Publication = {root:string;file:string;key:string;expectedPrefix:string;bytes:number;checksumSha256:string;store:ScratchObjectStore;signal?:AbortSignal}
+export function publishScratchJpeg(args:Publication){return publishFile(args,false)}
+export function publishScratchOriginal(args:Publication){return publishFile(args,true)}
+async function publishFile(args:Publication, original:boolean):Promise<{key:string;bytes:number;checksumSha256:string}> {
  if(!path.isAbsolute(args.root) || !validKey(args.expectedPrefix) || !validKey(args.key) || !args.key.startsWith(args.expectedPrefix+'/') || !/^[a-f0-9]{64}$/.test(args.checksumSha256) || !Number.isSafeInteger(args.bytes) || args.bytes<=0 || args.bytes>MEDIA_SCRATCH_HARD_BYTES)throw new Error('Invalid scratch publication')
  const root=path.resolve(args.root),rootStat=await lstat(root)
  if(!rootStat.isDirectory()||rootStat.isSymbolicLink()||(rootStat.mode&0o077)!==0||(process.getuid && rootStat.uid!==process.getuid())||await realpath(root)!==root)throw new Error('Unsafe scratch root')
  const marker=path.join(root,'.snapflare-media-scratch-v1'),markerStat=await lstat(marker),markerValue='snapflare-media-scratch-v1\n'
  if(!markerStat.isFile()||markerStat.isSymbolicLink()||(markerStat.mode&0o077)!==0||markerStat.size!==Buffer.byteLength(markerValue)||(process.getuid && markerStat.uid!==process.getuid())||await readFile(marker,'utf8')!==markerValue)throw new Error('Invalid scratch marker')
  const file=path.resolve(args.file),relative=path.relative(root,file),parts=relative.split(path.sep)
- if(parts.length!==2 || !/^job-[a-f0-9]{32}$/.test(parts[0]) || !/^output-\d+\.bin$/.test(parts[1]))throw new Error('Invalid scratch output path')
+ if(parts.length!==2 || !/^job-[a-f0-9]{32}$/.test(parts[0]) || (original ? parts[1]!=='source.bin' || !/\/(original|raw)$/.test(args.expectedPrefix) : !/^output-\d+\.bin$/.test(parts[1])))throw new Error('Invalid scratch output path')
  const dir=path.join(root,parts[0]),dirStat=await lstat(dir),fileStat=await lstat(file)
  if(!dirStat.isDirectory()||dirStat.isSymbolicLink()||(dirStat.mode&0o077)!==0||!fileStat.isFile()||fileStat.isSymbolicLink()||fileStat.nlink!==1||(fileStat.mode&0o077)!==0||(process.getuid && (dirStat.uid!==process.getuid()||fileStat.uid!==process.getuid()))||fileStat.size!==args.bytes)throw new Error('Unsafe scratch output')
  const deadline=AbortSignal.timeout(300000),signal=args.signal?AbortSignal.any([deadline,args.signal]):deadline

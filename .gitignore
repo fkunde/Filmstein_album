@@ -55,3 +55,4 @@ next-env.d.ts
 /ai-lab/private/
 /Preset_Collaction/
 /supabase/.temp/
+/dist/media-worker.cjs

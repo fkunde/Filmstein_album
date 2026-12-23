@@ -5,7 +5,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
-import { supabase } from '@/lib/supabase/server'
+import { createScopedLegacyClaimClient, supabase } from '@/lib/supabase/server'
 import { r2 } from '@/lib/r2/client'
 import { analyzeUploadMetadata, buildR2PublicUrl, buildUploadTempKey, createPlaceholderPhoto } from '@/lib/uploadDirect'
 
@@ -44,7 +44,7 @@ export async function POST(req: Request) {
       const {data: folder,error} = await supabase.from('project_folders').select('id').eq('id',folderId).eq('project_id',projectId).maybeSingle()
       if (error || !folder) return Response.json({success:false,error:'Album unavailable'},{status:400})
     }
-    if (!(await uploadClaimsReady())) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503})
+    if (!(await uploadClaimsReady(true))) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503})
     if (requestId) {
       const {data: existing, error: existingError} = await supabase.from('upload_sessions')
         .select('id,project_id,created_by_admin_user_id,file_name,file_size_bytes,checksum_sha256,mime_type,source_bucket_name,source_object_key,status,target_photo_id,classification,matched_photo_id,upload_decision,display_preset,folder_id')
@@ -114,7 +114,10 @@ export async function POST(req: Request) {
       && normalizedAnalysis.classification !== 'retouch_upload'
       && !normalizedAnalysis.matchedPhotoId
 
-    const { data: insertedSession, error: insertError } = await supabase
+    const claimClient = uploadDecision === 'overwrite'
+      ? createScopedLegacyClaimClient({projectId, checksum: checksumSha256, photoId: normalizedAnalysis.matchedPhotoId ?? null, directOverwrite: true})
+      : supabase
+    const { data: insertedSession, error: insertError } = await claimClient
       .from('upload_sessions')
       .insert([{
         ...(requestId ? { id: requestId } : {}),

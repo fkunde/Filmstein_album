@@ -1,0 +1,84 @@
+# Direct image worker — review candidate, not approved for deployment
+
+## Repeatable isolation check
+
+With Node 24, dependencies from npm ci, and a local PostgreSQL 17 tool directory:
+
+    PG_BIN=/path/to/postgresql17/bin bash scripts/test/direct-worker-pg17.sh
+    npm test
+    npm run test:ui
+    npx tsc --noEmit
+
+Run as an ordinary user. The harness creates a fresh synthetic cluster on a
+private socket, never uses an existing schema or R2 credentials, and stops it
+on exit. The fixture runs the real Next completion handler (fixture auth and
+query adapter), the built CLI, real Sharp and real PG functions as the worker
+role. Only S3 transport is replaced in the worker. It injects a failed PUT,
+a late transactional constraint failure, retries, stale target, lost lease,
+wrong source hash and a competing process. This does not test actual R2,
+Linux release packaging, live grants, or a full production schema.
+
+## Boundaries
+
+* Direct init requires claim guards plus the private work trigger and bucket.
+  Completion HEADs storage and conditionally changes initiated to uploaded;
+  an AFTER trigger updates the matching placeholder in the same transaction.
+  Project views and HTTP recovery calls no longer start an encoder. The
+  internal process endpoint reports external scheduling, not fictitious work.
+* The separate CLI is disabled unless SNAPFLARE_MEDIA_WORKER=enabled. Pausing
+  the service leaves durable work in PostgreSQL. There is no inline fallback.
+  Use SNAPFLARE_DATABASE_MODE=postgres, SNAPFLARE_MEDIA_DB_SOCKET_DIR,
+  SNAPFLARE_MEDIA_DB_NAME, SNAPFLARE_MEDIA_DB_PORT (default 5432), and
+  SNAPFLARE_MEDIA_SCRATCH_ROOT (absolute, private, initially nonexistent).
+  A dedicated OS account must have peer access only as snapflare_media_worker
+  in this database; no TCP, admin session signing key, PostgREST JWT or DB
+  password is required. Supply only bucket-scoped R2 credentials to the worker.
+* One dedicated advisory lock and one scratch connection. One job at a time,
+  240 s abort deadline, 6 min lease, up to three attempts with 5/10 s backoff.
+  Incomplete handshakes expire after 2 h. Stale leases recover on the next
+  claim. No automatic retries of failed jobs beyond that bound. Manual retry
+  through project operations remains restricted to eligible failed placeholders;
+  a failed overwrite requires a fresh authorization. Scratch reserves the actual
+  declared source plus 128 MiB aggregate image outputs (zero for RAW) plus
+  overhead, inside the existing 500 MiB soft/1 GiB hard accounting and free
+  space floor. Cap input at 48 MP; unsupported inputs fail, not downscaled
+  behind the user's back. Only a bounded EXIF prefix is read into JS.
+* SHA-256 verified originals and generated JPEGs use separate immutable keys,
+  conditional PUT, HEAD size and streaming hash verification on conflicts.
+  Publishing uses one transaction with a locked baseline of live file IDs,
+  a lease and a session/configuration snapshot. Overwrite creates the next
+  monotonically numbered version and retires the prior active files to the
+  existing recoverable trash event. Copies and objects remain registered.
+  Restore the event using project operations; restore does not by itself
+  remove the replacement. No permanent deletion or renumbering. RAW-only
+  replacements are refused so a visible display cannot disappear.
+* A failed staging/transaction does not delete old or staged storage. Receipts
+  and failed work retain reconciliation information. No unattended sweeping
+  of uploads or failed conditional PUTs; reconcile the staging namespace
+  separately from canonical objects. Never run a bucket-wide age policy.
+
+## Future maintenance gate — do not execute on production from this branch
+
+1. Stop intake, drain existing sessions and workers, back up and restore-test.
+   Audit project_events RLS, ownership of all business tables, file/copy and
+   upload triggers, peer rules, worker connection headroom, private originals,
+   and bin filtering with a full synthetic business schema. No automatic DDL
+   in the deployer. Apply candidate 010000 through 080000 in order only in a
+   disposable DB for now. Configure snapflare_watermark.settings with the
+   authorized bucket (fixture example in the harness). Check as anon:
+   SELECT public.snapflare_direct_ready(); Require true.
+2. Build with node scripts/build-media-worker.mjs on CI. The Linux release
+   includes .next/standalone/.next/media-worker.cjs; test the extracted file
+   first with SNAPFLARE_MEDIA_WORKER=paused. No installation/build on VPS.
+   Later supervise the process under its own OS user with Restart=on-failure,
+   explicit memory/CPU caps, UMask=0077 and writable paths limited to the
+   scratch parent. Stop before changing release symlink and restart against
+   the same release as Web. Keep the canonical web environment unchanged.
+3. Before any release, verify actual Linux memory and disk pressure, worker
+   restart on deploy/rollback, customer consent and all exposure paths,
+   and downstream Blink/AI handoff. The old in-process enqueue hooks were
+   removed with the encoder; this branch is not ready for automated AI.
+4. To back out, freeze writers again. Preserve receipts, versions and all
+   R2 objects. The reverse 080000 script refuses rollback with work/receipts;
+   reconcile them first. Never restore an older snapshot over later writes.
+   Do not restart an older destructive overwrite path on outstanding jobs.

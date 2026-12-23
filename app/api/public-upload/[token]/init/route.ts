@@ -37,7 +37,7 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
       ? (body?.customerPublicConsent === false ? false : body?.customerPublicConsent === true ? true : folder.settings.customer_upload.default_public)
       : false
 
-    if (!(await uploadClaimsReady())) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503})
+    if (!(await uploadClaimsReady(true))) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503})
     const analysis = await analyzeUploadMetadata({ projectId: folder.project_id, fileName, checksumSha256 })
 
     const { data: insertedSession, error: insertError } = await supabase
@@ -53,12 +53,13 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
         display_preset: displayPreset,
         upload_category: null,
         upload_decision: null,
-        classification: analysis.classification,
+        // A guest may create a new placeholder only, never modify a matched photo.
+        classification: 'new_original',
         upload_source: 'customer_qr',
         customer_public_consent: customerPublicConsent,
-        matched_photo_id: analysis.matchedPhotoId,
-        matched_version_no: analysis.matchedVersionNo,
-        next_version_no: analysis.nextVersionNo,
+        matched_photo_id: null,
+        matched_version_no: null,
+        next_version_no: 1,
         normalized_base_name: analysis.normalizedBaseName,
         reason: analysis.reason,
         source_bucket_name: process.env.R2_BUCKET_NAME!,
@@ -80,7 +81,7 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
       sessionId: insertedSession.id,
       uploadSource: 'customer_qr',
       customerPublicConsent,
-      isPublished: customerPublicConsent === true,
+      isPublished: false,
     })
 
     const { error: bindTargetPhotoError } = await supabase
