@@ -1,5 +1,7 @@
 import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
 import {normalizeMark} from "@/lib/bridge"
+import { isCanonicalOriginalSource } from '@/lib/r2CanonicalOriginal'
+import { prepareCanonicalOriginal, signedCanonicalOriginalPut } from '@/lib/r2CanonicalOriginalServer'
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
@@ -25,6 +27,9 @@ export async function POST(req: Request) {
       ? body.displayPreset
       : '4000'
     const uploadDecision = body?.uploadDecision === 'overwrite' || body?.uploadDecision === 'skip' ? body.uploadDecision : null
+    const canonicalRequested = body?.directCanonicalOriginal === true && process.env.SNAPFLARE_R2_DIRECT_CANONICAL === 'enabled'
+    if(canonicalRequested && !/^[a-f0-9]{64}$/.test(checksumSha256))
+      return Response.json({success:false,error:'Invalid original checksum'},{status:400})
     const requestId = typeof body?.requestId === 'string' ? body.requestId.trim().toLowerCase() : ''
     if (requestId && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) return Response.json({success:false,error:'Invalid request ID'}, {status:400})
 
@@ -55,16 +60,33 @@ export async function POST(req: Request) {
           return Response.json({success:false,error:'Request ID conflict'},{status:409})
         if(['uploaded','processing','completed'].includes(existing.status)) return Response.json({success:true,data:{sessionId:requestId,status:existing.status}})
         if(existing.status!=='initiated') return Response.json({success:false,error:'Upload session requires recovery'},{status:409})
-        const expectedKey=buildUploadTempKey({projectId,sessionId:requestId,fileName})
-        if(existing.source_object_key!==expectedKey || existing.source_bucket_name!==process.env.R2_BUCKET_NAME || !existing.target_photo_id)
+        const oldKey=buildUploadTempKey({projectId,sessionId:requestId,fileName})
+        if(existing.source_bucket_name!==process.env.R2_BUCKET_NAME || !existing.target_photo_id)
+          return Response.json({success:false,code:'SESSION_INITIALIZING',error:'Upload session is initializing or requires recovery'},{status:409})
+        // Replay derives the policy from the bound key, not today's flags.
+        // A newly requested canonical session can recover a lost bind ACK.
+        const canonical = isCanonicalOriginalSource(projectId,existing.target_photo_id,fileName,existing.source_object_key)
+          || (canonicalRequested && !existing.source_object_key)
+        let expectedKey=oldKey
+        if(canonical){
+          try{expectedKey=await prepareCanonicalOriginal(projectId,requestId,auth.id)}
+          catch{return Response.json({success:false,error:'Canonical source unavailable; retry same session'},{status:503})}
+          if(!isCanonicalOriginalSource(projectId,existing.target_photo_id,fileName,expectedKey) ||
+            (existing.source_object_key && existing.source_object_key!==expectedKey))
+            return Response.json({success:false,error:'Canonical binding changed'},{status:409})
+        }else if(existing.source_object_key!==expectedKey)
           return Response.json({success:false,code:'SESSION_INITIALIZING',error:'Upload session is initializing or requires recovery'},{status:409})
         try {
-          const head=await r2.send(new HeadObjectCommand({Bucket:existing.source_bucket_name,Key:expectedKey}))
-          if(Number(head.ContentLength)!==fileSizeBytes) return Response.json({success:false,error:'Existing upload size mismatch; recovery required'},{status:409})
+          const head=await r2.send(new HeadObjectCommand({Bucket:existing.source_bucket_name,Key:expectedKey,...(canonical?{ChecksumMode:'ENABLED'}:{})}))
+          if(Number(head.ContentLength)!==fileSizeBytes || (canonical && head.ChecksumSHA256!==Buffer.from(checksumSha256,'hex').toString('base64'))) return Response.json({success:false,error:'Existing upload size or checksum mismatch; recovery required'},{status:409})
           return Response.json({success:true,data:{sessionId:requestId,status:'initiated',needsComplete:true}})
         } catch (error) {
           const e=error as {$metadata?:{httpStatusCode?:number};name?:string}
           if(e.$metadata?.httpStatusCode!==404 && e.name!=='NotFound' && e.name!=='NoSuchKey') return Response.json({success:false,error:'Upload status unavailable'},{status:503})
+        }
+        if(canonical){
+          const signed=await signedCanonicalOriginalPut(existing.source_bucket_name,expectedKey,checksumSha256)
+          return Response.json({success:true,data:{sessionId:requestId,status:'initiated',...signed,method:'PUT'}})
         }
         const uploadUrl=await getSignedUrl(r2,new PutObjectCommand({Bucket:existing.source_bucket_name,Key:expectedKey,ContentType:mimeType}),{expiresIn:900})
         return Response.json({success:true,data:{sessionId:requestId,status:'initiated',uploadUrl,method:'PUT',headers:{'Content-Type':mimeType}}})
@@ -211,6 +233,18 @@ export async function POST(req: Request) {
         await supabase.from('upload_sessions').delete().eq('id', insertedSession.id)
         return Response.json({ success: false, error: bindTargetPhotoError.message }, { status: 500 })
       }
+    }
+
+    if(canonicalRequested){
+      // A failure here may have committed the binding; never fall back to a
+      // mutable PUT. The request ID provides bounded idempotent replay.
+      let key:string
+      try{key=await prepareCanonicalOriginal(projectId,insertedSession.id,auth.id)}
+      catch{return Response.json({success:false,error:'Canonical source unavailable; retry same session'},{status:503})}
+      if(!isCanonicalOriginalSource(projectId,targetPhotoId,fileName,key))return Response.json({success:false,error:'Invalid canonical binding'},{status:503})
+      const signed=await signedCanonicalOriginalPut(process.env.R2_BUCKET_NAME!,key,checksumSha256)
+      return Response.json({success:true,data:{sessionId:insertedSession.id,status:'initiated',...signed,method:'PUT',
+        analysis:normalizedAnalysis,resolvedFolderId:folderId,matchedByPrefix:false}})
     }
 
     const objectKey = buildUploadTempKey({ projectId, sessionId: insertedSession.id, fileName })

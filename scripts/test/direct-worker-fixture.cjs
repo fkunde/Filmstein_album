@@ -9,12 +9,13 @@ const sharp = require('sharp')
 const {S3Client} = require('@aws-sdk/client-s3')
 const objects = new Map()
 const sha = data => crypto.createHash('sha256').update(data).digest('hex')
-let rejectDisplay=false, replay=0, reads=0, lastState
+let rejectDisplay=false, replay=0, reads=0, originalPuts=0, lastState
 S3Client.prototype.send = async function(cmd) {
   const x = cmd.input
   assert.equal(x.Bucket,'fixture-bucket')
   if(cmd.constructor.name==='PutObjectCommand'){
     assert.equal(x.IfNoneMatch,'*')
+    if(/\/(original|raw)\//.test(x.Key))originalPuts++
     if(rejectDisplay && x.Key.includes('/display/')) throw Error('fixture connection lost')
     if(objects.has(x.Key)){replay++;throw Object.assign(Error('replay'),{$metadata:{httpStatusCode:412}})}
     const parts=[]
@@ -28,10 +29,11 @@ S3Client.prototype.send = async function(cmd) {
   }
   const bytes=objects.get(x.Key)
   assert.ok(bytes)
-  if(cmd.constructor.name==='HeadObjectCommand') return {ContentLength:bytes.length}
+  const ETag='"'+crypto.createHash('md5').update(bytes).digest('hex')+'"'
+  if(cmd.constructor.name==='HeadObjectCommand') return {ContentLength:bytes.length,ChecksumSHA256:Buffer.from(sha(bytes),'hex').toString('base64'),ETag}
   assert.equal(cmd.constructor.name,'GetObjectCommand')
   reads++
-  return {ContentLength:bytes.length,Body:Readable.from([bytes.subarray(0,51),bytes.subarray(51)])}
+  return {ContentLength:bytes.length,ETag,Body:Readable.from([bytes.subarray(0,51),bytes.subarray(51)])}
 }
 // The real Next completion handler uses a fixture permission context and
 // a tiny PostgREST-shaped adapter pointing only at the disposable PG cluster.
@@ -45,6 +47,7 @@ function completionRoute(){
     '@/lib/auth/session':{requireAdminApiAuth:async()=>({username:'fixture'})},
     '@/lib/auth/projectPermissions':{getProjectPermissionContext:async(_a,p)=>({exists:true,canManageProject:p===project})},
     '@/lib/r2/client':{r2:new S3Client({region:'auto'})},
+    '@/lib/r2CanonicalOriginal':{isCanonicalOriginalSource:(projectId,photoId,fileName,key)=>!!key?.startsWith(projectId+'/'+photoId+'/original/')},
     '@/lib/supabase/server':{supabase:{from(table){
       assert.equal(table,'upload_sessions')
       const filter={}
@@ -148,6 +151,67 @@ async function legacyOverwrite(bytes){
  assert.equal(result.status,'uploaded')
  assert.deepEqual(await live(),baseline)
  return result.sessionId
+}
+
+async function canonicalIntakeChecks(){
+ const actor=crypto.randomUUID()
+ await query("insert into admin_users(id,username,password) values($1,'canonical-fixture','invalid-fixture')",[actor])
+ const create=async bytes=>{
+  const sid=crypto.randomUUID(),pid='GP-'+crypto.randomUUID().replace(/-/g,'').slice(0,12).toUpperCase()
+  await query("insert into photos(global_photo_id,project_id,metadata) values($1,$2,$3)",[pid,project,{pending_upload:{session_id:sid,status:'uploading'}}])
+  await query("insert into upload_sessions(id,project_id,target_photo_id,file_name,file_size_bytes,checksum_sha256,upload_source,classification,source_bucket_name,created_by_admin_user_id) values($1,$2,$3,'canonical.jpg',$4,$5,'admin','new_original','fixture-bucket',$6)",[sid,project,pid,bytes.length,sha(bytes),actor])
+  return {sid,pid,bytes}
+ }
+ async function bind(f){
+  const scope={sf_canonical_intake:{session_id:f.sid,project_id:project,actor_id:actor}}
+  await query('select set_config($1,$2,false)',['request.jwt.claims',JSON.stringify(scope)])
+  try{
+   await query('set role anon')
+   return (await one('select public.snapflare_prepare_canonical_original($1,$2,$3) as k',[f.sid,project,actor])).k
+  }finally{await query('reset role');await query('reset request.jwt.claims')}
+ }
+ const f=await create(await sharp({create:{width:96,height:72,channels:3,background:'#174990'}}).jpeg().toBuffer())
+ await assert.rejects(query('select public.snapflare_prepare_canonical_original($1,$2,$3)',[f.sid,project,actor]),/scope refused/)
+ const key=await bind(f)
+ assert.equal(key,project+'/'+f.pid+'/original/'+(await one('select orig_key from snapflare_direct.work where session_id=$1',[f.sid])).orig_key+'.bin')
+ assert.equal(await bind(f),key)
+ await assert.rejects(query("update upload_sessions set source_object_key='uploads/other' where id=$1",[f.sid]),/immutable/)
+ await assert.rejects(query("update upload_sessions set checksum_sha256=repeat('0',64) where id=$1",[f.sid]),/immutable/)
+ assert.equal((await one("select has_table_privilege('anon','snapflare_direct.canonical_intake','select') as ok")).ok,false)
+ // Simulate the already acknowledged direct-to-final-key browser PUT. The
+ // actual completion handler verifies provider SHA before changing status.
+ objects.set(key,f.bytes)
+ const route=completionRoute()
+ assert.equal((await route(new Request('http://fixture.invalid/api/upload/direct/complete',{method:'POST',body:JSON.stringify({sessionId:f.sid})}))).status,200)
+ const before=originalPuts
+ const send=Client.prototype.query;let lost=false
+ Client.prototype.query=function(sql,...args){
+  const real=send.call(this,sql,...args)
+  if(typeof sql==='string'&&sql.startsWith('select snapflare_direct.publish('))return real.then(()=>{lost=true;throw Error('canonical response lost after COMMIT')})
+  return real
+ }
+ try{await run(f.sid,'completed')}finally{Client.prototype.query=send}
+ assert.ok(lost);assert.equal(originalPuts,before)
+ assert.deepEqual(objects.get(key),f.bytes)
+ const receipt=await one("select r.source_key,f.object_key,c.registered_at,c.original_id,r.original_id as receipt_original from snapflare_direct.receipts r join photo_files f on f.id=r.original_id join snapflare_direct.canonical_intake c on c.session_id=r.session_id where r.session_id=$1",[f.sid])
+ assert.equal(receipt.source_key,key);assert.equal(receipt.object_key,key);assert.ok(receipt.registered_at);assert.equal(receipt.original_id,receipt.receipt_original)
+ await run(f.sid,'idle');assert.equal(originalPuts,before)
+ // Even an aged receipt cannot enter staging GC because source == final.
+ await query("update upload_sessions set completed_at=now()-interval '25 hours' where id=$1",[f.sid])
+ await query("update snapflare_direct.receipts set committed_at=now()-interval '25 hours' where session_id=$1",[f.sid])
+ assert.equal((await one("select count(*) from snapflare_gc.candidates where victim=$1",[key])).count,'0')
+ const abandoned=await create(await sharp({create:{width:97,height:72,channels:3,background:'#fed123'}}).jpeg().toBuffer())
+ const abandonedKey=await bind(abandoned)
+ await query("update upload_sessions set status='failed',processing_error='Upload expired' where id=$1",[abandoned.sid])
+ await query("update snapflare_direct.canonical_intake set signed_until=now()-interval '25 hours' where session_id=$1",[abandoned.sid])
+ // Fixture clock only; production never disables the updated_at trigger.
+ await query("alter table upload_sessions disable trigger trg_upload_sessions_updated_at")
+ try{await query("update upload_sessions set updated_at=now()-interval '25 hours' where id=$1",[abandoned.sid])}
+ finally{await query("alter table upload_sessions enable trigger trg_upload_sessions_updated_at")}
+ assert.equal((await one("select count(*) from snapflare_direct.canonical_recovery_candidates where object_key=$1",[abandonedKey])).count,'1')
+ assert.equal((await one("select count(*) from snapflare_direct.canonical_recovery_candidates where object_key=$1",[key])).count,'0')
+ assert.equal((await one("select count(*) from snapflare_gc.candidates where victim=$1",[abandonedKey])).count,'0')
+ console.log('PASS direct canonical original: scoped binding, freeze, actual worker no original PUT, atomic receipt, lost ACK, GC protection, recovery audit')
 }
 
 async function gcChecks(old,current,sid){
@@ -420,6 +484,7 @@ async function test(){
   assert.deepEqual(objects.get(rotatedAssets.find(x=>x.branch_type==='original').object_key),rotated)
   console.log('PASS matching JPEG entropy 1600/4000/6000; EXIF privacy, original, thumb, watermark and rotation')
   await requester.end()
+  await canonicalIntakeChecks()
   console.log('PASS same worker watermark publish, no repeat render, latest version, disable, GC manifest')
   console.log('PASS real CLI + PG17 + Sharp; fake S3; successful initial, failed PUT, rollback, replay, replacement, checksum retry cap, cleanup',{reads,replay})
 }

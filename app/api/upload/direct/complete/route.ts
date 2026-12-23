@@ -1,3 +1,4 @@
+import { isCanonicalOriginalSource } from '@/lib/r2CanonicalOriginal'
 import { HeadObjectCommand } from '@aws-sdk/client-s3'
 
 import { requireAdminApiAuth } from '@/lib/auth/session'
@@ -18,7 +19,7 @@ export async function POST(req: Request) {
 
     const { data: session, error: sessionError } = await supabase
       .from('upload_sessions')
-      .select('id, project_id, target_photo_id, file_name, source_bucket_name, source_object_key, file_size_bytes, status, classification, upload_decision, matched_photo_id')
+      .select('id, project_id, target_photo_id, file_name, source_bucket_name, source_object_key, file_size_bytes, checksum_sha256, status, classification, upload_decision, matched_photo_id')
       .eq('id', sessionId)
       .maybeSingle()
 
@@ -51,10 +52,14 @@ export async function POST(req: Request) {
       return Response.json({ success: false, error: 'Upload source is missing' }, { status: 400 })
     }
 
+    const canonical=isCanonicalOriginalSource(session.project_id,session.target_photo_id,session.file_name,session.source_object_key)
     const head = await r2.send(new HeadObjectCommand({
       Bucket: String(session.source_bucket_name),
       Key: String(session.source_object_key),
+      ...(canonical?{ChecksumMode:'ENABLED'}:{}),
     }))
+    if (canonical && head.ChecksumSHA256!==Buffer.from(session.checksum_sha256,'hex').toString('base64'))
+      return Response.json({success:false,error:'Uploaded object checksum unavailable or mismatched'},{status:409})
 
     const remoteSize = Number(head.ContentLength ?? 0)
     if (remoteSize !== Number(session.file_size_bytes)) {
