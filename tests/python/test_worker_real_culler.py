@@ -1,0 +1,37 @@
+"""Exercise the real burst-grouping logic with synthetic reports and stubbed CV."""
+import importlib.util
+import pathlib
+import resource
+import sys
+import types
+import unittest
+from unittest.mock import patch
+import numpy as np
+import test_worker_bounded as fixtures
+ROOT=pathlib.Path(__file__).resolve().parents[2]
+for module in ('cv2','mediapipe'):
+ sys.modules.setdefault(module,types.ModuleType(module))
+scene=types.ModuleType('retouch_v3.scene_sync');scene.compute_scene_fingerprint=lambda *a:np.array([1.0],dtype=np.float32)
+sys.modules['retouch_v3.scene_sync']=scene
+spec=importlib.util.spec_from_file_location('quality_cull_real',ROOT/'ai-lab/realtime_pipeline/quality_cull.py')
+quality=importlib.util.module_from_spec(spec);sys.modules[spec.name]=quality;spec.loader.exec_module(quality)
+
+def report(i):
+ return quality.FrameQualityReport(photo_id=str(i),source_path=None,timestamp=i*0.1,width=100,height=100,blink_state='clear',primary_face_count=1,total_face_count=1,face_sharpness=float(10+i%7),global_sharpness=10,eye_open_score=90,expression_score=70,exposure_score=80,raw_quality_score=80,fingerprint=np.array([1.0],dtype=np.float32))
+
+class RealGroupingTest(unittest.TestCase):
+ def test_500_streamed_reports_match_single_uninterrupted_culler(self):
+  baseline=quality.BurstCullerSession(max_gap_sec=2.5,max_burst_span_sec=5.5,max_burst_size=7,burst_sim_threshold=.85,drop_single_blink=True)
+  bursts=[]
+  for i in range(500):bursts.extend(baseline.ingest(report(i)))
+  bursts.extend(baseline.flush());expected=[d for b in bursts for d in b['decisions']]
+  original=quality.analyze_frame_quality;quality.analyze_frame_quality=lambda image,landmarker,photo_id,timestamp,yunet_path:report(int(photo_id))
+  items=[{'photoId':str(i),'action':'cull','downloadUrl':'synthetic','timestamp':i*.1} for i in range(500)]
+  fixtures.Tracked.live=fixtures.Tracked.peak=0
+  try:
+   with patch.dict(sys.modules,{'realtime_pipeline.quality_cull':quality}),patch.object(fixtures.worker,'_download_photo_bytes',side_effect=lambda **kw:fixtures.Tracked()):
+    result=fixtures.worker.process_claimed_job({'leaseId':'synthetic','items':items,'cull':True,'retouch':False},'https://invalid','dummy',types.SimpleNamespace(yunet_path=None),lambda:None)
+  finally: quality.analyze_frame_quality=original
+  self.assertEqual(result['cullDecisions'],expected);self.assertLessEqual(fixtures.Tracked.peak,1)
+  print('synthetic_500_worker_maxrss_native_units=',resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+if __name__=='__main__':unittest.main()

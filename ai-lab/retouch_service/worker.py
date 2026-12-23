@@ -32,6 +32,7 @@ from typing import Any
 
 from retouch_v3.version import ENGINE_VERSION
 from .pipeline import RetouchEngineAdapter, RetouchRequestOptions, decode_bytes_to_srgb
+from .r2_url_policy import require_signed_r2_url
 
 DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
 
@@ -108,9 +109,18 @@ def _http_json(
         return exc.code, parsed
 
 
+class _NoImageRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise RuntimeError('Image redirects are not allowed')
+
+
+def _image_opener() -> Any:
+    return urllib.request.build_opener(_NoImageRedirect())
+
+
 def _upload_staged_jpeg(upload_url: str, jpeg_bytes: bytes, timeout: float = 90.0) -> None:
     req = urllib.request.Request(
-        upload_url,
+        require_signed_r2_url(upload_url),
         data=jpeg_bytes,
         method="PUT",
         headers={
@@ -119,7 +129,7 @@ def _upload_staged_jpeg(upload_url: str, jpeg_bytes: bytes, timeout: float = 90.
             "User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _image_opener().open(req, timeout=timeout) as resp:
         if resp.status < 200 or resp.status >= 300:
             raise RuntimeError(f"R2 upload returned HTTP {resp.status}")
 
@@ -131,17 +141,21 @@ def _download_photo_bytes(
     worker_key: str,
     timeout: float = 90.0,
 ) -> bytes:
-    full_url = (
-        urllib.parse.urljoin(server_url + "/", download_url.lstrip("/"))
-        if download_url.startswith("/")
-        else download_url
-    )
-    headers = {"User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}"}
     if requires_worker_auth:
-        headers["X-Snapflare-Worker-Key"] = worker_key
-    req = urllib.request.Request(full_url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        raise ValueError('Legacy web image proxy disabled; migrate original to R2')
+    url = require_signed_r2_url(download_url)
+    headers = {"User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}"}
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    limit = 128 * 1024 * 1024
+    with _image_opener().open(req, timeout=timeout) as resp:
+        length = resp.headers.get('Content-Length')
+        if length and int(length) > limit:
+            raise ValueError('Original exceeds worker size limit')
+        raw = resp.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('Original exceeds worker size limit')
+        return raw
+
 
 
 def process_claimed_job(
@@ -165,37 +179,21 @@ def process_claimed_job(
         flush=True,
     )
 
-    downloaded: dict[str, bytes] = {}
+    # Keep only one original/decoded image at a time; the burst culler retains
+    # compact reports and its unfinished group, not image payloads.
     failed_ids: list[str] = []
-
-    for idx, item in enumerate(items, start=1):
-        pid = str(item["photoId"])
-        fname = str(item.get("fileName") or pid)
-        try:
-            t0 = time.perf_counter()
-            raw = _download_photo_bytes(
-                server_url=server_url,
-                download_url=str(item["downloadUrl"]),
-                requires_worker_auth=bool(item.get("requiresWorkerAuth")),
-                worker_key=worker_key,
-            )
-            downloaded[pid] = raw
-            dt_ms = (time.perf_counter() - t0) * 1000
-            print(
-                f"  [{idx}/{len(items)}] 下载原图 {fname} ({len(raw) / 1024 / 1024:.2f} MB, {dt_ms:.0f} ms)",
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"  [{idx}/{len(items)}] 下载失败 {fname}: {exc}", flush=True)
-            failed_ids.append(pid)
-
     cull_decisions: list[dict[str, Any]] = []
     retouch_targets: list[dict[str, Any]] = []
+    cull_items = [it for it in items if it.get("action") == "cull"]
+    direct_retouch_items = [it for it in items if it.get("action") == "retouch"]
 
-    cull_items = [it for it in items if it.get("action") == "cull" and str(it["photoId"]) in downloaded]
-    direct_retouch_items = [
-        it for it in items if it.get("action") == "retouch" and str(it["photoId"]) in downloaded
-    ]
+    def download(item: dict[str, Any]) -> bytes:
+        return _download_photo_bytes(
+            server_url=server_url,
+            download_url=str(item["downloadUrl"]),
+            requires_worker_auth=bool(item.get("requiresWorkerAuth")),
+            worker_key=worker_key,
+        )
 
     if cull_items:
         from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
@@ -213,7 +211,9 @@ def process_claimed_job(
         for it in cull_items:
             pid = str(it["photoId"])
             try:
-                rgb_u8, _ = decode_bytes_to_srgb(downloaded[pid], max_edge=1600)
+                raw = download(it)
+                rgb_u8, _ = decode_bytes_to_srgb(raw, max_edge=1600)
+                del raw
                 ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
                 rep = analyze_frame_quality(
                     rgb_u8,
@@ -223,9 +223,13 @@ def process_claimed_job(
                     yunet_path=adapter.yunet_path,
                 )
                 bursts.extend(culler.ingest(rep))
+                del rgb_u8
             except Exception as exc:
-                print(f"  筛选失败 {pid}: {exc}", flush=True)
+                print(f"  筛选失败 {pid}: {type(exc).__name__}", flush=True)
                 failed_ids.append(pid)
+            finally:
+                raw = None
+                rgb_u8 = None
         bursts.extend(culler.flush())
         cull_decisions = [d for b in bursts for d in b["decisions"]]
 
@@ -263,7 +267,10 @@ def process_claimed_job(
                     session_id=session_id,
                     timestamp=float(it["timestamp"]) if it.get("timestamp") is not None else None,
                 )
-                res = adapter.process_bytes(downloaded[pid], opts)
+                # Winners are re-fetched rather than retaining every original in RAM.
+                raw = download(it)
+                res = adapter.process_bytes(raw, opts)
+                del raw
                 route = (res.params.get("scene_route") or {}).get("route", "default")
                 print(
                     f"  [修图 {idx}/{len(retouch_targets)}] {fname} -> route={route}, "
@@ -299,8 +306,11 @@ def process_claimed_job(
 
                 retouched_photos.append({"photoId": pid, "payload": payload_obj})
             except Exception as exc:
-                print(f"  [修图失败] {fname}: {exc}", flush=True)
+                print(f"  [修图失败] {fname}: {type(exc).__name__}", flush=True)
                 failed_ids.append(pid)
+            finally:
+                raw = None
+                res = None
 
     return {
         "leaseId": lease_id,

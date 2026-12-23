@@ -180,38 +180,14 @@ export async function resolveOriginalDownloadForWorker(
 ): Promise<{ url: string; requiresWorkerAuth: boolean }> {
   const provider = String(fileRow.storage_provider || '').trim().toLowerCase()
   const objectKey = String(fileRow.object_key || '').trim()
-  const proxyUrl = `/api/retouch-worker/file?projectId=${encodeURIComponent(projectId)}&photoId=${encodeURIComponent(photoId)}${allowDisplay ? '&cullOnly=1' : ''}`
-  if (provider === 'local') return { url: proxyUrl, requiresWorkerAuth: true }
+  if (provider !== 'r2' || !objectKey) throw new Error('Original is not available in R2; migrate it before using the worker')
+  const bucket = String(fileRow.bucket_name || process.env.R2_BUCKET_NAME || '')
+  const base = (process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/, '')
+  const key = base && objectKey.startsWith(`${base}/`) ? objectKey.slice(base.length + 1) : objectKey
+  if (!bucket || !key || /^https?:\/\//i.test(key)) throw new Error('R2 object reference unavailable')
+  const signed = await getSignedUrl(r2, new GetObjectCommand({ Bucket: bucket, Key: key }), { expiresIn: 300 })
+  return { url: signed, requiresWorkerAuth: false }
 
-  if (provider === 'r2' && objectKey) {
-    const bucket = String(fileRow.bucket_name || process.env.R2_BUCKET_NAME || '')
-    const base = (
-      process.env.R2_PUBLIC_BASE_URL ||
-      process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL ||
-      ''
-    ).replace(/\/+$/, '')
-    const key = base && objectKey.startsWith(`${base}/`) ? objectKey.slice(base.length + 1) : objectKey
-    if (bucket && key && !key.startsWith('http://') && !key.startsWith('https://')) {
-      try {
-        const signed = await getSignedUrl(r2, new GetObjectCommand({ Bucket: bucket, Key: key }), {
-          expiresIn: 300,
-        })
-        return { url: signed, requiresWorkerAuth: false }
-      } catch {
-        // Fall through to public URL or server proxy
-      }
-    }
-  }
-
-  const publicUrl = resolvePhotoPublicUrl(fileRow as Record<string, unknown>)
-  if (publicUrl && (publicUrl.startsWith('http://') || publicUrl.startsWith('https://'))) {
-    return { url: publicUrl, requiresWorkerAuth: false }
-  }
-
-  return {
-    url: proxyUrl,
-    requiresWorkerAuth: true,
-  }
 }
 
 export async function readOriginalPhotoBufferForWorker(
