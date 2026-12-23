@@ -147,18 +147,28 @@ export class PhotoJobQueue {
     return uploads.concat(runs.flatMap(run => run.jobs))
   }
 
+  hasFollowingFrames(batch:PhotoJob[]) {
+    const first=batch[0]
+    return first?.cull && this.pending(first.projectId).some(j=>j.cull && j.folderId===first.folderId &&
+      j.runId===first.runId && j.retouch===first.retouch && j.retryAt<=Date.now() && !batch.includes(j))
+  }
+
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
   batch(now: number, excludeKeys?: ReadonlySet<string>) {
-    const due = this.pending()
+    const pending=this.pending()
+    const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId])
+    // Do not hand a later page of the same burst stream to another poller.
+    const active=new Set(pending.filter(j=>j.cull && excludeKeys?.has(`${j.projectId}:${j.photoId}:${j.originalId}`)).map(stream))
+    const due = pending
       .filter(
         j =>
-          j.retryAt <= now &&
+          j.retryAt <= now && !active.has(stream(j)) &&
           (!excludeKeys || !excludeKeys.has(`${j.projectId}:${j.photoId}:${j.originalId}`)),
       )
       .sort((a, b) => a.queuedAt - b.queuedAt)
     const groups = new Map<string, PhotoJob[]>()
     for (const j of due) {
-      const id = JSON.stringify([j.projectId, j.folderId, j.cull, j.retouch, j.runId])
+      const id = stream(j)
       const group = groups.get(id) ?? []
       if (group.length < (j.runId && !j.cull ? 3 : 14)) group.push(j)
       groups.set(id, group)

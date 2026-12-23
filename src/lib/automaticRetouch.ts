@@ -143,6 +143,7 @@ export type ClaimedWorkerBatch = {
   sessionId: string
   cull: boolean
   retouch: boolean
+  moreFrames: boolean
   forceRetouch: boolean
   config: ReturnType<typeof extractProjectAiRetouchConfig>
   items: Array<{
@@ -277,12 +278,13 @@ export async function claimWorkerBatch(
     } catch { failures.push(job) }
   }
   if(failures.length)await queue.acknowledgeBatch(failures,{done:new Set()})
+  const moreFrames=cull && queue.hasFollowingFrames(batch)
   const lease=createWorkerLease(candidates.map(x=>x.job),workerName)
   try {
     if(candidates.length)await aiDB(async db=>{
       for(const {job,spec,item} of candidates){
         const {rows}=await db.query('SELECT snapflare_ai.reserve($1,$2,$3,$4) AS state',
-          [lease.leaseId,worker,Math.floor((lease.expiresAt-lease.claimedAt)/1000),spec])
+          [lease.leaseId,worker,Math.floor((lease.expiresAt-lease.claimedAt)/1000),{...spec,moreFrames,timestamp:item.timestamp}])
         switch(rows[0].state){
           case 'ok':activeJobs.push(job);items.push(item);break
           case 'busy':break
@@ -312,6 +314,7 @@ export async function claimWorkerBatch(
     sessionId: `project-${projectId}`,
     cull: items.some((i) => i.action === 'cull'),
     retouch,
+    moreFrames,
     forceRetouch: manual?.forceRetouch === true,
     config,
     items,
@@ -320,7 +323,7 @@ export async function claimWorkerBatch(
 
 export async function completeWorkerBatch(body:Record<string,unknown>,worker:string){
   const {lease,batch,done,result}=await publishResults(body,worker)
-  invalidateProjectReadCaches(batch[0].projectId)
+  if(batch.length)invalidateProjectReadCaches(batch[0].projectId)
   await queue.acknowledgeBatch(batch,{done})
   releaseWorkerLease(lease)
   return result

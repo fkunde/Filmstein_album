@@ -38,7 +38,7 @@ const adapter={from(t){
     where.push(col+'='+(inList?'any($'+values.length+')':'$'+values.length))
   }
   assert.ok(['photos','photo_files','projects'].includes(t))
-  async function run(){return {data:await rows('select * from '+t+' where '+where.join(' AND '),values)}}
+  async function run(){return {data:JSON.parse(JSON.stringify(await rows('select * from '+t+' where '+where.join(' AND '),values)))}}
   return {select(){return this},eq(k,v){push(k,v,false);return this},in(k,v){push(k,v,true);return this},
     is(){return this},not(){return this},or(){return this},order(){return this},then(resolve,reject){return run().then(resolve,reject)},
     async maybeSingle(){return {data:(await run()).data[0]}}}
@@ -48,17 +48,31 @@ async function entry(){
  export {POST as claim} from './app/api/retouch-worker/claim/route'
  export {POST as prepare} from './app/api/retouch-worker/prepare/route'
  export {POST as complete} from './app/api/retouch-worker/complete/route'
- export {enqueueManual} from './src/lib/automaticRetouch'
+ export {POST as submit,GET as progress} from './app/api/projects/[id]/ai-retouch/route'
  `},platform:'node',bundle:true,format:'cjs',write:false,external:['pg','@aws-sdk/*','server-only'],
  plugins:[{name:'doubles',setup(build){
+  build.onResolve({filter:/auth\/(projectPermissions|session)$/},()=>({path:'auth',external:true}))
   build.onResolve({filter:/supabase\/server$|projectReadCache$/},a=>({path:a.path.includes('supabase')?'adapter':'cache',external:true}))
  }}]})
  const mod={exports:{}}
- new Function('module','exports','require',js.outputFiles[0].text)(mod,mod.exports,k=>({'server-only':{},adapter:{supabase:adapter},cache:{invalidateProjectReadCaches(){}}})[k]??require(k))
+ const auth={requireAdminApiAuth:async()=>({username:'fixture'}),
+    getProjectPermissionContext:async(_user,id)=>({exists:true,canAccessProject:true,canManageProject:id!=='forbidden'})}
+ new Function('module','exports','require',js.outputFiles[0].text)(mod,mod.exports,k=>({'server-only':{},auth,adapter:{supabase:adapter},cache:{invalidateProjectReadCaches(){}}})[k]??require(k))
  return mod.exports
 }
 const identity={workerName:'fixture',engineVersion:'test'}
 let api
+async function submit(id,photoIds,status=202,extra={}){
+ const response=await api.submit(new Request('https://web.invalid/api/projects/'+id+'/ai-retouch',{method:'POST',
+   body:JSON.stringify({action:'cull_and_retouch',photoIds,autoRetouchWinners:false,...extra})}),{params:Promise.resolve({id})})
+ assert.equal(response.status,status)
+ return response.json()
+}
+async function progress(id,runId){
+ const response=await api.progress(new Request('https://web.invalid/api/projects/'+id+'/ai-retouch?progress=1'),{params:Promise.resolve({id})})
+ assert.equal(response.status,200)
+ return (await response.json()).runs.find(r=>r.id===runId)
+}
 async function request(endpoint,body,expected=200,secret='fixture-key',protocol='r2-v2'){
  const json=JSON.stringify(body)
  const res=await api[endpoint](new Request('https://web.invalid/api/retouch-worker/'+endpoint,{method:'POST',
@@ -157,7 +171,10 @@ async function main(){
  assert.equal(current.is_published,true)
  assert.equal(current.metadata.ai_retouch.version_no,2)
  assert.equal((await request('claim',identity)).job,null)
- const manual=async()=>api.enqueueManual({projectId:project,config:{preset:'clean_tech_cool',intensity:1},cull:true,retouch:false,forceRetouch:false},[photo])
+ await submit('forbidden',[photo],403)
+ await submit(project,[photo],415,{image_base64:'AA'})
+ await submit(project,[photo],413,{data:'A'.repeat(262145)})
+ const manual=()=>submit(project,[photo])
  assert.equal((await manual()).queued,1)
  const cj=(await request('claim',identity)).job
  const result={...identity,leaseId:cj.leaseId,cullDecisions:[{photo_id:photo,status:'CULLED_BLINK',burst_id:1,burst_score:1,reason:'synthetic'}],retouchedPhotos:[],failedPhotoIds:[]}
@@ -169,6 +186,46 @@ async function main(){
  await request('complete',{...result,leaseId:stale.leaseId},409)
  await rows("update snapflare_ai.tasks set deadline=now()-interval '1 minute' where lease=$1",[stale.leaseId])
  await request('complete',{...result,leaseId:stale.leaseId},409)
+ // A completed database lease may carry an unfinished burst into the next
+ // claim. Only committed decisions advance progress, even after a web restart.
+ const album=randomUUID()
+ await rows('insert into projects(id,visual_settings) values($1,$2)',[album,{}])
+ const photos=Array.from({length:500},(_,i)=>'GP-BURST-'+String(i).padStart(4,'0'))
+ await rows("insert into photos(global_photo_id,project_id,updated_at) select pid,$1,now()+idx*interval '100 milliseconds' from unnest($2::text[]) with ordinality as x(pid,idx)",[album,photos])
+ await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at)
+ select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at
+ from photos cross join unnest(array['original','display']) b where project_id=$1::uuid`,[album])
+ await rows("update photos p set original_file_id=o.id,retouched_file_id=d.id from photo_files o,photo_files d where o.photo_id=p.global_photo_id and d.photo_id=p.global_photo_id and o.branch_type='original' and d.branch_type='display' and p.project_id=$1",[album])
+ const queued=await submit(album,photos)
+ assert.equal(queued.queued,500)
+ let committed=0,pages=0
+ while(committed<500){
+   let next=(await request('claim',identity)).job
+   // After restart the earlier stale-version task may be acknowledged as skipped first.
+   if(!next && pages===1)next=(await request('claim',identity)).job
+   assert.ok(next,'no job on page '+pages)
+   assert.equal(next.projectId,album)
+   assert.deepEqual(next.items.map(x=>x.photoId),photos.slice(committed,committed+14))
+   assert.equal(next.moreFrames,committed+14<500)
+   const delay=pages===0?3:0
+   const cullDecisions=next.items.slice(0,next.items.length-delay).map(x=>({photo_id:x.photoId,status:'SELECTED_BEST',burst_id:1,burst_score:1,reason:'synthetic'}))
+   const page={...identity,leaseId:next.leaseId,cullDecisions,retouchedPhotos:[],failedPhotoIds:[],deferredPhotoIds:next.items.slice(cullDecisions.length).map(x=>x.photoId)}
+   if(pages===0){
+     await request('complete',{...page,deferredPhotoIds:[photos[0]]},409)
+     assert.equal((await request('claim',identity)).job,null)
+   }
+   assert.equal((await request('complete',page)).persistedCulled,cullDecisions.length)
+   if(pages===0){
+     delete global.photoQueue;delete global.retouchWorkerLeases
+     api=await entry()
+     assert.equal((await progress(album,queued.runId)).remaining,489)
+   }
+   committed+=cullDecisions.length;pages++
+ }
+ assert.equal((await one("select count(*) from photos where project_id=$1 and metadata->'ai_cull' is not null",[album])).count,'500')
+ const finalRun=await progress(album,queued.runId)
+ assert.equal(finalRun.remaining,0);assert.equal(finalRun.failed,0);assert.equal(finalRun.skipped,0)
+ console.log('PASS 500 photos across '+pages+' actual PG-backed claims, deferred group and restart')
  await rows('set role snapflare_ai_api')
  await assert.rejects(rows('select * from public.photo_files'),/permission denied/)
  await assert.rejects(rows('select * from snapflare_ai.tasks'),/permission denied/)

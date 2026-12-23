@@ -4,20 +4,21 @@ import {isAbsolute} from 'node:path'
 import {Client} from 'pg'
 import {S3Client,GetObjectCommand,HeadObjectCommand,PutObjectCommand} from '@aws-sdk/client-s3'
 import {getSignedUrl} from '@aws-sdk/s3-request-presigner'
+import type {PhotoJob} from './photoJobQueue'
+import type {PhotoFileRow} from './photoVersions'
+import type {ProjectAiRetouchConfig} from '../data/mockData'
+
 // Path-style keeps the HTTPS hostname at account.r2.cloudflarestorage.com.
 const r2=new S3Client({region:'auto',forcePathStyle:true,
   endpoint:'https://'+process.env.R2_ACCOUNT_ID+'.r2.cloudflarestorage.com',
   credentials:{accessKeyId:process.env.R2_ACCESS_KEY_ID!,secretAccessKey:process.env.R2_SECRET_ACCESS_KEY!}})
-import type {PhotoJob} from './photoJobQueue'
-import type {PhotoFileRow} from './photoVersions'
-import type {ProjectAiRetouchConfig} from '../data/mockData'
 
 const branches=['original','display','thumb'] as const
 type Branch=typeof branches[number]
 type Descriptor={width:number;height:number;bytes:number;sha256:string}
 type Manifest=Record<Branch,Descriptor>
 type Spec=PhotoJob & {
-  action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
+  timestamp?:number; moreFrames?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
   preset:string; intensity:number; edge:string; keys:Record<Branch,string>; attemptKey:string
 }
 export function check(ok:unknown):asserts ok {if(!ok) throw Error('Rejected worker metadata')}
@@ -127,7 +128,7 @@ function unique(items:unknown,field:string,ids:Set<string>){
   return map
 }
 export async function publishResults(body:Record<string,unknown>,worker:string){
-  fields(body,['workerName','engineVersion','leaseId','retouchedPhotos','cullDecisions','failedPhotoIds'])
+  fields(body,['workerName','engineVersion','leaseId','retouchedPhotos','cullDecisions','failedPhotoIds','deferredPhotoIds'])
   const lease=body.leaseId
   check(typeof lease==='string')
   const read=async(db:Client):Promise<Task[]> => (await db.query('SELECT snapflare_ai.batch($1,$2) AS task',[lease,worker])).rows.map(x=>x.task)
@@ -138,9 +139,19 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
   check(Array.isArray(body.failedPhotoIds))
   const failed=new Set(body.failedPhotoIds)
   check(failed.size===body.failedPhotoIds.length && [...failed].every(id=>ids.has(id)))
+  const deferredIds=body.deferredPhotoIds??[]
+  check(Array.isArray(deferredIds) && deferredIds.length<=6 && deferredIds.length<ids.size)
+  const deferred=new Set(deferredIds)
+  if(deferred.size){
+    const ordered=tasks.map(t=>t.spec).filter(j=>j.action==='cull'&&!failed.has(j.photoId))
+      .sort((a,b)=>Number(a.timestamp)-Number(b.timestamp)||a.photoId.localeCompare(b.photoId))
+    check(deferredIds.length===deferred.size && ordered.length>=deferred.size &&
+      ordered.slice(-deferred.size).every(j=>j.moreFrames && deferred.has(j.photoId) && !decisions.has(j.photoId) && !edits.has(j.photoId)))
+  }
   const digest=hash(body)
   const outputs=tasks.map(({spec:s,manifest})=>{
     const pid=s.photoId,decision=decisions.get(pid),edit=edits.get(pid)
+    if(deferred.has(pid))return {deferred:true,digest}
     if(failed.has(pid)){check(!edit && (!decision || s.action==='cull'));return {failed:true,digest}}
     check(Boolean(decision)===(s.action==='cull'))
     if(decision){
@@ -174,6 +185,6 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
       for(const [i,t] of tasks.entries())await db.query('SELECT snapflare_ai.finish($1,$2,$3,$4)',[lease,worker,t.spec.photoId,outputs[i]])
     })
   }
-  return {lease,batch:tasks.map(t=>t.spec),done:new Set([...ids].filter(id=>!failed.has(id))),
+  return {lease,batch:tasks.map(t=>t.spec).filter(j=>!deferred.has(j.photoId)),done:new Set([...ids].filter(id=>!failed.has(id)&&!deferred.has(id))),
     result:{persistedRetouched:edits.size,persistedCulled:[...decisions.keys()].filter(k=>!failed.has(k)).length,failed:failed.size,errors:[]}}
 }

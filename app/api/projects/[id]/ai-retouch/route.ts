@@ -82,7 +82,27 @@ export async function POST(req: Request, context: RouteContext) {
     if (!permission.canManageProject)
       return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
 
-    const body = (await req.json()) as Record<string, unknown>
+    // No album control operation accepts an image. Bound chunked bodies too.
+    const reader=req.body?.getReader()
+    if(!reader)return Response.json({success:false,error:'Missing metadata'},{status:400})
+    const parts:Uint8Array[]=[]
+    let size=0
+    for(;;){
+      const {done,value}=await reader.read()
+      if(done)break
+      size+=value.byteLength
+      if(size>256*1024){
+        await reader.cancel().catch(()=>{})
+        return Response.json({success:false,error:'Too many photo IDs'},{status:413})
+      }
+      parts.push(value)
+    }
+    const raw=Buffer.concat(parts).toString('utf8')
+    if(/image_base64|json_b64/i.test(raw))return Response.json({success:false,error:'Images not accepted'},{status:415})
+    let body: Record<string, unknown>
+    try {body=JSON.parse(raw)}
+    catch {return Response.json({success:false,error:'Invalid metadata'},{status:400})}
+    if(!asRecord(body))return Response.json({success:false,error:'Invalid metadata'},{status:400})
     const action = String(body.action || '')
     if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1' &&
         ['retouch_photos', 'cull_and_retouch', 'save_config'].includes(action)) {

@@ -34,4 +34,29 @@ class RealGroupingTest(unittest.TestCase):
   finally: quality.analyze_frame_quality=original
   self.assertEqual(result['cullDecisions'],expected);self.assertLessEqual(fixtures.Tracked.peak,1)
   print('synthetic_500_worker_maxrss_native_units=',resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+ def test_500_across_real_claim_size_with_offset_bursts(self):
+  import contextlib,io
+  def frame(i):
+   r=report(i)
+   if i>=3:r.timestamp+=4
+   return r
+  c=quality.BurstCullerSession(max_gap_sec=2.5,max_burst_span_sec=5.5,max_burst_size=7,burst_sim_threshold=.85,drop_single_blink=True)
+  full=[]
+  for i in range(500):full.extend(c.ingest(frame(i)))
+  full.extend(c.flush())
+  expected=[(d['photo_id'],d['status'],d['burst_score']) for b in full for d in b['decisions']]
+  pending=[{'photoId':str(i),'action':'cull','downloadUrl':'synthetic','timestamp':frame(i).timestamp} for i in range(500)]
+  actual=[];deferred=0
+  with patch.dict(sys.modules,{'realtime_pipeline.quality_cull':quality}),patch.object(quality,'analyze_frame_quality',side_effect=lambda image,landmarker,photo_id,timestamp,yunet_path:frame(int(photo_id))),patch.object(fixtures.worker,'_download_photo_bytes',side_effect=lambda **kw:fixtures.Tracked()),contextlib.redirect_stdout(io.StringIO()):
+   while pending:
+    page=pending[:14]
+    result=fixtures.worker.process_claimed_job({'leaseId':'synthetic','items':page,'moreFrames':len(pending)>14,'cull':True,'retouch':False},'https://invalid','dummy',types.SimpleNamespace(yunet_path=None),lambda:None)
+    decisions=result['cullDecisions']
+    actual.extend((d['photo_id'],d['status'],d['burst_score']) for d in decisions)
+    self.assertTrue(decisions)
+    self.assertLessEqual(len(result['deferredPhotoIds']),6)
+    deferred+=len(result['deferredPhotoIds'])
+    pending=[i for i in page if i['photoId'] in result['deferredPhotoIds']]+pending[14:]
+  self.assertGreater(deferred,0)
+  self.assertEqual(expected,actual)
 if __name__=='__main__':unittest.main()

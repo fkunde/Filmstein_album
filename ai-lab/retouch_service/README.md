@@ -51,4 +51,4 @@ disposable cluster, Python Pillow, fake S3, synthetic engine, real HTTP handlers
 `python3 ai-lab/retouch_service/test_service.py`;
 `python3 -m unittest discover -s tests/python -p 'test_worker*.py'` (NumPy).
 These tests do not certify live R2, recognition quality, Linux packaging or production resources.
-The 500-report grouping test drives one continuous culler, not 500 independent HTTP claims.
+Separate 500-item tests compare paged burst grouping to a continuous baseline and exercise 36 HTTP claims with synthetic decisions.

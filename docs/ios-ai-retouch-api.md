@@ -1,7 +1,7 @@
 # Snapflare AI 自动修图与连拍优选 — iOS App 对接文档
 
 > **核心安全原则**：iOS App **不要直接连接服务器的 `8787` Python 端口**！  
-> 所有请求统一走线上 HTTPS 域名 **`https://snapflare.filmstein.com/api/...`**，直接复用 iOS 端现有的管理员长效 Token（`Authorization: Bearer <app_token>` 或 `X-Snapflare-App-Token`）。Next.js 鉴权通过后在内网 `127.0.0.1:8787` 零延迟转发给 Python 引擎，并自动完成 R2 存取、水印与原图保护。
+> 所有请求统一走线上 HTTPS 域名 **`https://snapflare.filmstein.com/api/...`**，直接复用 iOS 端现有的管理员长效 Token（`Authorization: Bearer <app_token>` 或 `X-Snapflare-App-Token`）。Web 仅接收受限任务元数据，Mac Worker 使用短期签名直接读写 R2。仅适用于 r2-v2 候选版，不代表线上已升级。
 
 ---
 
@@ -14,12 +14,12 @@ Authorization: Bearer <你的长效 App Token>
 
 ---
 
-## 二、三种接入方式（按业务场景自由组合）
+## 二、两种接入方式（按业务场景自由组合）
 
 ### 方式 1：即拍即传全自动（最推荐，iOS 几乎零改动）
 1. 在项目里打开 `ai_retouch.enabled = true` 与 `auto_on_upload = true`（通过下方接口或网页端开关开启）。
 2. iOS 端照常调用现有上传接口（`/api/upload` 或 `/api/upload/direct/*`）传原图即可。
-3. 服务端自动在后台调用 V5.1.2 引擎生成 1920px 精修图并存为新版本（`v2`），**初始原图 `v1` 100% 保留不覆盖**。
+3. Mac Worker 领取任务后生成全尺寸精修、展示图和缩略图，原子注册新版本，**初始原图 `v1` 100% 保留不覆盖**。
 4. iOS 刷新项目照片列表（`GET /api/projects/{projectId}`）时，每张照片会返回：
    - `originalUrl`：初始原图（v1）
    - `displayUrl`：当前精修展示图（v2）
@@ -45,7 +45,7 @@ Authorization: Bearer <token>
   "config": {
     "enabled": true,
     "auto_on_upload": true,
-    "auto_cull_bursts": true,
+    "cull_on_upload": true,
     "preset": "clean_tech_cool",
     "intensity": 1.0,
     "enable_crop_2a": true,
@@ -105,7 +105,7 @@ Content-Type: application/json
 通过 `GET /api/projects/{projectId}/ai-retouch?progress=1` 读取 `runs`。按 `id` 匹配提交时的 `runId`，用 `total - remaining` 显示进度。`remaining` 为零表示本批已结束，成功数为 `total - skipped - failed`。接口保留进行中的批次和最近一次完成结果。读取项目完整统计时省略 `progress=1`。
 
 #### 2.4 单张 / 批量 AI 精修（不剔图）
-只传一个 ID 默认同步返回修图结果。多张照片、未指定 ID 的项目待处理照片，或显式传入 `"background": true` 的修图请求均使用 2.3 的后台队列。手动任务使用提交时的修图设置，不受新上传照片自动处理开关影响。
+单张也必须走异步队列，202 只表示任务已保存。多张照片、未指定 ID 的项目待处理照片，或显式传入 `"background": true` 的修图请求均使用 2.3 的后台队列。手动任务使用提交时的修图设置，不受新上传照片自动处理开关影响。
 ```json
 {
   "action": "retouch_photos",
@@ -113,7 +113,7 @@ Content-Type: application/json
 }
 ```
 
-#### 2.5 无损还原为初始原图（删除 AI 生成的 v2，恢复 v1）
+#### 2.5 无损还原为初始原图（将 AI 版本移到回收站，恢复剩余版本）
 ```json
 {
   "action": "revert_photos",
@@ -131,21 +131,9 @@ Content-Type: application/json
 
 ---
 
-### 方式 3：本地照片入库前「即时单张试修预览」（不入库不占 R2）
+### 旧客户端兼容
 
-如果 iOS 想在上传前先预览单张本地照片的 AI 修图效果，可直接传 JPEG 二进制流：
-
-```http
-POST https://snapflare.filmstein.com/api/ai/retouch/preview?intensity=1.0&enable_crop_2a=true&enable_screen_moire=true&return_mode=jpeg
-Authorization: Bearer <token>
-Content-Type: image/jpeg
-<JPEG 二进制数据>
-```
-- 直接返回 `Content-Type: image/jpeg`（1920px 精修预览图，可直接 `UIImage(data: data)` 渲染）；
-- 响应头附带：`X-Snapflare-Engine: v5.1.2`、`X-Snapflare-Timing-Ms`、`X-Snapflare-QC-Passed: true`。
-- 若需要同时拿到可解释 JSON 参数，把 `return_mode=json_b64` 即可。
-
----
+不再接受上传本地照片到 AI 预览代理。旧预览接口鉴权后返回 410，客户端应隐藏入口、先用直传接口将照片入库，再提交相册任务。不要将图片或 Base64 放入 AI 请求，不得将 Mac Worker 密钥发往 iOS。离线时显示排队中，禁用时提示暂停；不要把排队成功显示为修图成功。
 
 ## 三、Swift 调用参考片段
 
@@ -168,16 +156,6 @@ func runAiRetouch(projectId: String, photoIds: [String], token: String) async th
     }
 }
 
-func previewLocalPhoto(jpegData: Data, token: String, intensity: Double = 1.0) async throws -> Data {
-    let url = URL(string: "https://snapflare.filmstein.com/api/ai/retouch/preview?intensity=\(intensity)&return_mode=jpeg")!
-    var req = URLRequest(url: url)
-    req.httpMethod = "POST"
-    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-    req.httpBody = jpegData
-    let (data, _) = try await URLSession.shared.data(for: req)
-    return data
-}
 ```
 
 ### iOS UI 建议

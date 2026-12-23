@@ -52,7 +52,7 @@ BEGIN
  IF NOT FOUND OR (j->>'retouch'='true' AND src.branch_type<>'original') THEN RETURN 'stale'; END IF;
  UPDATE tasks SET finished=now() WHERE pid=k AND finished IS NULL AND deadline<=clock_timestamp();
  IF EXISTS(SELECT FROM tasks WHERE pid=k AND finished IS NULL) THEN RETURN 'busy'; END IF;
- IF EXISTS(SELECT FROM tasks WHERE pid=k AND spec->>'attemptKey'=j->>'attemptKey' AND receipt IS NOT NULL AND receipt->>'failed' IS DISTINCT FROM 'true') THEN RETURN 'done'; END IF;
+ IF EXISTS(SELECT FROM tasks WHERE pid=k AND spec->>'attemptKey'=j->>'attemptKey' AND receipt IS NOT NULL AND receipt->>'failed' IS DISTINCT FROM 'true' AND receipt->>'deferred' IS DISTINCT FROM 'true') THEN RETURN 'done'; END IF;
  IF (SELECT count(*) FROM tasks WHERE pid=k AND spec->>'attemptKey'=j->>'attemptKey')>=4 THEN RETURN 'exhausted'; END IF;
  INSERT INTO tasks(lease,pid,project,identity_hash,deadline,spec,snapshot,changed)
  VALUES(l,k,p.project_id,worker,clock_timestamp()+make_interval(secs=>least(seconds,600)),j,snapflare_direct.live_ids(k),p.updated_at);
@@ -80,7 +80,7 @@ DECLARE t tasks; p public.photos; a jsonb; b text; v int; fid uuid; disp uuid; m
  status text; prefs jsonb; bucket_name_ text; fname text; r jsonb:=result->'edit'; c jsonb:=result->'decision';
 BEGIN
  SELECT * INTO STRICT t FROM tasks WHERE lease=l AND pid=k AND identity_hash=worker AND finished IS NULL AND deadline>clock_timestamp() FOR UPDATE;
- IF result->>'failed'='true' THEN UPDATE tasks SET finished=now(),receipt=result WHERE lease=l AND pid=k; RETURN; END IF;
+ IF result->>'failed'='true' OR (result->>'deferred'='true' AND t.spec->>'moreFrames'='true' AND t.spec->>'action'='cull') THEN UPDATE tasks SET finished=now(),receipt=result WHERE lease=l AND pid=k; RETURN; END IF;
  SELECT * INTO STRICT p FROM public.photos WHERE global_photo_id=k AND project_id=t.project FOR UPDATE;
  IF p.upload_source='customer_qr' OR p.metadata->>'bin_id' IS NOT NULL OR p.metadata#>>'{pending_upload,status}' IN ('uploading','uploaded','processing')
  OR p.updated_at IS DISTINCT FROM t.changed OR p.original_file_id IS DISTINCT FROM (t.spec->>'originalId')::uuid

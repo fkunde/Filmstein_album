@@ -26,6 +26,7 @@ import platform
 import socket
 import sys
 import time
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,11 +66,12 @@ def _save_env_file(path: Path, server_url: str, worker_key: str) -> None:
         f'SNAPFLARE_SERVER_URL="{server_url}"\n'
         f'SNAPFLARE_WORKER_KEY="{worker_key}"\n'
     )
-    path.write_text(content, encoding="utf-8")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as tmp:
+        tmp.write(content)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def _normalize_server_url(raw: str) -> str:
@@ -78,6 +80,10 @@ def _normalize_server_url(raw: str) -> str:
         return ""
     if not url.startswith("http://") and not url.startswith("https://"):
         url = "https://" + url
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or parsed.path):
+        raise ValueError("Use the HTTPS origin of the Snapflare server")
     return url
 
 
@@ -264,6 +270,7 @@ def process_claimed_job(
 
     # Keep only one original/decoded image at a time; the burst culler retains
     # compact reports and its unfinished group, not image payloads.
+    deferred_ids: list[str] = []
     failed_ids: list[str] = []
     cull_decisions: list[dict[str, Any]] = []
     retouch_targets: list[dict[str, Any]] = []
@@ -317,7 +324,13 @@ def process_claimed_job(
             finally:
                 raw = None
                 rgb_u8 = None
-        bursts.extend(culler.flush())
+        # The next claim replays at most six incomplete tail frames from R2.
+        # No tentative winner is published, nor is the tail counted as failed.
+        # A full seven-frame burst cannot accept another frame.
+        tail = culler.flush()
+        if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (bursts or failed_ids):
+            deferred_ids = [str(d["photo_id"]) for d in tail.pop()["decisions"]]
+        bursts.extend(tail)
         cull_decisions = [d for b in bursts for d in b["decisions"]]
 
         selected_n = 0
@@ -386,6 +399,7 @@ def process_claimed_job(
         "cullDecisions": cull_decisions,
         "retouchedPhotos": retouched_photos,
         "failedPhotoIds": sorted(set(failed_ids)),
+        "deferredPhotoIds": deferred_ids,
     }
 
 
@@ -411,7 +425,7 @@ def _resolve_credentials(args: argparse.Namespace) -> tuple[str, str]:
         prompted = True
         key = getpass.getpass("请输入网页后台生成的连接密钥 (Worker Key，输入时不回显): ").strip()
 
-    if not server or not key:
+    if not server or not key or any(c in key for c in ('\n', '\r', '"')):
         print("错误：必须提供访问地址和连接密钥。", file=sys.stderr)
         sys.exit(2)
 
