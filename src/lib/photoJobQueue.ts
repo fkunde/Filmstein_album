@@ -189,7 +189,7 @@ export class PhotoJobQueue {
   }
 
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
-  batch(now: number, excludeKeys?: ReadonlySet<string>, retouchBatchSize = RETOUCH_BATCH_DEFAULT) {
+  batch(now: number, excludeKeys?: ReadonlySet<string>, retouchBatchSize = RETOUCH_BATCH_DEFAULT, retouchOnly = false) {
     const retouchLimit = isRetouchBatchSize(retouchBatchSize) ? retouchBatchSize : RETOUCH_BATCH_DEFAULT
     const pending=this.pending()
     const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId])
@@ -198,7 +198,7 @@ export class PhotoJobQueue {
     const due = pending
       .filter(
         j =>
-          j.retryAt <= now && !active.has(stream(j)) &&
+          j.retryAt <= now && (!retouchOnly || !j.cull) && !active.has(stream(j)) &&
           (!excludeKeys || !excludeKeys.has(`${j.projectId}:${j.photoId}:${j.originalId}`)),
       )
       .sort((a, b) => a.queuedAt - b.queuedAt)
@@ -246,9 +246,9 @@ export class PhotoJobQueue {
     await this.saveRuns(projectId, [...retained, next])
   }
 
-  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now(), retouchBatchSize = RETOUCH_BATCH_DEFAULT): Promise<PhotoJob[]> {
+  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now(), retouchBatchSize = RETOUCH_BATCH_DEFAULT, retouchOnly = false): Promise<PhotoJob[]> {
     await this.load()
-    const batch = this.batch(now, excludeKeys, retouchBatchSize)
+    const batch = this.batch(now, excludeKeys, retouchBatchSize, retouchOnly)
     if (batch.length) this.lastWasManual = Boolean(batch[0].runId)
     return batch
   }

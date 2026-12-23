@@ -227,3 +227,10 @@ export function releaseWorkerLease(leaseId: string): ActiveLease | null {
   map.delete(leaseId)
   return lease
 }
+
+/** Retain the uncommitted remainder for claim/cancellation exclusion. */
+export function completeWorkerLeaseSubset(leaseId: string, ids: ReadonlySet<string>, remaining: number): void {
+  if (!remaining) { releaseWorkerLease(leaseId); return }
+  const lease=getLeasesMap().get(leaseId)
+  if(lease)lease.jobs=lease.jobs.filter(job=>!ids.has(job.photoId))
+}
