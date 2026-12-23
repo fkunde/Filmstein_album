@@ -45,6 +45,7 @@ interface PhotoGridProps {
   onToggleClientMark?: (photo: Photo) => Promise<void> | void;
   onRemoveClientMark?: (photo: Photo, viewerSessionId: string) => Promise<void> | void;
   onToggleAdminColorTag?: (photoId: string, color: "red" | "green" | "blue" | "yellow" | "purple") => void;
+  aiEngineOnline?: boolean;
   onAiRetouchChanged?: () => Promise<void> | void;
 }
 
@@ -71,6 +72,7 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
   onToggleClientMark,
   onRemoveClientMark,
   onToggleAdminColorTag,
+  aiEngineOnline = false,
   onAiRetouchChanged,
 }: PhotoGridProps) => {
   const tr = useTranslator();
@@ -311,7 +313,8 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
             onMarkPrinted={onMarkPrinted}
             onToggleClientMark={onToggleClientMark}
             onRemoveClientMark={onRemoveClientMark}
-            onAiRetouchChanged={onAiRetouchChanged}
+            aiEngineOnline={aiEngineOnline}
+          onAiRetouchChanged={onAiRetouchChanged}
           />
         )}
       </>
@@ -364,6 +367,7 @@ const PhotoGrid = ({selectionControl,editReview,hiddenNames,shortcutsDisabled,re
           onMarkPrinted={onMarkPrinted}
           onToggleClientMark={onToggleClientMark}
           onRemoveClientMark={onRemoveClientMark}
+          aiEngineOnline={aiEngineOnline}
           onAiRetouchChanged={onAiRetouchChanged}
         />
       )}

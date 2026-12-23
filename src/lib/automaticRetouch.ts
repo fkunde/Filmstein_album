@@ -17,6 +17,7 @@ const runtime = globalThis as typeof globalThis & {
   photoQueue?: PhotoJobQueue
   ingesting?: Promise<void>
   photoTimer?: NodeJS.Timeout
+  queueControl?: Promise<unknown>
 }
 // Next dev may retain a queue from before manual processing was introduced.
 if (runtime.photoQueue && typeof runtime.photoQueue.addManual !== 'function') {
@@ -62,10 +63,42 @@ export async function pendingPhotoIds(projectId: string) {
   return new Set(queue.pending(projectId).map((j) => j.photoId))
 }
 
-export async function photoQueueStatus(projectId: string) {
-  if(process.env.SNAPFLARE_DATABASE_MODE==='postgres' && process.env.SNAPFLARE_RETOUCH_DISABLED!=='1')await ingest()
+// Claims and cancellation share a process-wide lock. Upload enqueue remains
+// serialized by PhotoJobQueue independently. PG leases protect restarts.
+function withQueueControl<T>(fn: () => Promise<T>): Promise<T> {
+  const next = (runtime.queueControl ?? Promise.resolve()).then(fn, fn)
+  runtime.queueControl = next.then(() => undefined, () => undefined)
+  return next
+}
+
+async function activePhotoIds(projectId: string) {
+  const keys = getLeasedPhotoKeys()
+  const active = new Set(queue.pending(projectId).filter(j => keys.has(`${j.projectId}:${j.photoId}:${j.originalId}`)).map(j => j.photoId))
+  if (process.env.SNAPFLARE_DATABASE_MODE === 'postgres') {
+    const rows = await aiDB(async db => (await db.query('SELECT pid FROM snapflare_ai.active_photos($1)',[projectId])).rows)
+    for (const row of rows) active.add(row.pid)
+  }
+  return active
+}
+
+export async function photoQueueStatus(projectId: string, details = false) {
+  if(process.env.SNAPFLARE_DATABASE_MODE==='postgres' && process.env.SNAPFLARE_RETOUCH_DISABLED!=='1')await withQueueControl(ingest)
   const pending = await pendingPhotoIds(projectId)
-  return { pending: pending.size, pendingIds: [...pending], runs: queue.progress(projectId) }
+  const active = details && pending.size ? await activePhotoIds(projectId) : new Set<string>()
+  const jobs = details ? queue.pending(projectId).sort((a,b)=>a.queuedAt-b.queuedAt).map(j=>({
+    photoId:j.photoId, cull:j.cull, retouch:j.retouch, manual:!!j.runId, queuedAt:j.queuedAt, attempts:j.attempts,
+    running:active.has(j.photoId)
+  })) : undefined
+  return { pending: pending.size, pendingIds: [...pending], runs: queue.progress(projectId), jobs }
+}
+
+export function cancelPhotoJobs(projectId: string, ids: string[] | null) {
+  return withQueueControl(async () => {
+    await queue.load()
+    if (process.env.SNAPFLARE_DATABASE_MODE === 'postgres' && process.env.SNAPFLARE_RETOUCH_DISABLED !== '1') await ingest()
+    const active = await activePhotoIds(projectId)
+    return queue.cancelPending(projectId, ids ? new Set(ids) : null, active)
+  })
 }
 
 export async function totalPendingQueueJobs(): Promise<number> {
@@ -164,7 +197,11 @@ function asRec(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-export async function claimWorkerBatch(
+export function claimWorkerBatch(workerName: string, engineVersion: string, worker: string) {
+  return withQueueControl(() => claimWorkerBatchLocked(workerName, engineVersion, worker))
+}
+
+async function claimWorkerBatchLocked(
   workerName: string,
   engineVersion: string,
   worker: string,

@@ -1,0 +1,30 @@
+name: AI queue candidate
+on:
+  push:
+    branches: [fix/ai-queue-controls-20261223]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lease-test:
+    if: github.ref == 'refs/heads/fix/ai-queue-controls-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Isolated PG17 tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common
+          if ! test -x /usr/lib/postgresql/17/bin/postgres; then
+            printf '\ncreate_main_cluster = false\n' | sudo tee -a /etc/postgresql-common/createcluster.conf
+            if ! apt-cache show postgresql-17 >/dev/null 2>&1; then
+              sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+              sudo apt-get update
+            fi
+            sudo apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17
+          fi
+      - run: PG_BIN=/usr/lib/postgresql/17/bin bash scripts/test/ai-queue-active-pg.sh

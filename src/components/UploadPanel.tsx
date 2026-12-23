@@ -8,6 +8,7 @@ import {parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
 import { checksumFile } from "@/lib/fileChecksum";
 import { runDirectUpload, type JsonReply } from "@/lib/directUploadTransport";
 import { runUploadSlots } from "@/lib/uploadSlots";
+import { sortUploadDetails } from "@/lib/uploadDetailOrder";
 import { planUploads, type NameDecision } from "@/lib/uploadPolicy";
 import AlbumCreator, { albumPath, type AlbumOption } from "./AlbumCreator";
 import type { ProjectType } from "@/data/mockData";
@@ -265,6 +266,7 @@ const UploadPanelContent = ({delivery, initialFiles,
   }, [runAnalyzeQueue]);
 
   const addFiles = useCallback((rawFiles: FileList | File[]) => {
+    if (!runningRef.current) setBatchInfo(null);
     const images=Array.from(rawFiles).filter(f=>f.size>0 && (f.type.startsWith("image/")||/\.(jpe?g|png|tiff?|dng|cr[23]|arw|nef|raw|heic|webp)$/i.test(f.name)));
     const packets=Array.from(rawFiles).filter(f=>/\.xmp$/i.test(f.name) && f.size>0 && f.size<=2097152);
     setIgnored(n=>n+rawFiles.length-images.length-packets.length);
@@ -420,8 +422,16 @@ const UploadPanelContent = ({delivery, initialFiles,
   const done=files.filter(f=>f.status==="Uploaded"||f.status==="Completed").length;
   const bytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.sizeBytes||0),0);
   const uploadedQueueBytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.uploadedBytes||0),0);
-  const progress=bytes?Math.round(uploadedQueueBytes/bytes*100):0;
-  const batchTransferred=batchInfo ? files.reduce((total,file)=>total+(batchInfo.ids.includes(file.id)?Math.min(file.sizeBytes||0,file.uploadedBytes||0):0),0) : 0;
+  const batchIds=useMemo(()=>new Set(batchInfo?.ids??[]),[batchInfo]);
+  const batchRows=batchInfo ? files.filter(f=>batchIds.has(f.id)) : files;
+  const batchTransferred=batchInfo ? batchRows.reduce((total,file)=>total+Math.min(file.sizeBytes||0,file.uploadedBytes||0),0) : 0;
+  const progress=batchInfo ? (batchInfo.totalBytes?Math.round(batchTransferred/batchInfo.totalBytes*100):0) : bytes?Math.round(uploadedQueueBytes/bytes*100):0;
+  const transferPhase=busy || batchInfo!==null;
+  const batchDone=batchRows.filter(f=>f.status==="Uploaded"||f.status==="Completed").length;
+  const batchUploading=batchRows.filter(f=>f.status==="Uploading"||f.status==="Processing").length;
+  const batchWaiting=batchRows.filter(f=>f.status==="Pending"||f.status==="Analyzing").length;
+  const batchFailed=batchRows.filter(f=>f.status==="Failed").length;
+  const batchSkipped=batchRows.filter(f=>f.status==="Skipped").length;
   const batchSeconds=batchInfo ? Math.max(0,(clock-batchInfo.startedAt)/1000) : 0;
   const batchSpeed=batchSeconds>=2 ? batchTransferred/batchSeconds : 0;
   const etaSeconds=batchInfo && batchSpeed>0 ? Math.ceil(Math.max(0,batchInfo.totalBytes-batchTransferred)/batchSpeed) : null;
@@ -445,7 +455,7 @@ const UploadPanelContent = ({delivery, initialFiles,
   };
   const clear=()=>{
     analyzeQueueRef.current=[]; uploadProgressRef.current={};
-    setSidecars({});setFiles([]);setIgnored(0);setLimit(8);
+    setSidecars({});setFiles([]);setIgnored(0);setLimit(8);setBatchInfo(null);
   };
   const close=()=>{
     if(busy){setMinimized(true);return}
@@ -455,6 +465,7 @@ const UploadPanelContent = ({delivery, initialFiles,
   const title=versions>0&&versions===counts.ready.length?"Upload retouched versions":versions?"Upload selected files":mode==="version"?"Upload retouched versions":publish && publishMode === "immediate" ? "Upload and publish" : "Upload photos";
   const problemSet=new Set(counts.problems);
   const sorted=[...counts.problems,...files.filter(f=>!problemSet.has(f)&&counts.conflicts.has(f.id)),...files.filter(f=>!problemSet.has(f)&&!counts.conflicts.has(f.id))];
+  const detailOrder=transferPhase ? sortUploadDetails(files) : sorted;
   if(minimized) return <button id="resume-upload" className="fixed bottom-5 right-5 z-40 w-64 rounded-xl border bg-card p-4 text-left text-sm shadow-lg" onClick={()=>setMinimized(false)}>
     <span className="block truncate font-semibold">{projectName}</span>
     {busy?tr("Uploading"):tr("View upload results")} · {done}/{files.length-counts.duplicates.size-counts.skipped.size}
@@ -504,8 +515,8 @@ const UploadPanelContent = ({delivery, initialFiles,
           <div className="flex justify-between gap-2 text-sm"><strong>{files.length} {tr("photos")} · {formatFileSize(bytes)}</strong>
             <button disabled={busy||reading>0} className="text-muted-foreground" onClick={clear}>{tr("Clear")}</button>
           </div>
-          <div className="grid grid-cols-4 gap-2">{sorted.slice(0,8).map(f=><LocalPreview key={f.id} file={f} remove={!busy?()=>handleRemove(f.id):undefined}/>)}</div>
-          <div aria-live="polite" className="space-y-2 text-xs">
+          {!transferPhase && <div className="grid grid-cols-4 gap-2">{sorted.slice(0,8).map(f=><LocalPreview key={f.id} file={f} remove={()=>handleRemove(f.id)}/>)}</div>}
+          {!transferPhase && <div aria-live="polite" className="space-y-2 text-xs">
             <p className="font-medium">{tr("Checked")} {files.filter(f=>f.status!=="Analyzing").length} / {files.length}</p>
             <div className="flex flex-wrap gap-2">
               <span className="rounded-md bg-emerald-50 px-2 py-1 text-emerald-800">{tr("New photos")} {counts.ready.length-versions}</span>
@@ -514,7 +525,13 @@ const UploadPanelContent = ({delivery, initialFiles,
               {!!counts.skipped.size&&<span className="rounded-md bg-muted px-2 py-1">{tr("Manually skipped")} {counts.skipped.size}</span>}
               {!!counts.problems.length&&<span className="rounded-md bg-amber-50 px-2 py-1 text-amber-900">{tr("Review needed")} {counts.problems.length}</span>}
             </div>
-          </div>
+          </div>}
+          {transferPhase && <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-4">
+            <span className="rounded-md bg-sky-50 px-2 py-1 text-sky-800">{tr("Uploading")} {batchUploading}</span>
+            <span className="rounded-md bg-muted px-2 py-1">{tr("Waiting to upload")} {batchWaiting}</span>
+            <span className="rounded-md bg-emerald-50 px-2 py-1 text-emerald-800">{tr("Transferred")} {batchDone}</span>
+            <span className="rounded-md bg-muted px-2 py-1">{tr("Failed")} {batchFailed}{batchSkipped>0 && <> · {tr("Skipped")} {batchSkipped}</>}</span>
+          </div>}
           {!busy&&!analyzing&&counts.conflicts.size>0&&<div className="space-y-2 rounded-lg border p-3 text-xs">
             <strong>{tr("Same name, different content")} · {counts.conflicts.size}</strong>
             <p className="text-muted-foreground">{tr("Versions keep their album and visibility. Only unique matches can be updated.")}</p>
@@ -524,15 +541,22 @@ const UploadPanelContent = ({delivery, initialFiles,
                 onClick={()=>decide(d)}>{tr(d==="separate"?"Keep all separately":d==="version"?"Update unique matches":"Skip all conflicts")}</button>)}
             </div>}
           </div>}
-          {(busy||done>0) && <div className="space-y-1 text-xs">
+          {transferPhase && <div className="space-y-1 text-xs">
             <progress className="h-1.5 w-full" max="100" value={progress}/>
-            {tr("Transferred")} {done} · {progress}% {busy && batchInfo && <> · {formatFileSize(batchTransferred)} / {formatFileSize(batchInfo.totalBytes)} · {formatSpeed(batchSpeed)} · ETA {etaSeconds === null ? "—" : `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s`}</>}
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-1 tabular-nums" role="status">
+              <span className="whitespace-nowrap">{tr("Transferred")} {batchDone} / {batchRows.length} · {progress}%</span>
+              {batchInfo && <>
+                <span className="text-right whitespace-nowrap">ETA {!busy || etaSeconds === null ? "—" : `${Math.floor(etaSeconds / 60)}m ${String(etaSeconds % 60).padStart(2,"0")}s`}</span>
+                <span className="whitespace-nowrap">{formatFileSize(batchTransferred)} / {formatFileSize(batchInfo.totalBytes)}</span>
+                <span className="text-right whitespace-nowrap">{formatSpeed(busy?batchSpeed:0)}</span>
+              </>}
+            </div>
             {done>0 && <p>{tr("Previews are processed in the background.")}</p>}
           </div>}
           <details open={counts.problems.length>0||counts.conflicts.size>0||busy} className="text-xs">
             <summary className="cursor-pointer font-medium">{tr("File details")} ({files.length})</summary>
             <div className="max-h-60 divide-y overflow-auto">
-            {sorted.slice(0,limit).map(f=><div key={f.id} className="flex flex-wrap items-center gap-2 py-2">
+            {detailOrder.slice(0,limit).map(f=><div key={f.id} className="flex flex-wrap items-center gap-2 py-2">
               {statusIcon(f.status)}
               <span className="min-w-0 flex-1 truncate" title={f.fileName}>{f.fileName}</span>
               <span>{tr(counts.duplicates.has(f.id)?"Duplicate":counts.skipped.has(f.id)?"Skipped":f.status)}</span>

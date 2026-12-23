@@ -216,3 +216,15 @@ cannot be safely decoded fail the job. No implicit downgrade of resolution.
   signed GET SHA, mismatched ETag DELETE (412), matching ETag DELETE and HEAD 404.
   Only this synthetic object was touched; no user data was read or removed.
   Keep actual GC in dry-run until the operator explicitly enables it.
+
+### AI queue controls (candidate, not deployed)
+The gallery only offers manual AI culling/retouch when the authenticated Mac
+worker heartbeat is online; the server also rejects manual enqueue offline.
+Revert-original and queue/worker management remain accessible. The queue lists
+waiting and leased items for the current project. Cancel one or clear currently
+waiting tasks; running leases and photos/R2/publication state are not modified.
+New uploads can introduce fresh automatic tasks. A private, read-only
+snapflare_ai.active_photos(uuid) function in migration 20261223120000 protects
+durable leases across web restarts; apply and verify it before deploying this
+candidate. Claim and cancellation share a server lock. Rollback removes only
+this function after rolling back the candidate application.

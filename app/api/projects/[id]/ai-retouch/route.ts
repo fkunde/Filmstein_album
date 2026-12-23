@@ -1,4 +1,4 @@
-import { enqueueManual, pendingPhotoIds, photoQueueStatus } from '@/lib/automaticRetouch'
+import { enqueueManual, pendingPhotoIds, photoQueueStatus, cancelPhotoJobs } from '@/lib/automaticRetouch'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import {
@@ -52,15 +52,16 @@ export async function GET(req: Request, context: RouteContext) {
     if (!permission.canAccessProject)
       return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
 
-    const progressOnly = new URL(req.url).searchParams.get('progress') === '1'
+    const query = new URL(req.url).searchParams
+    const progressOnly = query.get('progress') === '1'
     const [serviceHealth, queue, stats] = await Promise.all([
       checkRetouchServiceHealth(),
-      photoQueueStatus(id),
+      photoQueueStatus(id, query.get('queue') === '1'),
       progressOnly ? null : photoStats(id),
     ])
     const config = extractProjectAiRetouchConfig(permission.projectRow?.visual_settings)
     return Response.json(
-      { success: true, serviceHealth, config, stats: { ...stats, pending: queue.pending }, runs: queue.runs, pendingIds: queue.pendingIds },
+      { success: true, serviceHealth, config, stats: { ...stats, pending: queue.pending }, runs: queue.runs, pendingIds: queue.pendingIds, jobs: queue.jobs },
       { headers: { 'Cache-Control': 'private, no-store' } },
     )
   } catch (err) {
@@ -110,6 +111,18 @@ export async function POST(req: Request, context: RouteContext) {
     }
     const existingVisual = asRecord(permission.projectRow?.visual_settings) ?? {}
     const currentConfig = extractProjectAiRetouchConfig({ai_retouch: existingVisual.ai_retouch})
+
+    if (action === 'cancel_pending' || action === 'clear_pending') {
+      const ids = body.photoIds
+      if (action === 'cancel_pending' && (!Array.isArray(ids) || !ids.length ||
+          ids.some(pid => typeof pid !== 'string' || !pid.trim()))) {
+        return Response.json({success:false,error:'Invalid photoIds'},{status:400})
+      }
+      if (action === 'clear_pending' && ids !== undefined)
+        return Response.json({success:false,error:'Invalid clear request'},{status:400})
+      const result = await cancelPhotoJobs(id, action === 'clear_pending' ? null : [...new Set<string>(ids as string[])])
+      return Response.json({success:true,...result})
+    }
 
     if (action === 'save_config') {
       const nextConfig = extractProjectAiRetouchConfig({
@@ -168,6 +181,8 @@ export async function POST(req: Request, context: RouteContext) {
       : currentConfig
 
     if (screening || action==='retouch_photos') {
+      if (!(await checkRetouchServiceHealth()).online)
+        return Response.json({success:false,error:'Mac engine offline',code:'AI_WORKER_OFFLINE'},{status:503})
       const result = await enqueueManual({
         projectId: id,
         config: effectiveConfig,

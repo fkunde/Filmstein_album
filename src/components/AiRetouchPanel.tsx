@@ -15,12 +15,14 @@ type RunProgress = {
   remaining: number;
   skipped: number;
   failed: number;
+  cancelled?: number;
   cull: boolean;
   retouch: boolean;
 };
 type Mode = "screen" | "edit";
 type Scope = "selected" | "visible" | "group" | "project";
-type Tab = "settings" | "hidden" | "mac";
+type Tab = "settings" | "hidden" | "mac" | "queue";
+type QueueJob = { photoId:string; cull:boolean; retouch:boolean; manual:boolean; queuedAt:number; attempts:number; running:boolean };
 type WorkerKeyInfo = {
   hasKey: boolean;
   hasStoredKey: boolean;
@@ -79,6 +81,7 @@ export default function AiRetouchPanel({
   onRefresh,
   openTriggerRef,
   canManageWorkerKey = false,
+  onOnlineChange,
 }: {
   projectId: string;
   photos: Photo[];
@@ -91,6 +94,7 @@ export default function AiRetouchPanel({
   onRefresh: () => Promise<void> | void;
   openTriggerRef?: React.MutableRefObject<((mode?: Mode) => void) | null>;
   canManageWorkerKey?: boolean;
+  onOnlineChange?: (online: boolean) => void;
 }) {
   const tr = useTranslator();
   const { toast } = useToast();
@@ -107,6 +111,8 @@ export default function AiRetouchPanel({
   const [copiedField, setCopiedField] = useState<string>("");
   const pendingCount = useRef(0);
   const [stats, setStats] = useState<Stats | null>(null);
+  const [jobs, setJobs] = useState<QueueJob[]>([]);
+  const [jobLimit, setJobLimit] = useState(50);
   const [runs, setRuns] = useState<RunProgress[]>([]);
   const [config, setConfig] = useState(DEFAULT_AI_RETOUCH_CONFIG);
   const [mode, setMode] = useState<Mode>("edit");
@@ -119,8 +125,8 @@ export default function AiRetouchPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const endpoint = `/api/projects/${encodeURIComponent(projectId)}/ai-retouch`;
+  const photosById = new Map(photos.map(p=>[p.id,p]));
   const culled = photos.filter((p) => p.aiCull?.status?.startsWith("CULLED_"));
-  const uploaded = photos.filter((p) => !p.isPlaceholder && !p.processingState).length;
   const { retouch, cull } = uploadActions(config);
   const screening = mode === "screen";
   const required = strategy === "keepers" || strategy === "retouch";
@@ -145,11 +151,16 @@ export default function AiRetouchPanel({
 
   const read = useCallback(
     async (signal: AbortSignal, progressOnly = false) => {
-      const res = await fetch(progressOnly ? endpoint + "?progress=1" : endpoint, { cache: "no-store", signal });
+      const params = new URLSearchParams();
+      if(progressOnly) params.set("progress","1");
+      if(open && tab === "queue") params.set("queue","1");
+      const res = await fetch(endpoint + "?" + params, { cache: "no-store", signal });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(tr("Unable to load settings."));
       if (signal?.aborted) return;
       setOnline(data.serviceHealth?.online === true);
+      onOnlineChange?.(data.serviceHealth?.online === true);
+      if(Array.isArray(data.jobs)) setJobs(data.jobs);
       setPaused(data.serviceHealth?.disabled === true);
       setWorkerLabel(
         data.serviceHealth?.online === true && data.serviceHealth?.workerName
@@ -176,7 +187,7 @@ export default function AiRetouchPanel({
       }
       return { pending: Number(data.stats.pending), online: data.serviceHealth?.online === true, paused: data.serviceHealth?.disabled === true };
     },
-    [endpoint, tr, onPending],
+    [endpoint, tr, onPending, onOnlineChange, open, tab],
   );
 
   useEffect(() => {
@@ -196,13 +207,15 @@ export default function AiRetouchPanel({
         }
         if (controller.signal.aborted) return;
         pendingCount.current = latest.pending;
-        if (!latest.paused && (latest.pending || (open && !latest.online)))
-          timer = setTimeout(() => void sync(true), latest.online ? 3000 : 10000);
+        timer = setTimeout(() => void sync(true), open && latest.pending && latest.online ? 5000 : 15000);
       } catch {
         if (!controller.signal.aborted) {
+          setOnline(false);
+          onOnlineChange?.(false);
           if (open) setError(tr("Unable to load settings."));
           if (open) setStats(null);
-          if (pendingCount.current || open) timer = setTimeout(() => void sync(!open), 10000);
+          if (open && tab === "queue") setJobs([]);
+          timer = setTimeout(() => void sync(!open), 15000);
         }
       } finally {
         fetching = false;
@@ -218,7 +231,7 @@ export default function AiRetouchPanel({
       window.removeEventListener("snapflare-ai-queued", refresh);
       clearTimeout(timer);
     };
-  }, [open, busy, read, uploaded, onRefresh, tr]);
+  }, [open, busy, read, onRefresh, tr, onOnlineChange]);
 
   async function submit(action: string, extra: Record<string, unknown>) {
     if (busy) return;
@@ -234,12 +247,17 @@ export default function AiRetouchPanel({
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(
-          res.status === 409
+          data.code === "AI_WORKER_OFFLINE" ? tr("Mac engine offline") : res.status === 409
             ? tr("Some photos are already queued.")
             : action === "save_config"
               ? tr("Settings could not be saved.")
               : tr("Processing failed. Please try again."),
         );
+      }
+      if (action === "cancel_pending" || action === "clear_pending") {
+        setNotice(tr("Cancelled {count} tasks").replace("{count}", String(data.cancelled ?? 0)) +
+          (data.running ? " · " + tr("Running tasks kept") : ""));
+        return;
       }
       if (action === "save_config") {
         setConfig(data.config);
@@ -350,9 +368,10 @@ export default function AiRetouchPanel({
     }
   }
 
-  const openModal = useCallback((tool: Mode = "edit") => {
+  const openModal = useCallback((tool: Mode = "edit", initialTab: Tab = "settings") => {
     setOpen(true);
-    setTab("settings");
+    setTab(initialTab);
+    setJobLimit(50);
     setFreshKey(null);
     setStats(null);
     setMode(tool);
@@ -389,7 +408,7 @@ export default function AiRetouchPanel({
 
   return (
     <>
-      {(["screen", "edit"] as const).map(tool => {
+      {online && !paused && (["screen", "edit"] as const).map(tool => {
         const Icon = tool === "screen" ? ListFilter : Sparkles;
         return <button key={tool} type="button" aria-haspopup="dialog" onClick={() => openModal(tool)}
           className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-sm border border-gallery-line bg-gallery-surface px-3 text-left text-[13px] font-medium text-gallery-ink hover:border-gallery-ink/20">
@@ -399,9 +418,15 @@ export default function AiRetouchPanel({
           <ChevronRight size={15} className="text-gallery-stone" aria-hidden="true" />
         </button>
       })}
+      {!online && <button type="button" className="flex min-h-10 items-center gap-2 rounded-sm border border-gallery-line bg-gallery-surface px-3 text-left text-xs" onClick={()=>openModal("edit","queue")}>
+        <Laptop size={16}/><span className="flex-1">{tr("Mac engine offline")} · {tr("AI queue")}</span><ChevronRight size={15}/>
+      </button>}
+      {online && <button type="button" className="flex min-h-9 items-center gap-2 rounded-sm border border-gallery-line px-3 text-left text-xs" onClick={()=>openModal("edit","queue")}>
+        <ListFilter size={15}/><span className="flex-1">{tr("AI queue")}</span><ChevronRight size={15}/>
+      </button>}
       {(pending > 0 || failures > 0) && (
         <button type="button" className="space-y-1 rounded-sm bg-gallery-paper-deep p-2 text-left text-xs leading-5 text-gallery-stone"
-          onClick={() => openModal(activeRun?.cull ? "screen" : "edit")}>
+          onClick={() => openModal(activeRun?.cull ? "screen" : "edit", "queue")}>
           {pending > 0 && <span className="block" role="status">{tr(paused ? "Paused" : !online ? "Offline · queued" : "Processing")} · {pending} {tr("remaining")}</span>}
           {activeRun && <span className="block tabular-nums">
             {tr(activeRun.cull ? "AI culling" : "AI Retouch")} {activeRun.total - activeRun.remaining} / {activeRun.total}
@@ -441,10 +466,11 @@ export default function AiRetouchPanel({
               <X size={18} aria-hidden="true" />
             </button>
           </div>
-          {(screening || canManageWorkerKey) && <nav className="mt-3 flex gap-6 border-b border-gallery-line" role="tablist">
+          {<nav className="mt-3 flex gap-6 border-b border-gallery-line" role="tablist">
             {(
               [
                 ["settings", tr("Settings")],
+                ["queue", tr("AI queue")],
                 ...(screening ? [["hidden", tr("Hidden") + " " + culled.length]] : []),
                 ...(canManageWorkerKey ? [["mac", tr("Mac Worker")]] : []),
               ] as Array<[Tab, string]>
@@ -496,9 +522,10 @@ export default function AiRetouchPanel({
                       <progress className="block h-1.5 w-full accent-primary" aria-label={tr(label)}
                         value={processed} max={run.total} />
                     )}
-                    {(run.skipped > 0 || run.failed > 0) && (
+                    {(run.skipped > 0 || run.failed > 0 || (run.cancelled ?? 0) > 0) && (
                       <p className="flex gap-3 text-muted-foreground">
                         {run.skipped > 0 && <span>{tr("Skipped {count} photos").replace("{count}", String(run.skipped))}</span>}
+                        {(run.cancelled ?? 0) > 0 && <span>{tr("Cancelled {count} tasks").replace("{count}",String(run.cancelled))}</span>}
                         {run.failed > 0 && <span className="text-destructive">{tr("Failed")} {run.failed}</span>}
                       </p>
                     )}
@@ -510,7 +537,32 @@ export default function AiRetouchPanel({
                   {tr(paused ? "Photo processing is paused on this server." : "Service offline. Queued photos will resume automatically.")}
                 </p>
               )}
-              {tab === "mac" && canManageWorkerKey ? (
+              {tab === "queue" ? (
+                <section className="mt-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{tr("AI queue")} · {jobs.length}</span>
+                    <button type="button" disabled={busy || !jobs.some(j=>!j.running)} className="rounded border px-2 py-1 text-xs text-destructive disabled:opacity-40"
+                      onClick={()=>{if(window.confirm(tr("Cancel all waiting AI tasks? Photos will not be deleted."))) void submit("clear_pending",{})}}>
+                      {tr("Clear waiting tasks")}
+                    </button>
+                  </div>
+                  {!jobs.length && <p className="py-4 text-center text-xs text-muted-foreground">{tr("No queued AI tasks")}</p>}
+                  <p className="text-xs text-muted-foreground">{tr("Running tasks cannot be cancelled. Automatic tasks may be added by new uploads.")}</p>
+                  <div className="max-h-72 overflow-y-auto divide-y">
+                    {jobs.slice(0,jobLimit).map(j=>{const photo=photosById.get(j.photoId);return (
+                      <div key={j.photoId+":"+j.queuedAt} className="flex items-center gap-2 py-2 text-xs">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate" title={photo?.fileName??j.photoId}>{photo?.fileName??j.photoId}</div>
+                          <div className="text-muted-foreground">{tr(j.cull ? (j.retouch ? "Cull, then retouch" : "Cull only") : "Retouch only")} · {tr(j.manual?"Manual task":"Automatic task")} · {tr(j.running?"Processing":"Queued")}</div>
+                        </div>
+                        {!j.running && <button type="button" disabled={busy} className="rounded border px-2 py-1 text-destructive disabled:opacity-40"
+                          onClick={()=>void submit("cancel_pending",{photoIds:[j.photoId]})}>{tr("Cancel task")}</button>}
+                      </div>
+                    )})}
+                  </div>
+                  {jobs.length>jobLimit && <button type="button" className="text-primary text-xs" onClick={()=>setJobLimit(n=>n+50)}>{tr("Show more")}</button>}
+                </section>
+              ) : tab === "mac" && canManageWorkerKey ? (
                 <div className="mt-4 space-y-4">
                   <div className="rounded-lg border bg-muted/30 p-3.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
@@ -755,11 +807,11 @@ export default function AiRetouchPanel({
                       <RotateCcw size={14}/>{tr("Restore originals")} · {edits.length}
                     </button>}
                     <button type="button" className="landing-button-ghost landing-button-sm" onClick={() => dialog.current?.close()}>{tr("Close")}</button>
-                    <button type="button" disabled={!targets.length} className="landing-button landing-button-sm disabled:opacity-40"
+                    <button type="button" disabled={!online || paused || !targets.length} className="landing-button landing-button-sm disabled:opacity-40"
                       onClick={() => void submit(screening ? "cull_and_retouch" : "retouch_photos", {
                         background: true, autoRetouchWinners: false, photoIds: targets.map(p => p.id),
                       })}>
-                      {tr(online ? (screening ? "Cull {count} photos" : "Retouch {count} photos") : "Queue {count} photos").replace("{count}", String(targets.length))}
+                      {tr(screening ? "Cull {count} photos" : "Retouch {count} photos").replace("{count}", String(targets.length))}
                     </button>
                   </div>
                 </fieldset>

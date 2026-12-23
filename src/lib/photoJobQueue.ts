@@ -31,6 +31,7 @@ type ManualRun = ManualOptions & {
   total: number
   skipped: number
   failed: number
+  cancelled?: number
   jobs: PhotoJob[]
 }
 
@@ -132,8 +133,8 @@ export class PhotoJobQueue {
   }
 
   progress(projectId: string) {
-    return (this.runs.get(projectId) ?? []).map(({ id, total, skipped, failed, jobs, cull, retouch }) => ({
-      id, total, skipped, failed, cull, retouch, remaining: jobs.length,
+    return (this.runs.get(projectId) ?? []).map(({ id, total, skipped, failed, cancelled, jobs, cull, retouch }) => ({
+      id, total, skipped, failed, cancelled: cancelled ?? 0, cull, retouch, remaining: jobs.length,
     }))
   }
 
@@ -145,6 +146,34 @@ export class PhotoJobQueue {
     const uploads = [...this.jobs.values()].filter(j => !projectId || j.projectId === projectId)
     const runs = projectId ? this.runs.get(projectId) ?? [] : [...this.runs.values()].flat()
     return uploads.concat(runs.flatMap(run => run.jobs))
+  }
+
+  /** Remove only jobs selected by the caller and not currently leased. Never
+   * touch photos, R2 or publication state. The caller serializes claims with
+   * cancellation and supplies the durable active photo set. */
+  async cancelPending(projectId: string, ids: ReadonlySet<string> | null, active: ReadonlySet<string>) {
+    await this.load()
+    return this.commit(async () => {
+      const matches = (j: PhotoJob) => j.projectId === projectId && (!ids || ids.has(j.photoId))
+      const selected = this.pending(projectId).filter(matches)
+      const removable = (j: PhotoJob) => matches(j) && !active.has(j.photoId)
+      let cancelled = 0
+      const runs = this.runs.get(projectId) ?? []
+      const next = runs.map(run => {
+        const jobs = run.jobs.filter(j => !removable(j))
+        const count = run.jobs.length - jobs.length
+        cancelled += count
+        return count ? {...run, jobs, cancelled: (run.cancelled ?? 0) + count} : run
+      })
+      if (next.some((run, i) => run !== runs[i])) await this.saveRuns(projectId, next)
+      for (const [k, job] of this.jobs.entries()) {
+        if (!removable(job)) continue
+        await rm(join(this.directory, k + '.json'), {force: true})
+        this.jobs.delete(k)
+        cancelled++
+      }
+      return {cancelled, running: selected.filter(j => active.has(j.photoId)).length}
+    })
   }
 
   hasFollowingFrames(batch:PhotoJob[]) {

@@ -214,6 +214,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [deleteFoldersConfirmOpen, setDeleteFoldersConfirmOpen] = useState(false);
   const [deletingFolders, setDeletingFolders] = useState(false);
   const aiRetouchTriggerRef = useRef<((mode?: "screen" | "edit") => void) | null>(null);
+  const [aiEngineOnline, setAiEngineOnline] = useState(false);
+  useEffect(() => { setAiEngineOnline(false); }, [projectId]);
   const [pendingAI, setPendingAI] = useState<string[]>([]);
   const { toast } = useToast();
 
@@ -1509,6 +1511,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     groupName={activeAlbumTitle}
                     strategy={publishStrategy(project.visual_settings)}
                     onPending={setPendingAI}
+                    onOnlineChange={setAiEngineOnline}
                     selectedIds={Array.from(selectedPhotoIds)}
                     onRefresh={refreshPhotos}
                     openTriggerRef={aiRetouchTriggerRef}
@@ -2129,7 +2132,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   <span>{publishing ? tr("Publishing…") : tr("Publish")}</span>
                 </button>
 
-                {showMeta ? (
+                {showMeta && aiEngineOnline ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -2169,10 +2172,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       role="menu"
                       className="sf-dialog-in absolute right-0 bottom-full mb-2 max-h-[60dvh] w-56 overflow-y-auto rounded-md border border-gallery-line bg-gallery-surface p-1.5 text-gallery-ink shadow-float"
                     >
-                      <button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
+                      {aiEngineOnline && <button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
                         onClick={() => {setBatchMoreOpen(false); aiRetouchTriggerRef.current?.("screen")}}>
                         <SlidersHorizontal size={16}/>{tr("AI culling")}
-                      </button>
+                      </button>}
                 <button
                   type="button"
                   onClick={() => { setBatchMoreOpen(false); void handleBatchPublish(false); }}
@@ -2364,6 +2367,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 printPreviewPhotoIds={printPreviewPhotoIds}
                 onOpenPrint={handleOpenPrint}
                 onMarkPrinted={handleMarkPrinted}
+                aiEngineOnline={aiEngineOnline}
                 onAiRetouchChanged={refreshPhotos}
               />
             ) : (

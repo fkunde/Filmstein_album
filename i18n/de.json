@@ -1234,5 +1234,17 @@
   "Apply framing": "Ausschnitt anwenden",
   "Adjust framing": "Ausschnitt anpassen",
   "Banner updated": "Banner aktualisiert",
-  "Splash poster updated": "Startposter aktualisiert"
+  "Splash poster updated": "Startposter aktualisiert",
+  "Mac engine offline": "Mac-Engine offline",
+  "AI queue": "KI-Warteschlange",
+  "Cancelled {count} tasks": "{count} Aufgaben abgebrochen",
+  "Running tasks kept": "Laufende Aufgaben beibehalten",
+  "Cancel all waiting AI tasks? Photos will not be deleted.": "Alle wartenden KI-Aufgaben abbrechen? Fotos werden nicht gelöscht.",
+  "Clear waiting tasks": "Wartende Aufgaben löschen",
+  "No queued AI tasks": "Keine KI-Aufgaben in der Warteschlange",
+  "Running tasks cannot be cancelled. Automatic tasks may be added by new uploads.": "Laufende Aufgaben können nicht abgebrochen werden. Neue Uploads können automatische Aufgaben hinzufügen.",
+  "Manual task": "Manuelle Aufgabe",
+  "Automatic task": "Automatische Aufgabe",
+  "Cancel task": "Aufgabe abbrechen",
+  "Stop after current uploads": "Nach laufenden Uploads stoppen"
 }
