@@ -1,6 +1,6 @@
 import {strict as assert} from 'node:assert'
 import {test} from 'node:test'
-import {mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm} from 'node:fs/promises'
+import {chmod,mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm} from 'node:fs/promises'
 import {tmpdir,hostname} from 'node:os'
 import {readlink} from 'node:fs/promises'
 import path from 'node:path'
@@ -61,4 +61,14 @@ test('unmarked existing roots and output-count overflow fail closed',async()=>{
   }),/failed write/)
   assert.equal(budget.rows.length,0)
  } finally {await rm(parent,{recursive:true})}
+})
+
+test('cleanup failure retains quota until a verified-dead recovery',async()=>{
+ const {parent,root}=await fixture();const budget=new FakeBudget();let workspace=''
+ try {
+  await assert.rejects(withMediaScratch(root,budget,randomUUID(),1,0,async ws=>{const file=await ws.writeSource(bytes('x'));workspace=path.dirname(file);await chmod(workspace,0)}))
+  assert.equal(budget.rows.length,1);await chmod(workspace,0o700)
+  budget.rows[0].pid=2147483647
+  assert.equal(await recoverMediaScratch(root,budget),1);assert.equal(budget.rows.length,0)
+ } finally {if(workspace)await chmod(workspace,0o700).catch(()=>{});await rm(parent,{recursive:true})}
 })
