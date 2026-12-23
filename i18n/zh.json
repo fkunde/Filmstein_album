@@ -1265,5 +1265,8 @@
   "Cancel task": "取消任务",
   "Stop after current uploads": "当前文件传完后停止",
   "Checking added photos": "正在检查新增照片",
-  "Matching upload is still in progress": "相同照片仍在上传，请稍后重试"
+  "Matching upload is still in progress": "相同照片仍在上传，请稍后重试",
+  "Large image is being prepared. Try again shortly.": "大图正在后台准备，请稍后重试。",
+  "This large JPEG cannot be watermarked within the server limit. Download HD instead.": "此大图无法在服务器资源限制内添加水印，请下载高清图。",
+  "Large image is preparing or unavailable. Try again shortly or download HD.": "大图正在准备或暂时无法生成，请稍后重试或下载高清图。"
 }

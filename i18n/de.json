@@ -1265,5 +1265,8 @@
   "Cancel task": "Aufgabe abbrechen",
   "Stop after current uploads": "Nach laufenden Uploads stoppen",
   "Checking added photos": "Neue Fotos werden geprüft",
-  "Matching upload is still in progress": "Identischer Upload läuft noch"
+  "Matching upload is still in progress": "Identischer Upload läuft noch",
+  "Large image is being prepared. Try again shortly.": "Das große Bild wird vorbereitet. Bitte versuchen Sie es gleich erneut.",
+  "This large JPEG cannot be watermarked within the server limit. Download HD instead.": "Dieses große JPEG kann innerhalb des Serverlimits nicht mit einem Wasserzeichen versehen werden. Bitte laden Sie die HD-Version herunter.",
+  "Large image is preparing or unavailable. Try again shortly or download HD.": "Das große Bild wird vorbereitet oder ist nicht verfügbar. Bitte versuchen Sie es erneut oder laden Sie die HD-Version herunter."
 }

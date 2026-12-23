@@ -114,3 +114,33 @@ test('inline preview and large download composite use same opacity on an actual 
   for(const sample of rgb) assert.ok(sample>=72&&sample<=82,`unexpected ${mode} channel ${sample}`)
  }
 })
+
+test('large baseline EXIF orientation 1–8 places visible logo correctly without preserving source EXIF',async()=>{
+ const {mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path')
+ const {buildLargeWatermarkStream}=await import('../src/lib/clientPreviewAsset.ts')
+ const root=await mkdtemp(join(tmpdir(),'sf-orientation-'))
+ try{
+  // asymmetrical white/red logo detects rotation or mirror mistakes
+  const pixels=Buffer.alloc(80*40*4)
+  for(let y=0;y<40;y++)for(let x=0;x<80;x++){
+   const i=(y*80+x)*4;pixels[i]=255;pixels[i+1]=pixels[i+2]=x<40?255:0;pixels[i+3]=255
+  }
+  const logoBuffer=await sharp(pixels,{raw:{width:80,height:40,channels:4}}).png().toBuffer()
+  for(let orientation=1;orientation<=8;orientation++){
+   const file=join(root,orientation+'.jpg')
+   await sharp({create:{width:320,height:240,channels:3,background:'#000'}}).withMetadata({orientation,exif:{IFD0:{Artist:'private-fixture-marker'}}}).jpeg().toFile(file)
+   const chunks:Buffer[]=[]
+   for await(const chunk of await buildLargeWatermarkStream({sourceBuffer:file,logoBuffer,logoAspectRatio:2,watermark:{opacity:.3,scale:1,position:'top-left'}}))chunks.push(Buffer.from(chunk))
+   const output=Buffer.concat(chunks),meta=await sharp(output).metadata()
+   assert.equal(meta.orientation??1,orientation)
+   assert.equal(meta.width,320);assert.equal(meta.height,240)
+   assert.ok(!meta.exif?.includes(Buffer.from('private-fixture-marker')))
+   // Sharp's displayed auto-orientation matches browser display convention.
+   const {data,info}=await sharp(output).rotate().raw().toBuffer({resolveWithObject:true})
+   const pixel=(x:number,y:number)=>[...data.subarray((y*info.width+x)*3,(y*info.width+x)*3+3)]
+   const [r1,g1,b1]=pixel(20,21),[r2,g2,b2]=pixel(42,21)
+   assert.ok([r1,g1,b1].every(v=>v>=65&&v<=86),`white left orientation ${orientation}: ${pixel(20,21)}`)
+   assert.ok(r2>=65&&r2<=86&&g2<=12&&b2<=12,`red right orientation ${orientation}: ${pixel(42,21)}`)
+  }
+ }finally{await rm(root,{recursive:true})}
+})

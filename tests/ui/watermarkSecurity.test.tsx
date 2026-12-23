@@ -5,6 +5,11 @@ const queue=vi.hoisted(()=>vi.fn())
 const ready=vi.hoisted(()=>vi.fn())
 const r2send=vi.hoisted(()=>vi.fn())
 const sign=vi.hoisted(()=>vi.fn())
+const largeReady=vi.hoisted(()=>vi.fn())
+const largeEnqueue=vi.hoisted(()=>vi.fn())
+const largeRequest=vi.hoisted(()=>vi.fn())
+vi.mock('@/lib/largeWatermarkPg',()=>({readReadyLargeWatermarks:largeReady,enqueueLargeWatermark:largeEnqueue,requestCurrentLargeWatermark:largeRequest}))
+
 vi.mock('@/lib/watermarkProgressPg',()=>({requestCurrentPreview:queue,readReadyWatermarkPreviews:ready}))
 vi.mock('@/lib/r2/client',()=>({r2:{send:r2send}}))
 vi.mock('@aws-sdk/s3-request-presigner',()=>({getSignedUrl:sign}))
@@ -19,7 +24,7 @@ import {GET,HEAD} from '../../app/api/photos/[id]/client-render/route'
 const context={params:Promise.resolve({id:'photo'})}
 beforeEach(()=>{
  state.enabled=true;state.logo='https://fixture.invalid/logo.png';state.logoStatus=404;state.sourceCalls=state.logoCalls=0;state.projectExists=true;state.paused=false;state.published=true;state.folderId=null;state.folderMode='public';state.methods=[];state.original=null;state.display={id:'display',width:4000,height:2600,file_size_bytes:1000}
- queue.mockReset();ready.mockReset();r2send.mockReset();sign.mockReset()
+ queue.mockReset();ready.mockReset();r2send.mockReset();sign.mockReset();largeReady.mockReset();largeEnqueue.mockReset();largeRequest.mockReset()
  vi.stubEnv('SNAPFLARE_POSTGREST_SOCKET','/fixture/private.sock')
  vi.stubGlobal('fetch',async(url:string,init?:RequestInit)=>{
   state.methods.push(init?.method||'GET')
@@ -151,4 +156,46 @@ it('one legacy web renderer in flight and concurrent client requests fail before
  expect(second.status).toBe(503);expect(second.headers.get('x-large-render-state')).toBe('busy')
  expect(state.sourceCalls).toBe(1)
  release();expect((await first).status).toBe(503)
+})
+
+const largeKey='project/photo/client-large/'+'a'.repeat(36)+'/'+'b'.repeat(36)+'-'+'c'.repeat(36)+'.jpg'
+const largeUrl='https://fixture.invalid/api/photos/photo/client-render?mode=download&disposition=attachment'
+function largeMode(){
+ queueMode();vi.stubEnv('SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED','true')
+ state.original={id:'original',width:8192,height:5464,file_size_bytes:8*1024*1024}
+}
+it('large HEAD pending never queues or touches source; bounded prepare requests exactly the current public photo',async()=>{
+ largeMode();largeReady.mockResolvedValue(new Map());largeEnqueue.mockResolvedValue('pending')
+ const head=await HEAD(new NextRequest(largeUrl),context)
+ expect(head.status).toBe(503);expect(head.headers.get('x-large-render-state')).toBe('pending')
+ expect(largeEnqueue).not.toHaveBeenCalled();expect(largeRequest).not.toHaveBeenCalled()
+ expect(r2send).not.toHaveBeenCalled();expect(state.sourceCalls+state.logoCalls).toBe(0)
+ const prep=await GET(new NextRequest(largeUrl+'&prepare=1'),context)
+ expect(prep.status).toBe(202);expect(prep.headers.get('x-large-render-state')).toBe('pending')
+ expect(largeEnqueue).toHaveBeenCalledTimes(1);expect(largeEnqueue.mock.calls[0][0]).toMatchObject({projectId:'project',photoId:'photo',requirePublished:true})
+ expect(largeRequest).not.toHaveBeenCalled();expect(r2send).not.toHaveBeenCalled()
+})
+it('large current result serves generated key only, short signed inline and streamed attachment, no web rasterization',async()=>{
+ largeMode();largeReady.mockResolvedValue(new Map([['photo',largeKey]]))
+ r2send.mockResolvedValueOnce({ContentLength:3,ContentType:'image/jpeg'})
+ const head=await HEAD(new NextRequest(largeUrl),context)
+ expect(head.status).toBe(200);expect(r2send.mock.calls[0][0].input.Key).toBe(largeKey)
+ largeRequest.mockResolvedValue({state:'ready',key:largeKey})
+ sign.mockResolvedValue('https://fixture-r2.invalid/presigned-get')
+ const preview=await GET(new NextRequest(largeUrl.replace('attachment','inline')),context)
+ expect(preview.status).toBe(307);expect(sign.mock.calls[0][1].input.Key).toBe(largeKey)
+ r2send.mockResolvedValueOnce({ContentLength:3,ContentType:'image/jpeg',Body:{transformToWebStream:()=>new ReadableStream({start(c){c.enqueue(new Uint8Array([9,8,7]));c.close()}})}})
+ const result=await GET(new NextRequest(largeUrl),context)
+ expect(result.status).toBe(200);expect(new Uint8Array(await result.arrayBuffer())).toEqual(new Uint8Array([9,8,7]))
+ expect(result.headers.get('x-image-source')).toBe('persisted-large-watermark')
+ expect(r2send.mock.calls[1][0].input.Key).toBe(largeKey)
+ expect(state.sourceCalls+state.logoCalls).toBe(0)
+})
+it('large queued request never signs source/raw or permits unpublished public access',async()=>{
+ largeMode();largeRequest.mockResolvedValue({state:'ready',key:'project/photo/original/private.bin'})
+ expect((await GET(new NextRequest(largeUrl),context)).status).toBe(503)
+ expect(sign).not.toHaveBeenCalled();expect(r2send).not.toHaveBeenCalled()
+ state.published=false;largeRequest.mockReset()
+ expect((await GET(new NextRequest(largeUrl+'&prepare=1'),context)).status).toBe(403)
+ expect(largeEnqueue).not.toHaveBeenCalled();expect(largeRequest).not.toHaveBeenCalled()
 })

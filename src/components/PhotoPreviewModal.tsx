@@ -1,4 +1,5 @@
 "use client";
+import { checkClientRenderDownload } from '@/lib/clientRenderDownload'
 import { hasLargeImage } from '@/lib/displayPolicy'
 import { canUsePersistedClientPreview } from '@/lib/clientPreviewPolicy'
 
@@ -374,9 +375,9 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     const url = clientDownloadMode
       ? `/api/photos/${photo.id}/client-render?mode=${variant === 'client-display' ? 'preview' : 'download'}&disposition=attachment&v=${imageRevision}&wv=${encodeURIComponent(watermarkVersionSignature)}`
       : `/api/photos/${photo.id}/download?variant=${variant}`;
-    const check = await fetch(url, { method: "HEAD" });
-    if (!check.ok) {
-      toast({ variant: "error", title: tr("Download failed") });
+    const check = await checkClientRenderDownload(url,clientDownloadMode);
+    if (check !== 'ready') {
+      toast({ variant: "error", title: check==='pending'?tr("Large image is being prepared. Try again shortly."):check==='unsupported'?tr("This large JPEG cannot be watermarked within the server limit. Download HD instead."):tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
@@ -895,7 +896,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       </div>
 
       {highResFailed && !printPreviewEnabled && (
-        <div className="absolute bottom-[calc(max(1.5rem,env(safe-area-inset-bottom))+2.5rem)] left-1/2 z-20 -translate-x-1/2 rounded-full border border-white/10 bg-black/60 px-3 py-1 text-xs text-white/85 backdrop-blur">{tr("Original image unavailable. Current image is the highest available quality.")}</div>
+        <div className="absolute bottom-[calc(max(1.5rem,env(safe-area-inset-bottom))+2.5rem)] left-1/2 z-20 -translate-x-1/2 rounded-full border border-white/10 bg-black/60 px-3 py-1 text-xs text-white/85 backdrop-blur">{clientDownloadMode?tr("Large image is preparing or unavailable. Try again shortly or download HD."):tr("Original image unavailable. Current image is the highest available quality.")}</div>
       )}
 
       {showInfo && (

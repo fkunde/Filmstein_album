@@ -5,7 +5,7 @@ import {stat} from 'node:fs/promises'
 import sharp from 'sharp'
 import type {ScratchWorkspace} from './mediaScratch.ts'
 import {displayByteTarget, displayRetryQuality, selectDisplayQuality} from './displayJpeg.ts'
-import {buildWatermarkedClientPreviewStream,type WatermarkSettings} from './clientPreviewAsset.ts'
+import {buildWatermarkedClientPreviewStream,buildLargeWatermarkStream,type WatermarkSettings} from './clientPreviewAsset.ts'
 import type {WatermarkOverlayReuse} from './watermarkOverlayCache.ts'
 
 const MAX_INPUT_PIXELS=48_000_000
@@ -48,10 +48,13 @@ export async function renderScratchThumb(source:string,ws:ScratchWorkspace,signa
 }
 
 /** A missing/invalid logo is an error; never substitute an unwatermarked file. */
-export async function renderScratchWatermark(displayPath:string,logo:Buffer,watermark:WatermarkSettings,ws:ScratchWorkspace,signal?:AbortSignal,reuse?:{logoAspectRatio:number;overlayReuse:WatermarkOverlayReuse}):Promise<RenderedScratchImage>{
+export async function renderScratchWatermark(displayPath:string,logo:Buffer,watermark:WatermarkSettings,ws:ScratchWorkspace,signal?:AbortSignal,reuse?:{logoAspectRatio:number;overlayReuse:WatermarkOverlayReuse},mode:'preview'|'download'='preview'):Promise<RenderedScratchImage>{
  if(!watermark.enabled || !logo.length || logo.length>5*1024*1024)throw new Error('Enabled watermark and bounded logo required')
- const sourceDimensions=await metadata(displayPath)
- const stream=await buildWatermarkedClientPreviewStream({sourceBuffer:displayPath,logoBuffer:logo,watermark,mode:'preview',sourceDimensions,...reuse})
+ const meta=await metadata(displayPath)
+ const sourceDimensions=meta.autoOrient??meta
+ const stream=mode==='download'
+  ?await buildLargeWatermarkStream({sourceBuffer:displayPath,logoBuffer:logo,watermark,logoAspectRatio:reuse?.logoAspectRatio??1,overlayReuse:reuse?.overlayReuse})
+  :await buildWatermarkedClientPreviewStream({sourceBuffer:displayPath,logoBuffer:logo,watermark,mode,sourceDimensions,...reuse})
  const file=await ws.writeOutput(stream,signal)
  return describe(file,1)
 }

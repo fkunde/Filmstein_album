@@ -7,7 +7,7 @@ import { open, statfs } from 'node:fs/promises'
 import path from 'node:path'
 import { Client } from 'pg'
 import sharp from 'sharp'
-import { processWatermark } from './watermarkWorker'
+import { processWatermark,processLargeWatermark,collectExpiredLargeWatermark } from './watermarkWorker'
 import { cameraDate } from './cameraDate'
 import { readCapture } from './captureMatch'
 import { publishNewUpload } from './uploadPolicy'
@@ -171,6 +171,9 @@ export async function runMediaWorker(signal: AbortSignal, once = false, requeste
     sharp.cache(false)
     await recoverMediaScratch(root, createMediaScratchBudget(client))
     let watermarkTurn = false
+    let largeTurn=0
+    let nextLargeGc=0
+    const largeEnabled=process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED==='true'
     const enabled = process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true'
     while (!stop.aborted) {
       const fs = await statfs(root)
@@ -178,10 +181,13 @@ export async function runMediaWorker(signal: AbortSignal, once = false, requeste
         (await createMediaScratchBudget(client).list()).length > 0
       let result = pressure ? 'pressure' : 'idle'
       if (!pressure) {
+        if(largeEnabled&&!requested&&largeTurn++%3===0)result=await processLargeWatermark(client,root,stop)
         const first = enabled && watermarkTurn && !requested
-        if (first) result = await processWatermark(client, root, stop)
+        if (first && result==='idle') result = await processWatermark(client, root, stop)
         if (result === 'idle') result = await processDirectUploadSession(client, root, stop, requested)
         if (result === 'idle' && enabled && !first && !requested) result = await processWatermark(client, root, stop)
+        if(result==='idle'&&largeEnabled&&!requested)result=await processLargeWatermark(client,root,stop)
+        if(largeEnabled&&!requested&&Date.now()>=nextLargeGc){nextLargeGc=Date.now()+60_000;await collectExpiredLargeWatermark(client,stop)}
         watermarkTurn = !watermarkTurn
       }
       if (once) return result

@@ -1,4 +1,5 @@
 import { requestCurrentPreview, readReadyWatermarkPreviews } from '@/lib/watermarkProgressPg'
+import { enqueueLargeWatermark,readReadyLargeWatermarks,requestCurrentLargeWatermark } from '@/lib/largeWatermarkPg'
 import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { r2 } from '@/lib/r2/client'
@@ -562,26 +563,45 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       if(provenSameHd(version))mode='preview'
     }
 
-    if (mode === 'preview' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true') {
+    const queuedLarge=mode==='download'&&watermarkEnabled&&process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED==='true'
+    if ((mode === 'preview' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true')||queuedLarge) {
       try {
         const base=(process.env.R2_PUBLIC_BASE_URL || '').replace(/\/+$/,'')
         if (!base.startsWith('https://') || !/^[a-zA-Z0-9_-]+$/.test(id)) return unavailable()
         // GET can prioritize a photo. HEAD only looks up persisted metadata,
         // never schedules a render or downloads/decodes the source.
-        const key=headOnly
-          ? (await readReadyWatermarkPreviews([{projectId:project,photoId:id,signature:watermarkVersionSignature}])).get(id)
-          : await requestCurrentPreview(project,id,watermarkVersionSignature)
-        const prefix=project+'/'+id+'/client-preview/'
+        let key:string|null|undefined
+        if(queuedLarge){
+          const entry={projectId:project,photoId:id,signature:watermarkVersionSignature,requirePublished:true}
+          const unavailableLarge=(state:string)=>new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'3','X-Large-Render-State':state}})
+          if(!headOnly&&request.nextUrl.searchParams.get('prepare')==='1'){
+            const state=await enqueueLargeWatermark(entry)
+            return new Response(null,{status:state==='ready'?200:state==='pending'?202:503,headers:{'Cache-Control':'private, no-store','Retry-After':'3','X-Large-Render-State':state}})
+          }
+          if(headOnly){
+            key=(await readReadyLargeWatermarks([entry])).get(id)
+            if(!key)return unavailableLarge('pending')
+          }else{
+            const result=await requestCurrentLargeWatermark(entry)
+            key=result.key
+            if(!key)return unavailableLarge(result.state)
+          }
+        }else{
+          key=headOnly
+            ? (await readReadyWatermarkPreviews([{projectId:project,photoId:id,signature:watermarkVersionSignature}])).get(id)
+            : await requestCurrentPreview(project,id,watermarkVersionSignature)
+        }
+        const prefix=project+'/'+id+'/'+(queuedLarge?'client-large/':'client-preview/')
         if (!key?.startsWith(prefix) || !/^[0-9a-f-]{36}\/[0-9a-f-]{73}\.jpg$/.test(key.slice(prefix.length))) return unavailable()
-        if (!headOnly && disposition==='inline') return new Response(null,{status:307,headers:{Location:base+'/'+key,'Cache-Control':'private, no-store'}})
+        if (!queuedLarge && !headOnly && disposition==='inline') return new Response(null,{status:307,headers:{Location:base+'/'+key,'Cache-Control':'private, no-store'}})
         // The authorized lookup is only for a generated CURRENT watermarked
         // asset. Never sign a display/raw/original or accept a key from a client.
         const bucket=process.env.R2_BUCKET_NAME
         if (!bucket) return unavailable()
         const object={Bucket:bucket,Key:key}
-        const filename=photoRow.global_photo_id+'-watermarked-preview.jpg'
+        const filename=photoRow.global_photo_id+'-watermarked-'+(queuedLarge?'large':'preview')+'.jpg'
         const attachment=`${disposition}; filename*=UTF-8''${encodeURIComponent(filename)}`
-        const headers={'Content-Type':'image/jpeg','Content-Disposition':attachment,'Cache-Control':'private, no-store','X-Image-Source':'persisted-watermark','X-Watermark-Cache':'PERSISTED'}
+        const headers={'Content-Type':'image/jpeg','Content-Disposition':attachment,'Cache-Control':'private, no-store','X-Image-Source':queuedLarge?'persisted-large-watermark':'persisted-watermark','X-Watermark-Cache':'PERSISTED'}
         if (headOnly) {
           const info=await r2.send(new HeadObjectCommand(object),{abortSignal:AbortSignal.timeout(6000)})
           const size=info.ContentLength
@@ -590,6 +610,12 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         }
         // Only enable this capability after actual R2 response-disposition
         // acceptance. Streaming below guarantees an attachment until then.
+        if(queuedLarge&&disposition==='inline'){
+          // Large preview bytes bypass the VPS via a short-lived URL for the
+          // authorized watermarked artifact (never the source asset).
+          const url=await getSignedUrl(r2,new GetObjectCommand(object),{expiresIn:60})
+          return new Response(null,{status:307,headers:{Location:url,'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'}})
+        }
         if (process.env.SNAPFLARE_WATERMARK_R2_ATTACHMENT_REDIRECT==='true') {
           const url=await getSignedUrl(r2,new GetObjectCommand({...object,ResponseContentDisposition:attachment,ResponseContentType:'image/jpeg',ResponseCacheControl:'private, no-store'}),{expiresIn:60})
           return new Response(null,{status:307,headers:{Location:url,'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'}})

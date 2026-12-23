@@ -111,3 +111,79 @@ Known same-HD originals instead use the already-current generated HD key.
 Non-watermarked responses stream their authorized source without whole-file
 buffers. This is a conservative compatibility guard, not a hard native-memory
 isolation boundary; large jobs above the limit require the capped media worker.
+
+### Optional distinct-large watermark worker
+
+`20261223180000_large_watermark_queue.sql` installs a private, on-demand
+queue. Both Web and Media worker must receive
+`SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED=true` only after isolated PG17,
+synthetic provider and 45MP memory acceptance. Default is false. Do not roll
+out the interim 24MP Web guard alone to customers who require 45MP large
+watermarked downloads; enable the verified queue in the same maintenance
+window or retain the existing legacy release until ready.
+
+Each authorized request identifies one current project/photo/generation/
+original-file/signature; DB validates latest display/original version and
+current target before returning a ready temporary derivative. Max eight
+queued/processing jobs globally, two attempt limit, existing singleton
+media worker, 120MiB compressed source, 48MP input, 64MiB output and
+shared scratch reservation. No Web decode/rasterization when the queue is
+enabled. Same-HD large requests use the persisted HD; unwatermarked
+downloads stream their exact authorized source. Large preview GET may wait
+at most eight seconds, then returns 503 with pending state. A single
+download action can initiate one preparation and poll metadata at most
+three times; HEAD itself never enqueues or decodes. Unsupported/stale
+originals fail closed, never display a lower resolution as Large.
+
+R2 keys are immutable `client-large/<generation>/<source>-<job>.jpg` with
+a two-hour temporary reservation, not public photo_files variants. Only the
+same current identity is reused. Admin bulk callers may read descriptors or
+prepare selected missing items after project authorization (requirePublished
+false only for that trusted admin path); no full album generation. Ready
+lookups require at least 35min remaining so an archive's 30min signed URL
+cannot outlive retention. Stage identity/bytes/SHA are recorded before PUT;
+old and expired keys are no longer returned. After a grace period the
+optional `SNAPFLARE_WATERMARK_LARGE_GC=apply` processes at most one expired
+generated key per minute, requires exact job-key prefix + size + SHA + ETag
+and a conditional delete with HEAD404 reconciliation. Default dry-run means
+no deletion; do not activate GC before actual disposable provider
+acceptance. A failed/mismatched provider check holds the object and backs
+off 24h, rather than risking deletion of unknown data. Never touches raw,
+original, display or ordinary HD objects. Roll back by disabling BOTH
+large feature/GC flags, keeping private receipts for later guarded cleanup,
+and restarting the previously reviewed version in authorized downtime;
+do not drop receipt tables or bulk-delete R2 keys.
+
+Full-size encoding uses quality-92 **baseline JPEG**, not progressive
+MozJPEG scan/trellis/Huffman optimization. A synthetic 8192×5464 noisy
+JPEG (26MiB input) on Mac measured 503MiB peak RSS / 8.45s with progressive
+MozJPEG versus 171MiB / 0.34s with baseline (23MiB versus 27MiB output);
+this is an illustrative local benchmark, not an assurance of Linux
+cgroup memory. HD's quality-84 MozJPEG stays unchanged. Test actual Linux
+45MP baseline, orientation/progressive source cases under the existing
+256MiB worker service limit before enabling; a failed/expired job is never
+retried indefinitely or silently downgraded.
+
+For portrait 45MP baseline JPEGs, preserve native pixel order (no decoded
+full-frame rotation): orient only the small overlay inversely and insert
+a minimal EXIF IFD0 Orientation into the resulting baseline JPEG. Browser
+orientation and dimensions remain correct; all other source EXIF is removed.
+Synthetic orientation 1–8 placement/color tests passed. A 45MP noisy EXIF6
+source measured 170.5MiB peak RSS / 0.53s (orientation tag retained) versus
+312MiB peak for physically rotating the decoded base. Giant progressive or
+CMYK/non-RGB JPEGs over 16MP fail permanently **before** expensive decode;
+offer the current HD watermark or allow an authorized camera-original
+download, never label the HD result as large. Baseline 45MP RGB is the
+supported initial scope.
+
+Actual isolated Linux acceptance: from candidate repository with Node 24 and
+dependencies installed, run `bash scripts/test/large-render-cgroup.sh` on
+a test machine/CI with cgroup v2 and passwordless sudo (or root). It prepares
+a deterministic 45MP noisy EXIF6 JPEG from generated pixels, then runs the
+real renderer with worker SDK modules and 32MiB cache ballast, under systemd
+MemoryHigh=180MiB / MemoryMax=256MiB / MemorySwapMax=0. It asserts exact
+native and displayed dimensions, baseline output and removal of private EXIF.
+The fixture is removed afterward. Preparation is outside the cap, may use
+~300MiB, so run on isolated CI or an approved idle maintenance test machine,
+not in the live photo-processing test. Do not infer this acceptance from the
+Mac benchmark alone.

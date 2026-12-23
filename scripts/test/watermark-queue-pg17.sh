@@ -204,3 +204,48 @@ alpha_rollback_generation=$("${P[@]}" -c "SELECT generation FROM snapflare_water
 "${P[@]}" -f "$alpha_sql" >/dev/null
 [ "$("${P[@]}" -c "SELECT renderer_version FROM snapflare_watermark.targets WHERE project_id='$alpha_pid';")" = 8 ] || { echo 'FAIL alpha reapply'; exit 1; }
 echo 'PASS source-preserving renderer v7 rollback and v8 reapply'
+
+# Optional on-demand large watermarks: private role, one exact current
+# original, coalescing, bounded pending queue, no publication of stale source.
+"${P[@]}" -f supabase/migrations/20261223180000_large_watermark_queue.sql >/dev/null
+large_pid='00000000-0000-4000-8000-000000000009'
+"${P[@]}" -c "INSERT INTO projects VALUES('$large_pid','{\"watermark\":{\"enabled\":true,\"opacity\":0.3}}','{\"watermark_logo\":{\"url\":\"fixture\"}}'); INSERT INTO photos(global_photo_id,project_id,is_published) SELECT 'large-'||n,'$large_pid',n<>2 FROM generate_series(1,10)n; INSERT INTO photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,file_size_bytes,mime_type,width,height) SELECT 'large-'||n,branch,1,'r2','fixture-bucket','$large_pid/large-'||n||'/'||branch||'/fixture.jpg',6000000,'image/jpeg',CASE WHEN branch='original' THEN 8192 ELSE 4000 END,CASE WHEN branch='original' THEN 5464 ELSE 2668 END FROM generate_series(1,10)n CROSS JOIN unnest(ARRAY['original','display']) branch;" >/dev/null
+large_request(){ "${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.enqueue_large('$large_pid','large-$1','v8|fixture',$2);" | tail -1; }
+[ "$(large_request 1 true)" = pending ] && [ "$(large_request 1 true)" = pending ] || { echo 'FAIL large enqueue'; exit 1; }
+[ "$("${P[@]}" -c "SELECT count(*) FROM snapflare_watermark.large_jobs WHERE photo_id='large-1';")" = 1 ] || { echo 'FAIL large duplicate queue'; exit 1; }
+[ "$(large_request 2 true)" = unavailable ] && [ "$(large_request 2 false)" = pending ] || { echo 'FAIL large publication scoping'; exit 1; }
+for n in 3 4 5 6 7 8; do [ "$(large_request "$n" true)" = pending ] || { echo 'FAIL large capacity fill'; exit 1; };done
+[ "$(large_request 9 true)" = busy ] || { echo 'FAIL large capacity'; exit 1; }
+large_claim(){ "${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT photo_id||'|'||job_id||'|'||lease_token||'|'||project_id::text||'/'||photo_id||'/client-large/'||generation::text||'/'||source_file_id::text||'-'||job_id::text||'.jpg' FROM snapflare_watermark.claim_large();" | tail -1; }
+large_fixture=$(large_claim)
+IFS='|' read -r large_photo large_job large_lease large_key <<<"$large_fixture"
+[ "$large_photo" = large-1 ] || { echo "FAIL large claim: $large_fixture"; exit 1; }
+large_stage(){ "${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.stage_large('$large_job','$large_lease','$large_key',6000000,repeat('a',64));" | tail -1; }
+large_publish(){ "${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.complete_large('$large_job','$large_lease','$large_key',6000000,repeat('a',64),8192,5464,'v8|fixture');" | tail -1; }
+[ "$(large_stage)" = t ] && [ "$(large_publish)" = t ] || { echo 'FAIL large stage/publish'; exit 1; }
+[ "$(large_request 1 true)" = ready ] || { echo 'FAIL large repeated ready'; exit 1; }
+large_lookup(){ "${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT coalesce(snapflare_watermark.current_large('$large_pid','large-$1','v8|fixture',$2)->>'key','');" | tail -1; }
+[ "$(large_lookup 1 true)" = "$large_key" ] || { echo 'FAIL ready large lookup'; exit 1; }
+large_first_job="$large_job";large_first_key="$large_key"
+large_fixture=$(large_claim)
+IFS='|' read -r large_photo large_job large_lease large_key <<<"$large_fixture"
+[ "$large_photo" = large-2 ] || { echo 'FAIL admin unpublished claim'; exit 1; }
+[ "$(large_stage)" = t ] && [ "$(large_publish)" = t ] || { echo 'FAIL unpublished admin large publish'; exit 1; }
+[ -z "$(large_lookup 2 true)" ] && [ "$(large_lookup 2 false)" = "$large_key" ] || { echo 'FAIL unpublished large leaked'; exit 1; }
+large_fixture=$(large_claim)
+IFS='|' read -r large_photo large_job large_lease large_key <<<"$large_fixture"
+[ "$large_photo" = large-3 ] && [ "$(large_stage)" = t ] || { echo 'FAIL stale fixture stage'; exit 1; }
+"${P[@]}" -c "INSERT INTO photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,file_size_bytes,mime_type,width,height) VALUES('large-3','original',2,'r2','fixture-bucket','fixture/new-original',6000000,'image/jpeg',8192,5464),('large-3','display',2,'r2','fixture-bucket','fixture/new-display',6000000,'image/jpeg',4000,2668);" >/dev/null
+[ "$(large_request 3 true)" = pending ] && [ "$(large_publish)" = f ] && [ -z "$(large_lookup 3 true)" ] || { echo 'FAIL old large source publication'; exit 1; }
+[ "$("${P[@]}" -c "SELECT status FROM snapflare_watermark.large_jobs WHERE id='$large_job';")" = retired ] || { echo 'FAIL stale large receipt'; exit 1; }
+# Expired v8 derivative may be recreated with a new immutable key; old job
+# stays recorded and no source photo is touched.
+"${P[@]}" -c "UPDATE snapflare_watermark.large_jobs SET expires_at=now()-interval '1 hour' WHERE id='$large_first_job';" >/dev/null
+[ -z "$(large_lookup 1 true)" ] || { echo 'FAIL expired large reachable'; exit 1; }
+[ "$(large_request 1 true)" = pending ] || { echo 'FAIL expired large request'; exit 1; }
+[ "$("${P[@]}" -c "SELECT count(*) FROM snapflare_watermark.large_jobs WHERE photo_id='large-1' AND status='retired' AND output_key='$large_first_key';")" = 1 ] || { echo 'FAIL expired identity retirement'; exit 1; }
+"${P[@]}" -c "UPDATE snapflare_watermark.large_jobs SET retire_after=now()-interval '1 hour' WHERE id='$large_first_job';" >/dev/null
+gc_key=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.large_gc_candidate()->>'key';" | tail -1)
+[ "$gc_key" = "$large_first_key" ] || { echo "FAIL exact large GC receipt: $gc_key"; exit 1; }
+[ "$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.large_gc_ack('$large_first_job','$large_first_key');" | tail -1)" = t ] || { echo 'FAIL expired large GC acknowledgement'; exit 1; }
+echo 'PASS on-demand large watermark queue: bounded dedupe, publication ACL, exact stage, stale source rejection, expiry and GC'

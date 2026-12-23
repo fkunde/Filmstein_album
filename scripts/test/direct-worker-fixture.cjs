@@ -82,13 +82,13 @@ async function upload(bytes,replace=false,checksum=sha(bytes),preset='4000'){
   assert.equal(reads,n)
   return id
 }
-async function run(id,expected){
+async function run(id,expected,timeoutMs=6000){
   await query("update snapflare_direct.work set available=now() where session_id=$1",[id])
   const file=require.resolve('../../dist/media-worker.cjs')
   delete require.cache[file]
   const log=console.info
   lastState=await new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>reject(Error('worker timeout')),6000)
+    const timer=setTimeout(()=>reject(Error('worker timeout')),timeoutMs)
     console.info=(tag,state)=>{if(tag==='media worker:'){clearTimeout(timer);console.info=log;resolve(state)}}
     require(file)
   })
@@ -483,6 +483,79 @@ async function test(){
   assert.equal(rotatedMeta.width,800);assert.equal(rotatedMeta.height,1600);assert.ok(!rotatedMeta.exif)
   assert.deepEqual(objects.get(rotatedAssets.find(x=>x.branch_type==='original').object_key),rotated)
   console.log('PASS matching JPEG entropy 1600/4000/6000; EXIF privacy, original, thumb, watermark and rotation')
+  // Actual 45MP-like large render: uses the same worker's scratch/budget,
+  // checks exact dimensions/alpha and retains one temporary generated object.
+  const largeProject=crypto.randomUUID(),largePhoto='GP-LARGE45MP'
+  const largeOriginal=largeProject+'/'+largePhoto+'/original/fixture.jpg'
+  const largeDisplay=largeProject+'/'+largePhoto+'/display/fixture.jpg'
+  const largeLogo='projects/'+largeProject+'/assets/watermark_logo.png'
+  const largeBytes=await sharp({create:{width:8192,height:5464,channels:3,background:'#000000'}}).jpeg().toBuffer()
+  objects.set(largeOriginal,largeBytes)
+  objects.set(largeDisplay,await sharp({create:{width:4000,height:2668,channels:3,background:'#000000'}}).jpeg().toBuffer())
+  objects.set(largeLogo,await sharp({create:{width:1600,height:800,channels:4,background:{r:255,g:255,b:255,alpha:1}}}).png().toBuffer())
+  const largeVisual={watermark:{enabled:true,position:'top-left',scale:1,opacity:0.3}}
+  const largeAssets={watermark_logo:{url:'https://cdn.invalid/'+largeLogo,version_token:'v1'}}
+  await query('insert into projects(id,visual_settings,project_assets) values($1,$2,$3)',[largeProject,largeVisual,largeAssets])
+  await query("insert into photos(global_photo_id,project_id,is_published,metadata) values($1,$2,true,'{}')",[largePhoto,largeProject])
+  for(const [branch,key,w,h] of [['original',largeOriginal,8192,5464],['display',largeDisplay,4000,2668]]){
+    await query("insert into photo_files(photo_id,branch_type,version_no,storage_provider,bucket_name,object_key,mime_type,file_size_bytes,width,height,checksum_sha256) values($1,$2,1,'r2','fixture-bucket',$3,'image/jpeg',$4,$5,$6,$7)",[largePhoto,branch,key,objects.get(key).length,w,h,sha(objects.get(key))])
+  }
+  // Match exact server watermark signature, not a forged client parameter.
+  const { getWatermarkVersionSignature }=await import('../../src/lib/clientWatermark.ts')
+  const largeSig=getWatermarkVersionSignature({project_assets:largeAssets,visual_settings:largeVisual})
+  const requestLarge=()=>requester.query('select snapflare_watermark.enqueue_large($1,$2,$3,true) as state',[largeProject,largePhoto,largeSig])
+  await Promise.all(Array.from({length:6},()=>requestLarge()))
+  assert.equal((await one('select count(*) from snapflare_watermark.large_jobs where project_id=$1',[largeProject])).count,'1')
+  process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED='true'
+  const beforeLargeOriginalPuts=originalPuts
+  await run(stale,'completed',45000)
+  const readyLarge=(await requester.query('select snapflare_watermark.current_large($1,$2,$3,true) as item',[largeProject,largePhoto,largeSig])).rows[0].item
+  assert.ok(readyLarge&&objects.has(readyLarge.key))
+  assert.equal(readyLarge.bytes,objects.get(readyLarge.key).length)
+  assert.equal((await sharp(objects.get(readyLarge.key)).metadata()).width,8192)
+  assert.equal((await sharp(objects.get(readyLarge.key)).metadata()).height,5464)
+  // 4% short-side margin ~219px; inside white logo at 30% on black.
+  const sample=await sharp(objects.get(readyLarge.key)).extract({left:300,top:300,width:1,height:1}).raw().toBuffer()
+  for(const channel of sample)assert.ok(channel>=72&&channel<=82)
+  assert.equal(originalPuts,beforeLargeOriginalPuts)
+  assert.deepEqual(objects.get(largeOriginal),largeBytes)
+  assert.equal((await one("select count(*) from photo_files where photo_id=$1 and branch_type='client-large'",[largePhoto])).count,'0')
+  assert.equal((await requestLarge()).rows[0].state,'ready')
+  // Do not allow the remaining ordinary HD job to obscure the no-repeat check.
+  process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED='false'
+  const afterLargeReads=reads
+  await run(stale,'idle')
+  assert.equal(reads,afterLargeReads)
+  assert.equal((await one('select count(*) from snapflare_watermark.large_jobs where project_id=$1',[largeProject])).count,'1')
+  // Only test-clock advancement + exact synthetic generated artifact, never
+  // a raw/original key. Checksum mismatch must hold receipt/object, then
+  // verified conditional deletion and HEAD404 can acknowledge retirement.
+  await query("update snapflare_watermark.large_jobs set status='retired',expires_at=now()-interval '1 hour',retire_after=now()-interval '1 hour' where id=$1",[readyLarge.jobId])
+  const sendBeforeGc=S3Client.prototype.send
+  let mismatch=true,deletes=0
+  S3Client.prototype.send=async function(cmd){
+    if(cmd.input.Key!==readyLarge.key)return sendBeforeGc.call(this,cmd)
+    const bytes=objects.get(readyLarge.key)
+    if(cmd.constructor.name==='HeadObjectCommand'){
+      if(!bytes)throw Object.assign(Error('missing'),{name:'NotFound',$metadata:{httpStatusCode:404}})
+      return {ContentLength:bytes.length,ContentType:'image/jpeg',ChecksumSHA256:mismatch?Buffer.from('0'.repeat(64),'hex').toString('base64'):Buffer.from(sha(bytes),'hex').toString('base64'),ETag:'"'+crypto.createHash('md5').update(bytes).digest('hex')+'"'}
+    }
+    assert.equal(cmd.constructor.name,'DeleteObjectCommand');assert.equal(cmd.input.IfMatch,'"'+crypto.createHash('md5').update(bytes).digest('hex')+'"')
+    deletes++;objects.delete(readyLarge.key);return {}
+  }
+  process.env.SNAPFLARE_WATERMARK_LARGE_GC='apply'
+  try{
+    await run(stale,'idle')
+    assert.equal(deletes,0);assert.ok(objects.has(readyLarge.key))
+    await query("update snapflare_watermark.large_jobs set gc_next_at=now()-interval '1 hour' where id=$1",[readyLarge.jobId])
+    mismatch=false;await run(stale,'idle')
+    assert.equal(deletes,1);assert.ok(!objects.has(readyLarge.key));assert.deepEqual(objects.get(largeOriginal),largeBytes)
+    assert.ok((await one('select collected_at from snapflare_watermark.large_jobs where id=$1',[readyLarge.jobId])).collected_at)
+  }finally{S3Client.prototype.send=sendBeforeGc;process.env.SNAPFLARE_WATERMARK_LARGE_GC='dry-run'}
+  process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED='false'
+  process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED='true'
+  await query("update projects set visual_settings='{}' where id=$1",[largeProject])
+  console.log('PASS actual 45MP on-demand large watermark worker: bound scratch, alpha, exact dimensions, no duplicate render/PUT')
   await requester.end()
   await canonicalIntakeChecks()
   console.log('PASS same worker watermark publish, no repeat render, latest version, disable, GC manifest')

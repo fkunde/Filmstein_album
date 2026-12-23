@@ -1,4 +1,5 @@
 "use client";
+import { checkClientRenderDownload } from '@/lib/clientRenderDownload'
 
 import PhotoDownloads from "./PhotoDownloads";
 import { Stars, type EditReview } from "./BridgeTools";
@@ -91,9 +92,9 @@ const PhotoCard = ({
           variantName === "client-display" ? "preview" : "download"
         }&disposition=attachment&v=${encodeURIComponent(photo.revision || String(photo.latestVersionNo ?? 1))}`
       : `/api/photos/${photo.id}/download?variant=${variantName}`;
-    const check = await fetch(url, { method: "HEAD" });
-    if (!check.ok) {
-      toast({ variant: "error", title: tr("Download failed") });
+    const check = await checkClientRenderDownload(url,clientDownloadMode);
+    if (check !== 'ready') {
+      toast({ variant: "error", title: check==='pending'?tr("Large image is being prepared. Try again shortly."):check==='unsupported'?tr("This large JPEG cannot be watermarked within the server limit. Download HD instead."):tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
