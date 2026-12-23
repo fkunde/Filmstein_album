@@ -1,5 +1,7 @@
 import {createReadStream} from 'node:fs'
 import type {Metadata} from 'sharp'
+import {fitsHd,HD_PRESET} from './displayPolicy.ts'
+import {stat} from 'node:fs/promises'
 
 export type DisplayPreset='original'|'1600'|'4000'|'6000'
 type Range={start:number;end:number}
@@ -94,9 +96,11 @@ async function* sanitized(source:string|Buffer,ranges:Range[],signal?:AbortSigna
 
 /** The immutable, private input is already hashed by the upload worker. */
 export async function reuseMatchingJpeg(source:string|Buffer,meta:Metadata,preset:DisplayPreset,signal?:AbortSignal){
-  if(preset==='original' || meta.format!=='jpeg' || meta.channels!==3 || meta.space!=='srgb' ||
+  const bytes=typeof source==='string'?(await stat(source)).size:source.length
+  const allowed=preset===HD_PRESET?fitsHd(meta.width,meta.height,bytes):preset!=='original'&&Math.max(meta.width,meta.height)===Number(preset)
+  if(!allowed || meta.format!=='jpeg' || meta.channels!==3 || meta.space!=='srgb' ||
      meta.hasProfile || meta.icc || (meta.orientation??1)!==1 || (meta.pages??1)!==1 ||
-     Math.max(meta.width,meta.height)!==Number(preset) || meta.width*meta.height>48_000_000)return null
+     meta.width*meta.height>48_000_000)return null
   const ranges=await imageRanges(chunks(source,signal))
   return ranges?sanitized(source,ranges,signal):null
 }

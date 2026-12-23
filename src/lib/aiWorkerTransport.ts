@@ -58,10 +58,11 @@ function bucket(){
   return name
 }
 export function specification(job:PhotoJob,action:'cull'|'retouch',retouch:boolean,engine:string,
-    config:ProjectAiRetouchConfig,source:PhotoFileRow,preset:unknown):Spec {
+    config:ProjectAiRetouchConfig,source:PhotoFileRow,_preset:unknown):Spec {
   check(source.object_key && source.photo_id===job.photoId && source.storage_provider==='r2' && source.bucket_name===bucket())
   check(source.branch_type==='original'||(!retouch && source.branch_type==='display'))
-  const edge=['original','1600','4000','6000'].includes(String(preset))?String(preset):'4000'
+  // New worker leases always use HD; already-issued leases carry their own immutable edge.
+  const edge='4000'
   const width=Number(source.width),height=Number(source.height)
   check(!retouch || (width>0 && height>0 && width*height<=48_000_000))
   return {...job,action,retouch,engine,sourceId:source.id,objectKey:source.object_key,width,height,preset:config.preset,

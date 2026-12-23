@@ -1,4 +1,10 @@
 {
+  "Large image": "大图",
+  "View large image": "查看大图",
+  "Download large image": "下载大图",
+  "Download large edit": "下载精修大图",
+  "Loading large image…": "正在加载大图…",
+  "HD keeps suitable JPEGs up to 4000 px and 5 MB; larger files have a separate large image.": "高清保留符合要求的 4000 像素、5 MB 以内 JPEG；超出任一条件时另生成高清图并保留大图。",
   "Processing {count} photos": "处理中 {count} 张",
   "Some processing tasks failed": "部分处理失败",
   "Processing status unavailable": "处理状态暂不可用",

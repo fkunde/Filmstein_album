@@ -1,6 +1,7 @@
 "use client";
 
 import {publishStrategy} from "@/lib/publishStrategy"
+import {hasLargeImage} from "@/lib/displayPolicy"
 import {downloadPhotoZip} from "@/lib/browserBulkDownload"
 import { useTranslator } from "@/i18n/client";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
@@ -2858,7 +2859,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
             <div className="mt-4 grid gap-2">
               <Button type="button" onClick={() => void handleBatchDownload('preview')} disabled={downloadingBatch}>{tr("Download HD")}</Button>
-              <Button type="button" variant="outline" onClick={() => void handleBatchDownload('full')} disabled={downloadingBatch}>{tr("Download full size")}</Button>
+              {photos.some(photo=>selectedPhotoIds.has(photo.id)&&hasLargeImage(photo.sizes))&&<Button type="button" variant="outline" onClick={() => void handleBatchDownload('full')} disabled={downloadingBatch}>{tr("Download large image")}</Button>}
               <Button type="button" variant="outline" onClick={() => void handleBatchDownload('original')} disabled={downloadingBatch}>{tr("Download camera original")}</Button>
               <Button type="button" variant="ghost" onClick={() => {if(downloadingBatch)bulkDownloadAbort.current?.abort();else setDownloadChoiceOpen(false)}}>{tr("Cancel")}</Button>
             </div>

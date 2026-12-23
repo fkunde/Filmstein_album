@@ -25,7 +25,8 @@ test('AI derivatives respect upload size, EXIF rotation and the native resolutio
 test('AI derivatives never enlarge small originals or accept a downscaled worker result', async () => {
   const input = await sample(1920, 1280)
   const images = await buildRetouchImages(input, { width: 1920, height: 1280 }, '4000')
-  assert.equal(images.display, input)
+  assert.deepEqual(await sharp(images.display).raw().toBuffer(),await sharp(input).raw().toBuffer())
+  assert.equal(images.original,input)
   await assert.rejects(buildRetouchImages(input, { width: 8192, height: 5464 }, '4000'), /full-resolution/)
 })
 

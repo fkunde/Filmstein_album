@@ -98,9 +98,9 @@ async function stage(client: Client, job: Job, root: string, signal: AbortSignal
       const thumbImage=await timeMediaPhase(timing,'thumbRender',()=>renderScratchThumb(file,ws,signal))
       timing.thumbEncodes=thumbImage.encodes
       const thumb = await timeMediaPhase(timing,'thumbPutHead',()=>persist(thumbImage,'thumb',s.id))
-      // Retouch uploads keep original dimensions. Never expose the original
-      // itself as a client-visible display (including GPS/EXIF).
-      const preset = s.classification === 'retouch_upload' ? 'original' : s.display_preset
+      // A replacement retains its full-size original branch but uses the same HD
+      // as every new upload. Old explicitly non-HD sessions retain their bound policy.
+      const preset = s.classification === 'retouch_upload' && s.display_preset !== '4000' ? 'original' : s.display_preset
       const displayImage=await timeMediaPhase(timing,'displayRender',()=>renderScratchDisplay(file,sourceBytes,preset,ws,signal))
       timing.displayEncodes=displayImage.encodes
       const display = await timeMediaPhase(timing,'displayPutHead',()=>persist(displayImage,'display',job.displayKey))

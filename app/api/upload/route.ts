@@ -381,13 +381,9 @@ export async function POST(req: Request) {
     const projectId = formData.get('projectId') as string | null;
     const folderId = formData.get('folderId') as string | null;
     const photoId = formData.get('photoId') as string | null;
-    const displayPresetRaw = formData.get('displayPreset');
     const uploadCategory = formData.get('uploadCategory') as string | null;
     const overwriteOriginal = uploadCategory === 'overwrite-original';
-    const displayPreset =
-      displayPresetRaw === 'original' || displayPresetRaw === '6000' || displayPresetRaw === '4000' || displayPresetRaw === '1600'
-        ? displayPresetRaw
-        : '4000';
+    const displayPreset = '4000';
 
     if (!file) {
       return new Response(JSON.stringify({ success: false, error: 'Missing file' }), { status: 400 });
@@ -674,9 +670,8 @@ export async function POST(req: Request) {
     let displayUrl = '';
 
     if (uploadKind === 'image') {
-      const isRetouchUpload = uploadCategory === 'retouch' || (hasSystemPhotoIdPrefix && targetPhotoId !== null) || (targetPhotoId !== null && (looksLikeRetouchFile(file.name) || extractVersionNoFromFileName(file.name) !== null));
       const thumbBuffer = await buildThumb(originalBuffer);
-      const displayBuffer = await buildDisplay(originalBuffer, isRetouchUpload ? 'original' : displayPreset);
+      const displayBuffer = await buildDisplay(originalBuffer, displayPreset);
       const thumbMeta = await getImageMetadata(thumbBuffer);
       const displayMeta = await getImageMetadata(displayBuffer);
       const safeName = sanitizeFileName(file.name.replace(/\.[^.]+$/, ''));
@@ -745,7 +740,7 @@ export async function POST(req: Request) {
           height: displayMeta.height,
           checksum_sha256: sha256(displayBuffer),
           exif: displayMeta.exif,
-          processing_meta: { derived_from: 'original', preset: isRetouchUpload ? 'original' : displayPreset },
+          processing_meta: { derived_from: 'original', preset: displayPreset },
           created_by: null,
         }])
         .select('id')

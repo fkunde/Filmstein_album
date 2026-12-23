@@ -23,9 +23,11 @@ export async function POST(req: Request) {
     const mimeType = typeof body?.mimeType === 'string' && body.mimeType.trim() ? body.mimeType.trim() : 'application/octet-stream'
     const fileSizeBytes = Number(body?.fileSizeBytes)
     const checksumSha256 = typeof body?.checksumSha256 === 'string' ? body.checksumSha256.trim().toLowerCase() : ''
-    const displayPreset = body?.displayPreset === 'original' || body?.displayPreset === '6000' || body?.displayPreset === '4000' || body?.displayPreset === '1600'
+    const requestedDisplayPreset = body?.displayPreset === 'original' || body?.displayPreset === '6000' || body?.displayPreset === '4000' || body?.displayPreset === '1600'
       ? body.displayPreset
       : '4000'
+    // New claims, including requests from older clients, use the fixed HD policy.
+    const displayPreset = '4000'
     const uploadDecision = body?.uploadDecision === 'overwrite' || body?.uploadDecision === 'skip' ? body.uploadDecision : null
     // Server-only canary gates one exact project without enabling all capable clients.
     // The usual authentication and project-management permission checks still apply.
@@ -63,7 +65,7 @@ export async function POST(req: Request) {
         .eq('id',requestId).maybeSingle()
       if(existingError) return Response.json({success:false,error:'Session lookup failed'},{status:503})
       if(existing) {
-        if(existing.project_id!==projectId || existing.created_by_admin_user_id!==auth.id || existing.file_name!==fileName || Number(existing.file_size_bytes)!==fileSizeBytes || existing.checksum_sha256!==checksumSha256 || existing.mime_type!==mimeType || existing.display_preset!==displayPreset || (existing.folder_id??null)!==folderId || (existing.upload_decision??null)!==uploadDecision || (body.expectedPhotoId && body.expectedPhotoId!==existing.matched_photo_id) || (body.nameDecision==='version' && existing.classification!=='retouch_upload'))
+        if(existing.project_id!==projectId || existing.created_by_admin_user_id!==auth.id || existing.file_name!==fileName || Number(existing.file_size_bytes)!==fileSizeBytes || existing.checksum_sha256!==checksumSha256 || existing.mime_type!==mimeType || (existing.display_preset!==displayPreset && existing.display_preset!==requestedDisplayPreset) || (existing.folder_id??null)!==folderId || (existing.upload_decision??null)!==uploadDecision || (body.expectedPhotoId && body.expectedPhotoId!==existing.matched_photo_id) || (body.nameDecision==='version' && existing.classification!=='retouch_upload'))
           return Response.json({success:false,error:'Request ID conflict'},{status:409})
         if(['uploaded','processing','completed'].includes(existing.status)) return Response.json({success:true,data:{sessionId:requestId,status:existing.status}})
         if(existing.status!=='initiated') return Response.json({success:false,error:'Upload session requires recovery'},{status:409})

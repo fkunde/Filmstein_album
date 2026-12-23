@@ -126,3 +126,17 @@ it('canary enables capability only for exact valid project UUID, never without p
  const legacy=await init(req(body));expect(legacy.status).toBe(200)
  expect((await legacy.json()).data.headers).toEqual({'Content-Type':'image/jpeg'})
 })
+
+it('new old-client requests bind 4000, but a pre-existing non-HD session replays only its original preset',async()=>{
+ const requested={...body,displayPreset:'1600'}
+ expect((await init(req(requested))).status).toBe(200)
+ expect(s.row.display_preset).toBe('4000')
+ // Existing canonical policy is identical regardless of obsolete preference.
+ expect((await init(req({...body,displayPreset:'6000'}))).status).toBe(200)
+ // Simulate a session durably created before rollout: the matching original
+ // preference is allowed; a different preference cannot rebind the session.
+ s.row.display_preset='1600'
+ expect((await init(req(requested))).status).toBe(200)
+ expect(s.row.display_preset).toBe('1600')
+ expect((await init(req({...body,displayPreset:'6000'}))).status).toBe(409)
+})

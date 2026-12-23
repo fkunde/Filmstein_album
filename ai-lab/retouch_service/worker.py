@@ -312,7 +312,8 @@ def _send_metadata(url: str, key: str, body: dict[str, Any], deadline: float | N
 
 
 def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[str, Any], jpeg: bytes, deadline: float | None = None) -> None:
-    from PIL import Image, ImageOps
+    from PIL import Image
+    from .display_jpeg import build_display_and_thumb
     lease_timeout(deadline, 40)
     files, bodies = {}, {}
     with Image.open(io.BytesIO(jpeg)) as image:
@@ -320,22 +321,9 @@ def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[st
             raise ValueError("Invalid rendered JPEG")
         files["original"] = {"width": image.width, "height": image.height}
         bodies["original"] = jpeg
-        display = item["edge"]
-        if display not in ("original", "1600", "4000", "6000"):
-            raise ValueError("Unknown display size")
-        # Engine outputs sRGB. Never copy full-resolution metadata to customer derivatives.
-        oriented = ImageOps.exif_transpose(image)
-        for branch, edge, quality in (("display", max(oriented.size) if display == "original" else int(display), 90),
-                                      ("thumb", 400, 76)):
-            derived = oriented.copy()
-            derived.thumbnail((edge, edge), Image.Resampling.LANCZOS)
-            derived.info.clear()
-            out = io.BytesIO()
-            derived.save(out, format="JPEG", quality=quality)
-            bodies[branch] = out.getvalue()
-            files[branch] = {"width": derived.width, "height": derived.height}
-            derived.close()
-        oriented.close()
+        for branch, (data, width, height) in build_display_and_thumb(jpeg, image, item["edge"]).items():
+            bodies[branch] = data
+            files[branch] = {"width": width, "height": height}
     for branch, data in bodies.items():
         files[branch].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     body = {"leaseId": lease, "photoId": item["photoId"], "workerName": worker,

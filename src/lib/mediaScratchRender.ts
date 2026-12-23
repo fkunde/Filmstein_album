@@ -4,7 +4,7 @@ import {createReadStream} from 'node:fs'
 import {stat} from 'node:fs/promises'
 import sharp from 'sharp'
 import type {ScratchWorkspace} from './mediaScratch.ts'
-import {selectDisplayQuality} from './displayJpeg.ts'
+import {displayByteTarget, displayRetryQuality, selectDisplayQuality} from './displayJpeg.ts'
 import {buildWatermarkedClientPreviewStream,type WatermarkSettings} from './clientPreviewAsset.ts'
 import type {WatermarkOverlayReuse} from './watermarkOverlayCache.ts'
 
@@ -24,7 +24,7 @@ async function metadata(source:string){
 /** Streams outputs into the already-reserved workspace; no full output Buffer. */
 export async function renderScratchDisplay(source:string,sourceBytes:number,preset:DisplayPreset,ws:ScratchWorkspace,signal?:AbortSignal):Promise<RenderedScratchImage>{
  const meta=await metadata(source),q=selectDisplayQuality(preset,sourceBytes,meta.width,meta.height),edge=preset==='original'?Math.max(meta.width,meta.height):Number(preset)
- // A matching original may exceed 1 MiB. Keep within the reserved output budget.
+ // HD reuses only within both thresholds; legacy presets retain their bound policy.
  const reused=sourceBytes<=120*1024*1024?await reuseMatchingJpeg(source,meta,preset,signal):null
  if(reused)return describe(await ws.writeOutput(reused,signal),0)
  const encode=(quality:number)=>{
@@ -34,7 +34,8 @@ export async function renderScratchDisplay(source:string,sourceBytes:number,pres
  }
  let file=await ws.writeOutput(encode(q),signal),encodes=1
  const size=(await stat(file)).size
- if(size>1024*1024){file=await ws.writeOutput(encode(Math.max(50,q-12)),signal);encodes++}
+ const target=displayByteTarget(preset)
+ if(size>target){file=await ws.writeOutput(encode(displayRetryQuality(q,size,target)),signal);encodes++}
  return describe(file,encodes)
 }
 export async function renderScratchThumb(source:string,ws:ScratchWorkspace,signal?:AbortSignal):Promise<RenderedScratchImage>{

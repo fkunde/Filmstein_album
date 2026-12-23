@@ -1,5 +1,6 @@
 import {reuseMatchingJpeg,type DisplayPreset} from './jpegReuse.ts'
 import sharp from 'sharp'
+import {HD_MAX_BYTES,HD_PRESET} from './displayPolicy.ts'
 
 /** Explicit heuristics; historical encoder qualities were not recorded. */
 export function selectDisplayQuality(preset: DisplayPreset,sourceBytes:number,width:number,height:number):number {
@@ -7,7 +8,20 @@ export function selectDisplayQuality(preset: DisplayPreset,sourceBytes:number,wi
   const scale=Math.min(1,maxEdge/edge)
   const sourceDensity=sourceBytes/Math.max(1,width*height)
   const targetDensity=sourceBytes/Math.max(1,width*height*scale*scale)
+  // HD is not a 1MiB preview. Preserve more detail while aiming below 5MiB.
+  if(preset===HD_PRESET) return targetDensity>1.5?84:targetDensity>0.6?88:92
   return preset==='original'?84:targetDensity>1.5?78:sourceDensity<0.25?82:80
+}
+
+export function displayByteTarget(preset:DisplayPreset) {
+  return preset===HD_PRESET?HD_MAX_BYTES:1024*1024
+}
+export function displayRetryQuality(quality:number,encodedBytes:number,target:number) {
+  // At most one extra encode; retain dimensions even for unusually complex images.
+  if(target!==HD_MAX_BYTES) return Math.max(50,quality-12)
+  // Aggressive, adaptive retry avoids many iterative encodes on high-entropy
+  // images. Quality floor keeps a useful image rather than failing the upload.
+  return Math.max(20,Math.min(quality-12,Math.floor(quality*Math.pow(target/encodedBytes,1.1))))
 }
 
 /** Best-effort size target; preserve dimensions, at most two full encodes. */
@@ -30,5 +44,6 @@ export async function encodeDisplayJpeg(buffer: Buffer, preset: DisplayPreset) {
     return pipeline.jpeg({ quality: q, mozjpeg: true }).toBuffer()
   }
   const first = await encode(quality)
-  return first.length <= 1024 * 1024 ? first : encode(Math.max(50, quality - 12))
+  const target=displayByteTarget(preset)
+  return first.length <= target ? first : encode(displayRetryQuality(quality,first.length,target))
 }

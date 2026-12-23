@@ -146,7 +146,7 @@ const UploadPanelContent = ({delivery, initialFiles,
     filesRef.current = next;
     setFilesState(next);
   }, []);
-  const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000" | "1600">("4000");
+  const displayPreset = "4000" as const;
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFolderId, setSelectedFolderId] = useState<string>(initialFolderId ?? "");
   const [showNewFolder, setShowNewFolder] = useState(false);
@@ -624,13 +624,7 @@ const UploadPanelContent = ({delivery, initialFiles,
             <input type="radio" name="publish" checked={publish===value} onChange={()=>setPublish(value)} className="mt-1 accent-tech-blue"/>
             <span className="text-sm font-medium text-gallery-ink">{tr(strategyLabels[value ? publishMode : "manual"])}<span className="mt-1 block text-xs font-normal text-gallery-stone">{tr(strategyHints[value ? publishMode : "manual"])}</span></span>
           </label>)}
-          <details className="pt-2 text-sm"><summary className="cursor-pointer">{tr("More settings")}</summary>
-            <label className="mt-3 flex items-center justify-between gap-2">{tr("Display version")}
-              <select className="rounded-md border p-2" value={displayPreset} onChange={e=>setDisplayPreset(e.target.value as typeof displayPreset)}>
-                <option value="original">{tr("Original")}</option><option value="6000">{tr("Max edge 6000px")}</option><option value="4000">{tr("Max edge 4000px")}</option><option value="1600">{tr("Max edge 1600px")}</option>
-              </select>
-            </label>
-          </details>
+          <p className="pt-2 text-xs text-gallery-stone">{tr("HD keeps suitable JPEGs up to 4000 px and 5 MB; larger files have a separate large image.")}</p>
         </fieldset>}
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t p-4">
