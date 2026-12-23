@@ -95,6 +95,120 @@ async function run(id,expected){
 async function live(){
   return query(`select id,branch_type,object_key from photo_files where processing_meta->>'bin_id' is null order by branch_type`)
 }
+async function gcChecks(old,current,sid){
+ const app=process.argv.slice(), savedSend=S3Client.prototype.send
+ const savedAccount=process.env.R2_ACCOUNT_ID
+ process.env.R2_ACCOUNT_ID='0'.repeat(32)
+ const gc=async(...flags)=>{
+  process.argv=[app[0],app[1],'--gc',...flags]
+  const file=require.resolve('../../dist/media-worker.cjs')
+  delete require.cache[file]
+  const log=console.info,err=console.error
+  try{
+   return await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(Error('GC deadline')),10000)
+    console.info=(prefix,result)=>{if(prefix==='media worker:'){clearTimeout(timer);resolve(result)}}
+    console.error=()=>{clearTimeout(timer);reject(Error('GC refused'))}
+    require(file)
+   })
+  }finally{console.info=log;console.error=err;process.argv=app;process.exitCode=0}
+ }
+ const stage=(await one('select source_key from snapflare_direct.receipts where session_id=$1',[sid])).source_key
+ const original=(await one('select f.object_key from photo_files f join snapflare_direct.receipts r on r.original_id=f.id where r.session_id=$1',[sid])).object_key
+ const initial=new Map(objects)
+ const calls=[],deleted=[]
+ const etag=buf=>'"'+sha(buf).slice(0,32)+'"'
+ let inject='none',afterSeal=false
+ const copy=key=>query('insert into photo_file_copies(photo_file_id,storage_key) values($1,$2)',[current.id,key])
+ S3Client.prototype.send=async function(cmd){
+  const k=cmd.input.Key,bytes=objects.get(k)
+  assert.equal(cmd.input.Bucket,'fixture-bucket')
+  calls.push(cmd.constructor.name)
+  if(cmd.constructor.name==='HeadObjectCommand'){
+   assert.equal(cmd.input.ChecksumMode,'ENABLED')
+   if(!bytes)throw Object.assign(Error('missing'),{name:'NotFound',$metadata:{httpStatusCode:404}})
+   if(inject==='late-ref'&&k===old.object_key)await copy(k)
+   return {ContentLength:bytes.length,ContentType:'image/jpeg',LastModified:new Date(Date.now()-172800000),
+     ETag:etag(bytes),ChecksumSHA256:inject==='bad-head'?'incorrect':Buffer.from(sha(bytes),'hex').toString('base64')}
+  }
+  assert.equal(cmd.constructor.name,'DeleteObjectCommand')
+  assert.ok([stage,old.object_key].includes(k))
+  assert.equal(cmd.input.IfMatch,etag(bytes))
+  assert.equal((await one('select refs from snapflare_gc.gate where victim=$1',[k])).refs,'0')
+  await assert.rejects(copy('https://cdn.invalid/'+k),/retired media namespace/)
+  afterSeal=true
+  if(inject==='precondition')throw Object.assign(Error('condition failed'),{$metadata:{httpStatusCode:412}})
+  objects.delete(k);deleted.push(k)
+  if(inject==='lost-ack')throw Error('response lost after delete')
+  return {}
+ }
+ try{
+  assert.equal((await gc()).preview,0)
+  await query("update snapflare_watermark.garbage set not_before=now()-interval '1 hour',created_at=now()-interval '2 hours'")
+  await query("update snapflare_direct.receipts set committed_at=now()-interval '2 days'")
+  await query("update upload_sessions set completed_at=now()-interval '2 days' where status='completed'")
+  await query("insert into snapflare_watermark.garbage(bucket,object_key,reason,not_before,created_at) values('fixture-bucket',$1,'legacy_review',now()-interval '3 days',now()-interval '3 days')",[original])
+  const plan=await gc('--limit=5')
+  assert.deepEqual(plan,{mode:'dry-run',preview:1,stage:1,held:0,removed:0,reconciled:0})
+  assert.equal(calls.length,0)
+  await assert.rejects(gc('--apply'),/refused/)
+  await assert.rejects(gc('--limit=6'),/refused/)
+  assert.equal(calls.length,0)
+  process.env.SNAPFLARE_MEDIA_GC='apply'
+  await copy('https://cdn.invalid/'+encodeURIComponent(old.object_key)+'?cache=1')
+  await query('update projects set project_assets=project_assets||$1::jsonb where id=$2',[{banner:{url:stage}},project])
+  const none=await gc('--apply','--limit=5')
+  assert.equal(none.stage+none.preview,0)
+  await query("update projects set project_assets=project_assets-'banner' where id=$1",[project])
+  await query('delete from photo_file_copies')
+  // An uncommitted reference holds the gate. Planning cannot authorize a deletion.
+  await query('select pg_advisory_lock(734992145::bigint)')
+  await assert.rejects(gc('--apply'),/refused/)
+  await query('select pg_advisory_unlock(734992145::bigint)')
+  await query('alter table photo_file_copies disable trigger snapflare_gc_track')
+  await assert.rejects(gc(),/refused/)
+  await query('alter table photo_file_copies enable always trigger snapflare_gc_track')
+  assert.equal(calls.length,0)
+  inject='bad-head'
+  assert.equal((await gc('--apply','--limit=5')).held,2)
+  assert.equal(deleted.length,0)
+  inject='precondition'
+  await assert.rejects(gc('--apply'),/refused/)
+  assert.ok(afterSeal)
+  assert.ok(objects.has(stage))
+  assert.equal((await one('select source_object_key from upload_sessions where id=$1',[sid])).source_object_key,null)
+  inject='none'
+  const first=await gc('--apply')
+  assert.equal(first.removed,1)
+  assert.deepEqual(deleted,[stage])
+  assert.ok((await one('select staged_removed_at from snapflare_direct.receipts where session_id=$1',[sid])).staged_removed_at)
+  inject='late-ref'
+  assert.equal((await gc('--apply')).held,1)
+  assert.ok(objects.has(old.object_key))
+  await query('delete from photo_file_copies')
+  inject='lost-ack'
+  await assert.rejects(gc('--apply'),/refused/)
+  assert.deepEqual(deleted,[stage,old.object_key])
+  assert.equal((await gc('--apply')).reconciled,1)
+  assert.equal((await gc('--apply')).removed,0)
+  assert.equal(deleted.length,2)
+  for(const [k,v] of initial)if(!deleted.includes(k))assert.deepEqual(objects.get(k),v)
+  assert.ok(objects.has(current.object_key)&&objects.has(original))
+  const worker=new Client({user:'snapflare_media_worker'})
+  await worker.connect()
+  try{
+   await assert.rejects(worker.query('select * from snapflare_gc.gate'),/permission denied/)
+   await assert.rejects(worker.query('select snapflare_gc.plan(6)'),/invalid GC limit/)
+   await assert.rejects(worker.query("select snapflare_gc.seal('{}','x')"),/singleton required/)
+  }finally{await worker.end()}
+  console.log('PASS GC CLI dry-run, copy/cover guard, disabled trigger, late reference, conditional retry, lost ACK; only one retired preview and its eligible staging duplicate deleted')
+ }finally{
+  S3Client.prototype.send=savedSend
+  process.env.R2_ACCOUNT_ID=savedAccount
+  delete process.env.SNAPFLARE_MEDIA_GC
+ }
+}
+
 async function test(){
   assert.match(process.env.PGHOST,/^\/(private\/)?tmp\/sf-direct\.[a-zA-Z0-9]+\/sock$/)
   process.argv.push('--once')
@@ -211,6 +325,7 @@ async function test(){
   assert.ok(current.processing_meta.watermark_signature.includes('top-right'))
   assert.equal((await one("select count(*) from snapflare_watermark.garbage where object_key=$1",[wm.object_key])).count,'1')
   assert.equal((await one("select count(*) from snapflare_watermark.garbage where object_key=$1",[current.object_key])).count,'0')
+  await gcChecks(wm,current,next)
   await query("update projects set visual_settings='{}' where id=$1",[project])
   await run(stale,'idle')
   assert.equal((await one('select snapflare_watermark.progress($1) as p',[project])).p.enabled,false)
