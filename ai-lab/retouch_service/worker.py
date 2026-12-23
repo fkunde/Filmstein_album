@@ -431,8 +431,17 @@ def supports_partial_retouch(response):
 
 
 def pure_retouch_job(job):
-    return bool(job.get("retouch") and not job.get("cull") and job.get("items") and
+    # Actions alone are not sufficient: an already-screened combined run can
+    # contain only retouch actions even though the durable stream is cull-bound.
+    return bool(job.get("partialRetouchComplete") is True and job.get("retouch") and
+                not job.get("cull") and job.get("items") and
                 all(item.get("action") == "retouch" for item in job["items"]))
+
+
+def prefetch_headroom(response, requested, remaining):
+    limit = negotiated_retouch_batch(response, requested)
+    headroom = max(0, limit - remaining)
+    return headroom if headroom >= max(2, limit // 2) else 0
 
 
 def process_claimed_job(
@@ -867,12 +876,11 @@ def main() -> None:
                 if args.once or stop_requested or reporter is None or prefetched_future is not None:
                     return
                 next_requested, _ = read_throughput_settings(args.throughput_settings, throughput_defaults)
-                max_size = negotiated_retouch_batch(res, next_requested)
                 remaining = len(job["items"]) - reporter.committed
-                headroom = max_size - remaining
+                headroom = prefetch_headroom(res, next_requested, remaining)
                 # The durable server also enforces its own outstanding cap.
                 # Avoid one-photo chatter; let a nearly full batch drain.
-                if headroom >= max(2, max_size // 2):
+                if headroom:
                     prefetched_future = (prefetch_pool.submit(claim, headroom), headroom)
                     print(f"  剩余 {remaining} 张，后台预取下一批最多 {headroom} 张", flush=True)
                     return True

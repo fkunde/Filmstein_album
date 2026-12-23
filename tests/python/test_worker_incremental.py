@@ -41,8 +41,36 @@ class Incremental(unittest.TestCase):
     def test_capability_is_explicit_and_pure_only(self):
         self.assertFalse(worker.supports_partial_retouch({'capabilities':{'partialRetouchComplete':1}}))
         self.assertTrue(worker.supports_partial_retouch({'capabilities':{'partialRetouchComplete':True}}))
-        self.assertTrue(worker.pure_retouch_job({'retouch':True,'items':[{'action':'retouch'}]}))
-        self.assertFalse(worker.pure_retouch_job({'retouch':True,'cull':True,'items':[{'action':'retouch'}]}))
+        self.assertFalse(worker.pure_retouch_job({'retouch':True,'items':[{'action':'retouch'}]}))
+        self.assertFalse(worker.pure_retouch_job({'partialRetouchComplete':False,'retouch':True,'cull':False,'items':[{'action':'retouch'}]}))
+        self.assertTrue(worker.pure_retouch_job({'partialRetouchComplete':True,'retouch':True,'items':[{'action':'retouch'}]}))
+        self.assertFalse(worker.pure_retouch_job({'partialRetouchComplete':True,'retouch':True,'cull':True,'items':[{'action':'retouch'}]}))
+    def test_prefetch_bound(self):
+        cap={'capabilities':{'retouchBatchSizeMax':12}}
+        self.assertEqual(worker.prefetch_headroom(cap,12,10),0)
+        self.assertEqual(worker.prefetch_headroom(cap,12,4),8)
+        self.assertEqual(worker.prefetch_headroom(cap,3,4),0)
+        self.assertEqual(worker.prefetch_headroom(cap,6,2),4)
+        self.assertEqual(worker.prefetch_headroom({},12,2),0)
+    def test_exact_retry_and_expired_lease(self):
+        from datetime import datetime, timedelta, timezone
+        job={'leaseId':'fixture','retouch':True,'items':[{'action':'retouch'}]}
+        reporter=worker.PartialResultReporter(job,'https://fixture.invalid','fixture','worker')
+        payloads=[]
+        def request(url,key,body,**opts):
+            import json
+            payloads.append(json.dumps(body,sort_keys=True))
+            if len(payloads)==1:raise OSError('synthetic dropped response')
+            return 200,{'success':True,'remaining':0}
+        with patch.object(worker,'_http_json',side_effect=request),patch.object(worker.time,'sleep'):
+            reporter.add('id',None);reporter.flush_if_due(force=True)
+        self.assertEqual(len(payloads),2);self.assertEqual(payloads[0],payloads[1]);self.assertEqual(reporter.committed,1)
+        job['leaseExpiresAt']=(datetime.now(timezone.utc)-timedelta(seconds=5)).isoformat()
+        expired=worker.PartialResultReporter(job,'https://fixture.invalid','fixture','worker')
+        with patch.object(worker,'_http_json') as send:
+            expired.add('id',None);expired.flush_if_due(force=True)
+            send.assert_not_called()
+        self.assertTrue(expired.failed)
     def test_memory_limit(self):
         with patch.object(worker.os,'sysconf',side_effect=[48*1024**3//16384,16384]):
             with patch.object(worker,'mac_free_bytes',return_value=3*1024**3):self.assertEqual(worker.effective_retouch_concurrency(6),2)
