@@ -216,3 +216,38 @@ cannot be safely decoded fail the job. No implicit downgrade of resolution.
   signed GET SHA, mismatched ETag DELETE (412), matching ETag DELETE and HEAD 404.
   Only this synthetic object was touched; no user data was read or removed.
   Keep actual GC in dry-run until the operator explicitly enables it.
+
+### Source stream SHA and phase timing candidate
+
+The scratch writer computes SHA-256 while streaming the source to its private
+file, and captures the actual write descriptor stat before it closes. An
+in-process, workspace-scoped attestation contains the digest and device,
+inode, byte count, owner, mode, link count, nanosecond mtime and ctime; it
+is cleared before workspace cleanup. The direct worker compares that digest
+against the session's existing checksum before image decoding. Publication
+opens the verified file with `O_NOFOLLOW` and uses bounded, descriptor-pinned
+64 KiB reads; the source attestation is accepted only when the descriptor
+stat still matches. Files without attestation and all rendered outputs
+retain their independent SHA pass. File identity is rechecked before and
+after transfer; the conditional single-part PUT still submits
+`ChecksumSHA256`, and size/conditional-conflict GET SHA verification and
+DB receipt semantics do not change. This avoids one full scratch read for
+each authenticated original (3.61 GiB across the previous 356-photo batch);
+there is no change to R2 network transfer or encoding quality.
+
+The worker now emits a single `[snapflare-media-timing]` JSON aggregate every
+20 direct attempts (including retries). Measurements are monotonic: count,
+mean and max milliseconds per stage (GET/spool including reservation,
+source verification, metadata, original PUT/HEAD, thumbnail and display
+render and publish, stage including cleanup, DB publish, total job), plus
+source bytes, success/failure counts and counts of actual JPEG encodes,
+display reuse and second-pass encoding. No project ID, filename, photo ID,
+R2 key, error text or image content is logged. A partial batch can remain
+unreported on shutdown. Use these measurements with the existing cgroup
+and DB probes to identify the next bottleneck rather than guessing.
+
+Synthetic acceptance includes source SHA mismatch, same-size rewrite with
+restored mtime, inode replacement, mutation during PUT, bounded reads,
+lost PUT acknowledgement with matching conditional replay, conflicting
+object readback, scratch cleanup, existing real Sharp output tests and
+fake SDK boundary tests. No production R2 or DB changes are required.
