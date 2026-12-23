@@ -37,6 +37,7 @@ type ManualRun = ManualOptions & {
 export type BatchResult = {
   done: Set<string>
   skipped?: Set<string>
+  terminal?: boolean
   offline?: boolean
 }
 
@@ -187,10 +188,10 @@ export class PhotoJobQueue {
     const next = { ...current, jobs: [] as PhotoJob[] }
     const ids = new Set(batch.map(j => j.photoId))
     for (const job of current.jobs) {
-      if (!ids.has(job.photoId)) next.jobs.push(job)
+      if (!ids.has(job.photoId) || !batch.some(j=>j.photoId===job.photoId && j.attempts===job.attempts)) next.jobs.push(job)
       else if (result.skipped?.has(job.photoId)) next.skipped++
       else if (!result.done.has(job.photoId)) {
-        if (!result.offline && job.attempts >= 3) next.failed++
+        if (result.terminal || (!result.offline && job.attempts >= 3)) next.failed++
         else next.jobs.push(this.retry(job, now, result.offline))
       }
     }
@@ -212,7 +213,11 @@ export class PhotoJobQueue {
     await this.commit(async () => {
       if (batch[0].runId) return this.finishManual(batch, result, now)
       for (const job of batch) {
-        if (result.done.has(job.photoId)) {
+        const active=this.jobs.get(key(job))
+        if(!active || active.queuedAt!==job.queuedAt || active.attempts!==job.attempts) continue
+        const failed=result.terminal || (!result.offline && job.attempts>=3 && !result.done.has(job.photoId))
+        if(failed)await this.write(key(job)+'.failed',active)
+        if (failed || result.done.has(job.photoId)) {
           await rm(join(this.directory, key(job) + '.json'), { force: true })
           this.jobs.delete(key(job))
         } else await this.save(this.retry(job, now, result.offline))

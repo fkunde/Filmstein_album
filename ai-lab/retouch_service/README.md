@@ -1,45 +1,54 @@
-# Snapflare Standalone AI Retouch Service (V4.4 Prototype)
+# Snapflare Mac Worker — r2-v2
 
-独立可部署的非生成式商业 AI 自动修图服务原型（与主站 Next.js 代码完全解耦，当前仅位于 `ai-lab/`，未接入正式线上站点）。
+The web process handles control messages only. The standalone HTTP service retains diagnostics;
+image POSTs (including the old burst and instant-preview APIs) are retired. Upgrade the Mac
+worker and use album jobs, not a local JPEG proxy. Do not configure a fallback URL.
 
-## 架构解耦（为什么以后改引擎不会影响服务与主站）
+## Order for an approved deployment
 
-```text
-HTTP / CLI 外壳 (retouch_service/server.py, cli.py)
-        ↓  固定契约 (RetouchRequestOptions -> RetouchResult)
-引擎适配层 (retouch_service/pipeline.py)
-        ↓  可随时迭代升级
-修图算法内核 (retouch_v3/: analyzer, engine, skin, brand, crop, scene_sync)
-```
+1. Stop polling. Back up the DB, persistent photo jobs directory (private, mode 0700) and canonical
+   service environment. Drain active direct uploads. Apply the media migrations through
+   20261223080000 in order and set the one authorized bucket in snapflare_watermark.settings.
+   On the intended **private** PG17 database, with the migration administrator:
+   `psql -X -v ON_ERROR_STOP=1 -f supabase/migrations/20261223090000_ai_worker_publish.sql`.
+   No deploy hook runs SQL. Migration 09 installs an upload receipt outbox and a private
+   schema; no HTTP RPC, anon grants, database password or TCP listener.
+2. Restrict snapflare_ai_api to the web OS account via the existing peer-only Unix socket.
+   Example pg_ident line: `sf_ai filmstein snapflare_ai_api`. In pg_hba before wider rules:
+   `local <actual_album_database> snapflare_ai_api peer map=sf_ai`, then
+   `local all snapflare_ai_api reject`. Verify effective rules and reload. Confirm the role has no
+   table DML and no membership in elevated roles. Keep the web app single-instance with the same
+   absolute SNAPFLARE_PHOTO_JOBS_DIR across releases. Use canonical SNAPFLARE_DATABASE_MODE=postgres,
+   SNAPFLARE_MEDIA_DB_SOCKET_DIR/NAME/PORT and private PostgREST configuration as for the media
+   worker. Preserve session secrets; no DB or account credentials on Mac.
+3. Deploy matching app + worker. SNAPFLARE_RETOUCH_DISABLED=1 pauses claims and result acceptance;
+   the outbox retains direct jobs. Unset or 0 enables pull only, never HTTP fallback. Use the
+   super-admin Worker Key UI and interactive prompt (not a command-line key); use an isolated Python
+   ML environment with project dependencies, Pillow and locally installed models:
+   `PYTHONPATH=ai-lab python3 -m retouch_service.worker --server https://your-album.example --once`.
+   Remove --once for normal polling. Legacy workers receive 426. Missing/non-R2/unsupported originals
+   must be migrated and registered first. Check pending jobs, failed runs, disabled state and
+   synthetic authorized album before permitting customer traffic.
+4. Only immutable R2 outputs under three independent random keys are signed. GET/PUT validity
+   at most 600/180 seconds. Never log the responses. Worker verifies available source SHA-256,
+   derives original/edit, metadata-free display and thumb, PUTs with signed length, checksum and
+   create-only precondition. Web HEAD checks each; a transaction rechecks worker identity, lease,
+   current version and live files, then registers all three or none. The trusted worker is responsible
+   for actual pixel inspection. Display insertion drives the existing watermark queue, not a bypass.
+   Check conditional PUT, SHA-256 and HEAD metadata support against an isolated R2 bucket before release.
+5. Leases expire in 4–10 minutes. Four total delivery attempts per queued target; manual failures
+   appear in run progress, automatic terminal failures are private .failed files (resubmit manually).
+   Completed receipts deduplicate retries. Unreferenced immutable keys remain in task manifests
+   for later reference-aware GC, never delete an original. On rollback pause polling and disable
+   AI, keep new rows and objects, and revert only to a compatible non-proxy app. Empty installation
+   only: `psql -X -v ON_ERROR_STOP=1 -f supabase/rollback/20261223090000_ai_worker_publish.sql`.
+   Populated rollback refuses until separate reconciliation. No blanket object deletion.
 
-- **改算法 / 升级内核（如 V4.4 → V5.0）**：只修改 `retouch_v3/` 内部逻辑，对外 HTTP 接口与响应格式不变；
-- **新增预设或挂载 `.cube` LUT**：直接新增 JSON 配方或通过请求参数 `preset` / `lut_path` 热插拔；
-- **灰度与回滚**：每次返回均带 `engine_version` 与完整可解释 `params` JSON，随时按镜像标签回滚。
+## Synthetic regression
 
-## 本地启动
-
-```bash
-PYTHONPATH=ai-lab /Users/yuki/filmstein_album/ai-lab/private/bench/bin/python -m retouch_service.server --port 8787
-```
-
-## 接口说明
-
-- `GET /health`：健康检查、引擎版本、已加载预设列表与活跃场景同步会话数
-- `GET /presets`：查看内置预设配方与默认参数
-- `POST /v1/retouch`：
-  - **二进制直传模式**（`Content-Type: image/jpeg`，参数走 Query String，直接返回处理后的 JPEG 并在响应头附带 `X-Snapflare-Engine` / `X-Snapflare-Timing-Ms` / `X-Snapflare-QC-Passed`）：
-    ```bash
-    curl -X POST "http://127.0.0.1:8787/v1/retouch?preset=clean_tech_cool&brand_preset=vivo&session_id=album-01" \
-      -H "Content-Type: image/jpeg" \
-      --data-binary @input.jpg \
-      -o preview_1920.jpg
-    ```
-  - **JSON 模式**（`Content-Type: application/json`，传 `image_base64` 与自定义参数，返回 `image_base64` + 完整可解释 `params` JSON + `qc` + `timing_ms`）
-- `DELETE /v1/sessions/<session_id>`：释放指定活动相册的实时场景同步缓存
-
-## Docker 构建（纯 CPU 容器）
-
-```bash
-docker build -f ai-lab/retouch_service/Dockerfile -t snapflare-retouch:v4.4 .
-docker run --rm -p 8787:8787 -m 1g snapflare-retouch:v4.4
-```
+`PG_BIN=/absolute/path/to/pg17/bin bash scripts/test/direct-worker-pg17.sh` (non-root; private
+disposable cluster, Python Pillow, fake S3, synthetic engine, real HTTP handlers and worker code);
+`python3 ai-lab/retouch_service/test_service.py`;
+`python3 -m unittest discover -s tests/python -p 'test_worker*.py'` (NumPy).
+These tests do not certify live R2, recognition quality, Linux packaging or production resources.
+The 500-report grouping test drives one continuous culler, not 500 independent HTTP claims.

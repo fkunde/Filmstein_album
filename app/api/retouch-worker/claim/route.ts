@@ -1,3 +1,4 @@
+import {identity} from '@/lib/aiWorkerTransport'
 import { claimWorkerBatch } from '@/lib/automaticRetouch'
 import { extractWorkerKeyFromRequest, verifyWorkerKey } from '@/lib/retouchWorkerStore'
 
@@ -32,7 +33,9 @@ export async function POST(req: Request) {
     const workerName = typeof body.workerName === 'string' && body.workerName.trim() ? body.workerName.trim() : 'Mac Worker'
     const engineVersion = typeof body.engineVersion === 'string' && body.engineVersion.trim() ? body.engineVersion.trim() : 'v5.1.2'
 
-    const job = await claimWorkerBatch(workerName, engineVersion)
+    if(req.headers.get('x-snapflare-protocol')!=='r2-v2')
+      return Response.json({success:false,error:'Upgrade worker to r2-v2'},{status:426})
+    const job = await claimWorkerBatch(workerName, engineVersion,identity(rawKey,workerName,engineVersion))
     return Response.json(
       {
         success: true,
@@ -41,9 +44,9 @@ export async function POST(req: Request) {
       },
       { headers: { 'Cache-Control': 'private, no-store' } },
     )
-  } catch (err) {
+  } catch {
     return Response.json(
-      { success: false, error: err instanceof Error ? err.message : 'Claim failed' },
+      { success: false, error: 'Claim failed' },
       { status: 500 },
     )
   }

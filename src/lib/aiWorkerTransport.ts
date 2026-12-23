@@ -1,0 +1,179 @@
+import 'server-only'
+import {createHash, randomUUID} from 'node:crypto'
+import {isAbsolute} from 'node:path'
+import {Client} from 'pg'
+import {S3Client,GetObjectCommand,HeadObjectCommand,PutObjectCommand} from '@aws-sdk/client-s3'
+import {getSignedUrl} from '@aws-sdk/s3-request-presigner'
+// Path-style keeps the HTTPS hostname at account.r2.cloudflarestorage.com.
+const r2=new S3Client({region:'auto',forcePathStyle:true,
+  endpoint:'https://'+process.env.R2_ACCOUNT_ID+'.r2.cloudflarestorage.com',
+  credentials:{accessKeyId:process.env.R2_ACCESS_KEY_ID!,secretAccessKey:process.env.R2_SECRET_ACCESS_KEY!}})
+import type {PhotoJob} from './photoJobQueue'
+import type {PhotoFileRow} from './photoVersions'
+import type {ProjectAiRetouchConfig} from '../data/mockData'
+
+const branches=['original','display','thumb'] as const
+type Branch=typeof branches[number]
+type Descriptor={width:number;height:number;bytes:number;sha256:string}
+type Manifest=Record<Branch,Descriptor>
+type Spec=PhotoJob & {
+  action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
+  preset:string; intensity:number; edge:string; keys:Record<Branch,string>; attemptKey:string
+}
+export function check(ok:unknown):asserts ok {if(!ok) throw Error('Rejected worker metadata')}
+export function fields(obj:unknown,keys:string[]):asserts obj is Record<string,unknown>{
+  check(obj && typeof obj==='object' && !Array.isArray(obj) && Object.keys(obj).every(k=>keys.includes(k)))
+}
+const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export function identity(key:string,name:unknown,engine:unknown){
+  check(key && typeof name==='string' && name.trim() && name.length<=128 && typeof engine==='string' && engine.trim() && engine.length<=128)
+  return hash([key,name,engine])
+}
+export async function aiDB<T>(fn:(client:Client)=>Promise<T>){
+  const host=process.env.SNAPFLARE_MEDIA_DB_SOCKET_DIR,database=process.env.SNAPFLARE_MEDIA_DB_NAME
+  const port=Number(process.env.SNAPFLARE_MEDIA_DB_PORT || 5432)
+  check(process.env.SNAPFLARE_DATABASE_MODE==='postgres' && process.env.SNAPFLARE_RETOUCH_DISABLED!=='1' &&
+    host && isAbsolute(host) && database && /^[a-zA-Z0-9_]+$/.test(database) && Number.isInteger(port) && port>0 && port<65536)
+  const db=new Client({host,database,port,user:'snapflare_ai_api',connectionTimeoutMillis:3000,
+    statement_timeout:8000,query_timeout:10000,application_name:'snapflare-ai'})
+  try {
+    await db.connect()
+    await db.query('BEGIN')
+    const result=await fn(db)
+    await db.query('COMMIT')
+    return result
+  } catch(e){await db.query('ROLLBACK').catch(()=>{});throw e}
+  finally {await db.end()}
+}
+function bucket(){
+  const name=process.env.R2_BUCKET_NAME
+  check(name)
+  return name
+}
+export function specification(job:PhotoJob,action:'cull'|'retouch',retouch:boolean,engine:string,
+    config:ProjectAiRetouchConfig,source:PhotoFileRow,preset:unknown):Spec {
+  check(source.object_key && source.photo_id===job.photoId && source.storage_provider==='r2' && source.bucket_name===bucket())
+  check(source.branch_type==='original'||(!retouch && source.branch_type==='display'))
+  const edge=['original','1600','4000','6000'].includes(String(preset))?String(preset):'4000'
+  const width=Number(source.width),height=Number(source.height)
+  check(!retouch || (width>0 && height>0 && width*height<=48_000_000))
+  return {...job,action,retouch,engine,sourceId:source.id,objectKey:source.object_key,width,height,preset:config.preset,
+    intensity:config.intensity,edge,keys:{original:randomUUID(),display:randomUUID(),thumb:randomUUID()},
+    attemptKey:hash([job.projectId,job.photoId,job.originalId,job.displayId,job.runId,job.queuedAt])}
+}
+export async function signSource(s:Spec,branch:string,ttl:number){
+  const base=(process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/,'')
+  const key=base && s.objectKey.startsWith(base+'/') ? s.objectKey.slice(base.length+1):s.objectKey
+  const prefix=[s.projectId,s.photoId,branch,''].join('/')
+  check(/^[A-Za-z0-9_-]+$/.test(s.photoId) && key.startsWith(prefix) && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(key.slice(prefix.length)))
+  return getSignedUrl(r2,new GetObjectCommand({Bucket:bucket(),Key:key}),{expiresIn:ttl})
+}
+const assetKey=(s:Spec,b:Branch)=>[s.projectId,s.photoId,b,s.keys[b]+'.jpg'].join('/')
+const checksum=(d:Descriptor)=>Buffer.from(d.sha256,'hex').toString('base64')
+function validate(files:Manifest,s:Spec){
+  const {width:w,height:h}=files.original
+  check(Math.max(w,h)===Math.max(s.width,s.height) && Math.min(w,h)===Math.min(s.width,s.height))
+  for(const b of branches){
+    const d=files[b]
+    fields(d,['bytes','sha256','width','height'])
+    check([d.bytes,d.width,d.height].every(n=>Number.isSafeInteger(n)&&n>0) && d.bytes<=128*1024*1024 &&
+      typeof d.sha256==='string' && /^[a-f0-9]{64}$/.test(d.sha256))
+    const edge=b==='thumb'?400:b==='display'&&s.edge!=='original'?Number(s.edge):Math.max(w,h)
+    const scale=Math.min(1,edge/Math.max(w,h))
+    check(Math.max(d.width,d.height)===Math.min(edge,Math.max(w,h)) && Math.abs(w*scale-d.width)<=1 && Math.abs(h*scale-d.height)<=1)
+  }
+}
+export async function prepareWorker(body:Record<string,unknown>,worker:string){
+  fields(body,['leaseId','photoId','workerName','engineVersion','files'])
+  const files=body.files as Manifest
+  fields(files,[...branches])
+  const {spec,ttl}=await aiDB(async db=>{
+    const {rows}=await db.query('SELECT snapflare_ai.prepare($1,$2,$3,$4) AS target',[body.leaseId,worker,body.photoId,files])
+    const target=rows[0].target as {spec:Spec;ttl:number}
+    validate(files,target.spec)
+    check(target.ttl>5)
+    return target
+  })
+  const uploads:Partial<Record<Branch,string>>={}
+  for(const b of branches){
+    const d=files[b]
+    uploads[b]=await getSignedUrl(r2,new PutObjectCommand({Bucket:bucket(),Key:assetKey(spec,b),ContentType:'image/jpeg',
+      ContentLength:d.bytes,IfNoneMatch:'*',ChecksumSHA256:checksum(d),Metadata:{sha256:d.sha256}}),
+      {expiresIn:Math.min(180,ttl),signableHeaders:new Set(['content-type','content-length','if-none-match']),
+       unhoistableHeaders:new Set(['x-amz-checksum-sha256','x-amz-meta-sha256'])})
+    const signed=new URL(uploads[b]!).searchParams.get('X-Amz-SignedHeaders')?.split(';')
+    check(['content-length','content-type','if-none-match','x-amz-checksum-sha256','x-amz-meta-sha256'].every(h=>signed?.includes(h)))
+  }
+  return uploads
+}
+async function verify(s:Spec,files:Manifest){
+  validate(files,s)
+  for(const b of branches){
+    const head=await r2.send(new HeadObjectCommand({Bucket:bucket(),Key:assetKey(s,b)}),{abortSignal:AbortSignal.timeout(6000)})
+    // The PUT signs both the service-validated checksum and the SHA metadata.
+    check(head.ContentType==='image/jpeg' && head.ContentLength===files[b].bytes && head.Metadata?.sha256===files[b].sha256 &&
+      (!head.ChecksumSHA256 || head.ChecksumSHA256===checksum(files[b])))
+  }
+}
+type Task={spec:Spec;manifest:Manifest|null;receipt:unknown;finished:string|null}
+function unique(items:unknown,field:string,ids:Set<string>){
+  check(Array.isArray(items))
+  const map=new Map<string,Record<string,unknown>>()
+  for(const item of items){
+    const key=item?.[field]
+    check(ids.has(key) && !map.has(key))
+    map.set(key,item)
+  }
+  return map
+}
+export async function publishResults(body:Record<string,unknown>,worker:string){
+  fields(body,['workerName','engineVersion','leaseId','retouchedPhotos','cullDecisions','failedPhotoIds'])
+  const lease=body.leaseId
+  check(typeof lease==='string')
+  const read=async(db:Client):Promise<Task[]> => (await db.query('SELECT snapflare_ai.batch($1,$2) AS task',[lease,worker])).rows.map(x=>x.task)
+  const tasks=await aiDB(read)
+  check(tasks.length>0)
+  const ids=new Set(tasks.map(t=>t.spec.photoId))
+  const decisions=unique(body.cullDecisions,'photo_id',ids),edits=unique(body.retouchedPhotos,'photoId',ids)
+  check(Array.isArray(body.failedPhotoIds))
+  const failed=new Set(body.failedPhotoIds)
+  check(failed.size===body.failedPhotoIds.length && [...failed].every(id=>ids.has(id)))
+  const digest=hash(body)
+  const outputs=tasks.map(({spec:s,manifest})=>{
+    const pid=s.photoId,decision=decisions.get(pid),edit=edits.get(pid)
+    if(failed.has(pid)){check(!edit && (!decision || s.action==='cull'));return {failed:true,digest}}
+    check(Boolean(decision)===(s.action==='cull'))
+    if(decision){
+      fields(decision,['photo_id','status','burst_id','burst_score','reason','eye_open_score','blink_state','face_sharpness'])
+      check(typeof decision.status==='string' && typeof decision.reason==='string' && decision.reason.length<=256 &&
+        Number.isSafeInteger(decision.burst_id) && Number.isFinite(decision.burst_score))
+      check([decision.eye_open_score,decision.face_sharpness].every(v=>v==null||Number.isFinite(v)) &&
+        (decision.blink_state==null||typeof decision.blink_state==='string'&&decision.blink_state.length<80))
+    }
+    const selected=!decision||['SELECTED_BEST','SELECTED_BEST_FALLBACK'].includes(String(decision.status))
+    check(Boolean(edit)===(selected && s.retouch))
+    if(edit){
+      fields(edit,['photoId','qc_passed','timing_ms','route','crop_applied','crop_deg','moire_applied','is_group_photo'])
+      check(manifest && typeof edit.qc_passed==='boolean' && Number.isFinite(edit.timing_ms) && typeof edit.route==='string' &&
+        edit.route.length<=128 && Number.isFinite(edit.crop_deg) &&
+        [edit.crop_applied,edit.moire_applied,edit.is_group_photo].every(x=>typeof x==='boolean'))
+    }
+    return {decision,edit,digest}
+  })
+  function replay(current:Task[]){
+    check(current.length===tasks.length)
+    if(!current.some(t=>t.finished)) return false
+    check(current.every(t=>(t.receipt as {digest?:string})?.digest===digest))
+    return true
+  }
+  if(!replay(tasks)){
+    // No DB transaction/row locks held during R2 I/O.
+    for(const t of tasks) if(edits.has(t.spec.photoId))await verify(t.spec,t.manifest!)
+    await aiDB(async db=>{
+      if(replay(await read(db)))return
+      for(const [i,t] of tasks.entries())await db.query('SELECT snapflare_ai.finish($1,$2,$3,$4)',[lease,worker,t.spec.photoId,outputs[i]])
+    })
+  }
+  return {lease,batch:tasks.map(t=>t.spec),done:new Set([...ids].filter(id=>!failed.has(id))),
+    result:{persistedRetouched:edits.size,persistedCulled:[...decisions.keys()].filter(k=>!failed.has(k)).length,failed:failed.size,errors:[]}}
+}

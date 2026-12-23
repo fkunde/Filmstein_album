@@ -5,7 +5,7 @@ Makes ONLY outbound HTTPS requests to the Snapflare server:
   - Zero public IP, zero port forwarding, zero Tailscale/Cloudflare Tunnel needed.
   - Downloads originals directly via short-lived R2 presigned URLs.
   - Runs V5.1.2 retouch + burst blink culling locally on Mac CPU.
-  - Uploads full-resolution JPEG + explainable JSON params back to Snapflare.
+  - Uploads three immutable JPEGs to R2. Only result metadata goes to Snapflare.
 
 Usage:
   PYTHONPATH=ai-lab ai-lab/private/bench/bin/python -m retouch_service.worker \\
@@ -16,7 +16,9 @@ Or run without flags for interactive Terminal prompt (with optional save to ~/.s
 from __future__ import annotations
 
 import argparse
-import base64
+import hashlib
+import io
+from binascii import b2a_base64
 import getpass
 import json
 import os
@@ -85,7 +87,11 @@ def _http_json(
     body: dict[str, Any],
     timeout: float = 120.0,
 ) -> tuple[int, dict[str, Any]]:
-    data = json.dumps(body).encode("utf-8")
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError("Worker control API requires HTTPS")
+    data = json.dumps(body, allow_nan=False).encode("utf-8")
+    if len(data) > 65536:
+        raise ValueError("Oversized metadata")
     req = urllib.request.Request(
         url,
         data=data,
@@ -93,15 +99,16 @@ def _http_json(
         headers={
             "Content-Type": "application/json",
             "X-Snapflare-Worker-Key": worker_key,
+            "X-Snapflare-Protocol": "r2-v2",
             "User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
+        with _image_opener().open(req, timeout=timeout) as resp:
+            raw = resp.read(256 * 1024).decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        raw = exc.read(8192).decode("utf-8", errors="replace")
         try:
             parsed = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
@@ -126,6 +133,9 @@ def _upload_staged_jpeg(upload_url: str, jpeg_bytes: bytes, timeout: float = 90.
         headers={
             "Content-Type": "image/jpeg",
             "Content-Length": str(len(jpeg_bytes)),
+            "If-None-Match": "*",
+            "x-amz-checksum-sha256": b2a_base64(hashlib.sha256(jpeg_bytes).digest(), newline=False).decode("ascii"),
+            "x-amz-meta-sha256": hashlib.sha256(jpeg_bytes).hexdigest(),
             "User-Agent": f"Snapflare-Mac-Worker/{ENGINE_VERSION}",
         },
     )
@@ -158,12 +168,85 @@ def _download_photo_bytes(
 
 
 
+def _send_metadata(url: str, key: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    for attempt in range(3):
+        try:
+            code, response = _http_json(url, key, body, timeout=40)
+            if code < 500 or attempt == 2:
+                return code, response
+        except (OSError, TimeoutError):
+            if attempt == 2:
+                raise
+        time.sleep(1 << attempt)
+    raise RuntimeError("Request failed")
+
+
+def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[str, Any], jpeg: bytes) -> None:
+    from PIL import Image, ImageOps
+    files, bodies = {}, {}
+    with Image.open(io.BytesIO(jpeg)) as image:
+        if image.format != 'JPEG' or image.width * image.height > 48_000_000 or image.mode != 'RGB':
+            raise ValueError("Invalid rendered JPEG")
+        files["original"] = {"width": image.width, "height": image.height}
+        bodies["original"] = jpeg
+        display = item["edge"]
+        if display not in ("original", "1600", "4000", "6000"):
+            raise ValueError("Unknown display size")
+        # Engine outputs sRGB. Never copy full-resolution metadata to customer derivatives.
+        oriented = ImageOps.exif_transpose(image)
+        for branch, edge, quality in (("display", max(oriented.size) if display == "original" else int(display), 90),
+                                      ("thumb", 400, 76)):
+            derived = oriented.copy()
+            derived.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            derived.info.clear()
+            out = io.BytesIO()
+            derived.save(out, format="JPEG", quality=quality)
+            bodies[branch] = out.getvalue()
+            files[branch] = {"width": derived.width, "height": derived.height}
+            derived.close()
+        oriented.close()
+    for branch, data in bodies.items():
+        files[branch].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    code, response = _send_metadata(server + "/api/retouch-worker/prepare", key, {
+        "leaseId": lease, "photoId": item["photoId"], "workerName": worker,
+        "engineVersion": ENGINE_VERSION, "files": files})
+    if code != 200 or not response.get("success") or set(response["uploads"]) != set(files):
+        raise RuntimeError("Upload capability denied")
+    for branch, data in bodies.items():
+        for attempt in range(3):
+            try:
+                _upload_staged_jpeg(response["uploads"][branch], data)
+                break
+            except urllib.error.HTTPError as error:
+                # A lost successful PUT may replay as precondition failed.
+                # The server must independently verify every HEAD before commit.
+                if error.code == 412:
+                    break
+                if error.code < 500 or attempt == 2:
+                    raise
+            except OSError:
+                if attempt == 2:
+                    raise
+            time.sleep(1 << attempt)
+
+
+def completion_metadata(result: dict[str, Any], worker: str) -> dict[str, Any]:
+    compact = []
+    for decision in result["cullDecisions"]:
+        row = {k: decision[k] for k in ("photo_id", "status", "reason", "burst_score", "burst_id")}
+        quality = decision.get("quality") or {}
+        row.update({k: quality.get(k) for k in ("blink_state", "eye_open_score", "face_sharpness")})
+        compact.append(row)
+    return {**result, "workerName": worker, "engineVersion": ENGINE_VERSION, "cullDecisions": compact}
+
+
 def process_claimed_job(
     job: dict[str, Any],
     server_url: str,
     worker_key: str,
     adapter: RetouchEngineAdapter,
     get_landmarker: Any,
+    worker_name: str = "Mac Worker",
 ) -> dict[str, Any]:
     """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
     lease_id = str(job["leaseId"])
@@ -188,12 +271,16 @@ def process_claimed_job(
     direct_retouch_items = [it for it in items if it.get("action") == "retouch"]
 
     def download(item: dict[str, Any]) -> bytes:
-        return _download_photo_bytes(
+        received = _download_photo_bytes(
             server_url=server_url,
             download_url=str(item["downloadUrl"]),
             requires_worker_auth=bool(item.get("requiresWorkerAuth")),
             worker_key=worker_key,
         )
+
+        if item.get("sourceSha256") and hashlib.sha256(received).hexdigest() != item["sourceSha256"]:
+            raise ValueError("Source checksum mismatch")
+        return received
 
     if cull_items:
         from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
@@ -278,33 +365,15 @@ def process_claimed_job(
                     f"QC={'OK' if res.qc.get('passed') else 'WARN'}",
                     flush=True,
                 )
-                upload_url = it.get("uploadUrl")
-                staged_key = it.get("stagedObjectKey")
-                payload_obj: dict[str, Any] = {
-                    "engine_version": res.params.get("engine_version", ENGINE_VERSION),
-                    "width": res.width,
-                    "height": res.height,
-                    "jpeg_bytes": len(res.jpeg_bytes),
-                    "timing_ms": res.timing_ms,
-                    "qc": res.qc,
-                    "brand_meta": res.brand_meta,
-                    "skin_retouch_meta": res.skin_retouch_meta,
-                    "screen_moire_meta": res.screen_moire_meta,
-                    "params": res.params,
-                }
-                if upload_url and staged_key:
-                    t_up = time.perf_counter()
-                    _upload_staged_jpeg(str(upload_url), res.jpeg_bytes)
-                    up_ms = (time.perf_counter() - t_up) * 1000
-                    payload_obj["staged_object_key"] = str(staged_key)
-                    print(
-                        f"    ↳ 已直传 R2 ({len(res.jpeg_bytes) / 1024:.0f} KB, {up_ms:.0f} ms)",
-                        flush=True,
-                    )
-                else:
-                    raise RuntimeError("Staged upload required; refusing Base64 fallback")
-
-                retouched_photos.append({"photoId": pid, "payload": payload_obj})
+                _publish_jpegs(server_url, worker_key, worker_name, lease_id, it, res.jpeg_bytes)
+                crop = res.params.get("crop") or {}
+                retouched_photos.append({
+                    "photoId": pid, "qc_passed": bool(res.qc.get("passed")),
+                    "timing_ms": float(res.timing_ms["total"]), "route": str(route)[:128],
+                    "is_group_photo": bool((res.params.get("scene_route") or {}).get("is_group_photo")),
+                    "crop_applied": bool(crop.get("applied")), "crop_deg": float(crop.get("rotate_deg") or 0),
+                    "moire_applied": bool((res.screen_moire_meta or {}).get("applied")),
+                })
             except Exception as exc:
                 print(f"  [修图失败] {fname}: {type(exc).__name__}", flush=True)
                 failed_ids.append(pid)
@@ -425,7 +494,7 @@ def main() -> None:
             except Exception as exc:
                 consecutive_errors += 1
                 wait_s = min(15.0, 3.0 * consecutive_errors)
-                print(f"[{_ts()}] 连接云端失败（{exc}），{wait_s:.0f}s 后自动重连...", flush=True)
+                print(f"[{_ts()}] 连接云端失败（{type(exc).__name__}），{wait_s:.0f}s 后自动重连...", flush=True)
                 time.sleep(wait_s)
                 continue
 
@@ -467,13 +536,12 @@ def main() -> None:
                 server_url=server_url,
                 worker_key=worker_key,
                 adapter=adapter,
-                get_landmarker=get_landmarker,
+                get_landmarker=get_landmarker, worker_name=args.name.strip(),
             )
-            completion["workerName"] = args.name
-            completion["engineVersion"] = ENGINE_VERSION
+            completion = completion_metadata(completion, args.name.strip())
 
             try:
-                c_code, c_res = _http_json(complete_url, worker_key, completion, timeout=120.0)
+                c_code, c_res = _send_metadata(complete_url, worker_key, completion)
                 dt_s = time.perf_counter() - t_batch
                 if c_code == 200 and c_res.get("success"):
                     print(
@@ -492,7 +560,7 @@ def main() -> None:
                         flush=True,
                     )
             except Exception as exc:
-                print(f"[{_ts()}] ⚠️ 回传云端失败（任务会在租约到期后自动重试）: {exc}", flush=True)
+                print(f"[{_ts()}] ⚠️ 回传云端失败（任务会在租约到期后自动重试）: {type(exc).__name__}", flush=True)
 
             if args.once:
                 break

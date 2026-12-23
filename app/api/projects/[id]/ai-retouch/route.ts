@@ -4,11 +4,9 @@ import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import {
   checkRetouchServiceHealth,
   extractProjectAiRetouchConfig,
-  retouchSinglePhoto,
   revertPhotoAiRetouch,
 } from '@/lib/aiRetouch'
 import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
-import { isPullWorkerConfigured } from '@/lib/retouchWorkerStore'
 import { supabase } from '@/lib/supabase/server'
 
 type RouteContext = { params: Promise<{ id: string }> }
@@ -149,12 +147,7 @@ export async function POST(req: Request, context: RouteContext) {
       ? extractProjectAiRetouchConfig({ ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) } })
       : currentConfig
 
-    const usePullQueue = true // Never fall back to the legacy web-host image pipeline.
-    if (
-      screening ||
-      (action === 'retouch_photos' &&
-        (usePullQueue || body.background === true || requestedIds?.length !== 1))
-    ) {
+    if (screening || action==='retouch_photos') {
       const result = await enqueueManual({
         projectId: id,
         config: effectiveConfig,
@@ -187,25 +180,6 @@ export async function POST(req: Request, context: RouteContext) {
       })
     }
 
-    const health = await checkRetouchServiceHealth()
-    if (!health.online) {
-      return Response.json(
-        {
-          success: false,
-          error: `本地 AI 修图服务未启动 (${health.baseUrl})。请先运行 retouch_service 后重试。`,
-          serviceHealth: health,
-        },
-        { status: 503 },
-      )
-    }
-
-    // Single-photo previews still wait for the edited image.
-    const result = await retouchSinglePhoto({
-      projectId: id,
-      photoId: requestedIds![0],
-      config: effectiveConfig,
-    })
-    return Response.json({ success: true, processed: 1, results: [result], errors: [] })
   } catch (err) {
     return Response.json(
       { success: false, error: err instanceof Error ? err.message : 'Server error' },
