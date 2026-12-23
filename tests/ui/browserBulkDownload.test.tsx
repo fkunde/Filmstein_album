@@ -80,3 +80,24 @@ it('abort cancels chosen file and stops opening subsequent sources',async()=>{
  expect(aborted).toBe(1);expect(closed).toBe(0)
  expect(fetcher.mock.calls.some(x=>x[0]==='https://a.r2.cloudflarestorage.com/b')).toBe(false)
 })
+it('bounded pending large plan retries before any download and cancellation stops the wait',async()=>{
+ vi.useFakeTimers()
+ try{
+  let calls=0
+  const fetcher=vi.fn(async()=>{calls++;return calls===1?Response.json({error:'preparing',state:'preparing_large_watermarks'},{status:409}):Response.json({error:'unavailable'},{status:409})})
+  vi.stubGlobal('fetch',fetcher)
+  const pending=downloadPhotoZip({...request,variant:'full',includeWatermark:true},new AbortController().signal)
+  const result=expect(pending).rejects.toThrow('unavailable')
+  await vi.advanceTimersByTimeAsync(5000);await result
+  expect(fetcher).toHaveBeenCalledTimes(2);expect(chunks).toHaveLength(0)
+  const controller=new AbortController()
+  fetcher.mockImplementation(async()=>Response.json({error:'preparing',state:'preparing_large_watermarks'},{status:409}))
+  const cancelled=downloadPhotoZip({...request,variant:'full',includeWatermark:true},controller.signal)
+  const canceledResult=expect(cancelled).rejects.toThrow()
+  await vi.advanceTimersByTimeAsync(1)
+  controller.abort()
+  await canceledResult
+  await vi.advanceTimersByTimeAsync(30000)
+  expect(fetcher).toHaveBeenCalledTimes(3)
+ }finally{vi.useRealTimers()}
+})

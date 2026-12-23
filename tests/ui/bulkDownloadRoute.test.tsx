@@ -3,6 +3,7 @@ import JSZip from 'jszip'
 const state=vi.hoisted(()=>({
   photos:[] as any[], projects:[] as any[], folders:[] as any[], files:[] as any[], sessions:[] as any[],
   authenticated:true, accessible:null as string[]|null, ready:new Map<string,string>(), adminReady:new Map<string,string>(),adminChecks:[] as any[],
+  largeReady:new Map<string,any>(),largeChecks:[] as any[],enqueued:[] as any[],largeState:'pending',
   signed:vi.fn<(_client:unknown,cmd:any,options:unknown)=>Promise<string>>(),
   send:vi.fn<(cmd:any,options:unknown)=>Promise<any>>(), reads:[] as {table:string,count:number}[]
 }))
@@ -11,6 +12,10 @@ vi.mock('@/lib/auth/projectPermissions',()=>({getAccessibleProjectIdsForAdmin:as
 vi.mock('@/lib/watermarkProgressPg',()=>({readReadyWatermarkPreviews:async(entries:any[])=>new Map(entries.flatMap(x=>state.ready.has(x.photoId)?[[x.photoId,state.ready.get(x.photoId)]]:[])),readReadyManagementWatermarkPreviews:async(entries:any[])=>{
   state.adminChecks.push(...entries);return new Map(entries.flatMap(x=>state.adminReady.has(x.photoId)?[[x.photoId,state.adminReady.get(x.photoId)]]:[]))
 }}))
+vi.mock('@/lib/largeWatermarkPg',()=>({
+ readReadyLargeWatermarkDescriptors:async(entries:any[])=>{state.largeChecks.push(...entries);return new Map(entries.flatMap(x=>state.largeReady.has(x.photoId)?[[x.photoId,state.largeReady.get(x.photoId)]]:[]))},
+ enqueueLargeWatermark:async(entry:any)=>{state.enqueued.push(entry);return state.largeState}
+}))
 vi.mock('@/lib/r2/client',()=>({r2:{send:state.send}}))
 vi.mock('@aws-sdk/s3-request-presigner',()=>({getSignedUrl:state.signed}))
 vi.mock('@/lib/supabase/server',()=>({supabase:{from:(table:string)=>{
@@ -34,6 +39,8 @@ beforeEach(()=>{
   state.authenticated=true;state.accessible=null;state.ready.clear();state.adminReady.clear();state.adminChecks=[];state.sessions=[];state.signed.mockReset();state.send.mockReset();state.reads=[]
   vi.stubEnv('R2_BUCKET_NAME','fixture-bucket')
   vi.stubEnv('SNAPFLARE_WATERMARK_QUEUE_ENABLED','true')
+  vi.stubEnv('SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED','false')
+  state.largeReady.clear();state.largeChecks=[];state.enqueued=[];state.largeState='pending'
   state.signed.mockImplementation(async(_client,cmd)=>'https://a.r2.cloudflarestorage.com/'+cmd.input.Key)
   state.send.mockImplementation(async()=>({ContentLength:3,Body:(async function*(){yield new Uint8Array([1,2,3])})()}))
 })
@@ -219,4 +226,52 @@ it('management watermark checkbox mixes disabled watermarks and safe non-big HD 
  const entries=(await response.json()).entries
  expect(entries[0].fileId).toMatch(/^wm-admin:/);expect(entries[1].fileId).toBe('b-disp')
  expect(state.adminChecks.map(x=>x.photoId)).toEqual(['a'])
+})
+
+it('management large watermark plan prepares only selected distinct photos and reuses exact HD/current large with immutable manifest',async()=>{
+ vi.stubEnv('SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED','true')
+ const project=state.projects[0];project.visual_settings={watermark:{enabled:true,opacity:.35}}
+ project.project_assets={watermark_logo:{url:'https://photo.filmstein.com/logo.png'}}
+ const signature=getWatermarkVersionSignature(project as any),jobId='00000000-0000-4000-8000-000000000022',generation='00000000-0000-4000-8000-000000000033'
+ state.photos[0].is_published=false
+ state.photos.push({global_photo_id:'c',project_id:'project',folder_id:null,is_published:true})
+ const wm={...row('c','wm-c','client_preview',1,3,'project/c/client-preview/current.jpg'),watermark_signature:signature}
+ state.adminReady.set('c',wm.object_key)
+ state.files.push(row('c','c-display','display',1),wm)
+ const req=(mode:string='plan')=>request({photoIds:['a','c','b'],mode,variant:'full',includeWatermark:true})
+ const pending=await POST(req())
+ expect(pending.status).toBe(409);expect(await pending.json()).toMatchObject({state:'preparing_large_watermarks',ready:0,total:1,requested:1})
+ expect(state.enqueued).toEqual([{photoId:'a',projectId:'project',sourceFileId:'a-orig2',signature,requirePublished:false}])
+ expect(state.signed).not.toHaveBeenCalled();expect(state.send).not.toHaveBeenCalled()
+ expect((await POST(req('links'))).status).toBe(409);expect(state.enqueued).toHaveLength(1)
+ state.largeReady.set('a',{key:'project/a/client-large/'+generation+'/a-orig2-'+jobId+'.jpg',bytes:3,sourceFileId:'a-orig2',jobId})
+ const good=await POST(req())
+ expect(good.status).toBe(200)
+ const entries=(await good.json()).entries
+ expect(entries.map((x:any)=>x.fileId)).toEqual([expect.stringMatching(/^large:/),expect.stringMatching(/^wm-c:/),'b-disp'])
+ const links=await POST(req('links'));expect(links.status).toBe(200)
+ expect(state.signed.mock.calls[0][1].input.Key).toBe(state.largeReady.get('a').key)
+ expect(state.signed.mock.calls[1][1].input.Key).toBe(wm.object_key)
+ expect(state.signed.mock.calls[2][1].input.Key).toBe('b/b-disp')
+ state.largeReady.get('a').sourceFileId='stale-source'
+ expect((await POST(req('links'))).status).toBe(409);expect(state.signed.mock.calls).toHaveLength(3)
+ state.largeReady.get('a').sourceFileId='a-orig2';state.largeReady.get('a').key='project/a/original/raw.jpg'
+ expect((await POST(req('links'))).status).toBe(409);expect(state.signed.mock.calls).toHaveLength(3)
+ state.accessible=['foreign'];expect((await POST(req())).status).toBe(404);expect(state.enqueued).toHaveLength(1)
+})
+it('large preparation accepts at most eight requested jobs per plan; terminal unsupported or queue busy never yields a download',async()=>{
+ vi.stubEnv('SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED','true')
+ const project=state.projects[0];project.visual_settings={watermark:{enabled:true}}
+ project.project_assets={watermark_logo:{url:'https://photo.filmstein.com/logo.png'}}
+ const ids=Array.from({length:16},(_,i)=>'p'+i)
+ state.photos=ids.map(global_photo_id=>({global_photo_id,project_id:'project',folder_id:null,is_published:false}))
+ state.files=ids.flatMap(id=>[{...row(id,id+'-large','original',1),width:5000,height:2500},{...row(id,id+'-hd','display',1),width:4000,height:2000}])
+ const req=()=>request({photoIds:ids,mode:'plan',variant:'full',includeWatermark:true})
+ let r=await POST(req());expect(r.status).toBe(409);expect(await r.json()).toMatchObject({ready:0,total:16,requested:8})
+ expect(state.enqueued.map(e=>e.photoId)).toEqual(ids.slice(0,8))
+ state.enqueued=[];state.largeState='busy'
+ r=await POST(req());expect(r.status).toBe(409);expect(await r.json()).toMatchObject({requested:0});expect(state.enqueued).toHaveLength(1)
+ state.enqueued=[];state.largeState='unsupported'
+ r=await POST(req());expect(r.status).toBe(409);expect(await r.json()).not.toHaveProperty('state');expect(state.enqueued).toHaveLength(1)
+ expect(state.signed).not.toHaveBeenCalled();expect(state.send).not.toHaveBeenCalled()
 })

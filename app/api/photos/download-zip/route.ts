@@ -16,6 +16,7 @@ import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, isFold
 import { getClientWatermarkConfig, getWatermarkVersionSignature } from '@/lib/clientWatermark'
 import { canUsePersistedClientPreview } from '@/lib/clientPreviewPolicy'
 import { readReadyWatermarkPreviews,readReadyManagementWatermarkPreviews } from '@/lib/watermarkProgressPg'
+import { readReadyLargeWatermarkDescriptors,enqueueLargeWatermark,type LargeWatermarkRequest,type LargeWatermarkDescriptor } from '@/lib/largeWatermarkPg'
 import { getCandidateLocalPaths } from '@/lib/aiRetouchConfig'
 import { getPhotoPublicBase, resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
 import { MAX_BULK_BYTES, MAX_BULK_FILES, planZip, readableChunks, zipChunks } from '@/lib/streamingZip'
@@ -38,7 +39,16 @@ type PreparedFile = { photoId:string; fileId:string; name:string; size:number; s
 
 class DownloadError extends Error { constructor(message:string, readonly status=400) { super(message) } }
 const unavailable = () => new DownloadError('One or more selected photos are unavailable or no longer permitted.', 404)
-const largeWatermarkUnavailable=()=>new DownloadError('Some large watermarked photos are not ready. Prepare the large watermarked image and retry; no unwatermarked substitute will be downloaded.',409)
+const largeWatermarkUnavailable=()=>new DownloadError('A selected large watermarked image is unavailable. Try HD instead; no unwatermarked substitute will be downloaded.',409)
+const MAX_LARGE_ENQUEUE_PER_PLAN=8
+type LargeRequest=LargeWatermarkRequest&{sourceFileId:string}
+function assertLargeDescriptor(entry:LargeRequest,descriptor:LargeWatermarkDescriptor){
+  const prefix=entry.projectId+'/'+entry.photoId+'/client-large/'
+  const suffix='/'+entry.sourceFileId+'-'+descriptor.jobId+'.jpg'
+  const generation=descriptor.key.slice(prefix.length,-suffix.length)
+  const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  if(descriptor.sourceFileId!==entry.sourceFileId||!uuid.test(descriptor.jobId)||!uuid.test(generation)||!descriptor.key.startsWith(prefix)||!descriptor.key.endsWith(suffix)||!safeKey(descriptor.key)||!Number.isSafeInteger(descriptor.bytes)||descriptor.bytes<=0||descriptor.bytes>64*1024*1024)throw new DownloadError('The selected files changed, please retry.',409)
+}
 const watermarkUnavailable = () => new DownloadError('Some watermarked previews are not ready. Wait for photo processing to complete and retry.', 409)
 const badSource = () => new DownloadError('A selected file has no safely downloadable source.', 409)
 const chunks=<T,>(values:readonly T[], n=BATCH)=>Array.from({ length: Math.ceil(values.length/n) }, (_,i)=>values.slice(i*n,(i+1)*n))
@@ -178,11 +188,13 @@ async function loadAuthorizedPhotos(req:Request, ids:string[],clientSafe:boolean
   }
   return {byId,projects}
 }
-async function prepare(req:Request, ids:string[], clientSafe:boolean, variant:DownloadVariant,includeWatermark:boolean):Promise<Response|PreparedFile[]> {
+async function prepare(req:Request, ids:string[], clientSafe:boolean, variant:DownloadVariant,includeWatermark:boolean,mode:Mode):Promise<Response|PreparedFile[]> {
   const authorized=await loadAuthorizedPhotos(req,ids,clientSafe,includeWatermark)
   if(authorized instanceof Response)return authorized
   const result:PreparedFile[]=[]
   let rowCount=0,totalBytes=0,legacySizeLookups=0
+  const pendingLarge:LargeRequest[]=[]
+  let largeCount=0
   for(const batch of chunks(ids)) {
     req.signal.throwIfAborted()
     const files:FileRow[]=[]
@@ -223,6 +235,7 @@ async function prepare(req:Request, ids:string[], clientSafe:boolean, variant:Do
     }
     const watermarkChecks:{projectId:string;photoId:string;signature:string;sourceFileId:string}[]=[]
     const needed=new Map<string,string>()
+    const largeChecks=new Map<string,LargeRequest>()
     const selection=new Map<string,FileRow>()
     for(const id of batch) {
       const rows=byPhoto.get(id)||[]
@@ -245,7 +258,12 @@ async function prepare(req:Request, ids:string[], clientSafe:boolean, variant:Do
         const signature=getWatermarkVersionSignature(p)
         // Distinct large output requires a separately verified ready artifact.
         // Never silently substitute the unwatermarked original or HD here.
-        if(resolved.file.branch_type!=='display')throw largeWatermarkUnavailable()
+        if(resolved.file.branch_type!=='display'){
+          if(clientSafe||process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED!=='true')throw largeWatermarkUnavailable()
+          largeChecks.set(id,{projectId:project.id,photoId:id,signature,sourceFileId:resolved.file.id,requirePublished:false})
+          largeCount++
+          continue
+        }
         needed.set(id,signature)
         watermarkChecks.push({projectId:project.id,photoId:id,signature,sourceFileId:resolved.file.id})
       }
@@ -259,8 +277,22 @@ async function prepare(req:Request, ids:string[], clientSafe:boolean, variant:Do
       try {ready=clientSafe?await readReadyWatermarkPreviews(watermarkChecks):await readReadyManagementWatermarkPreviews(watermarkChecks)}
       catch {throw watermarkUnavailable()}
     }
+    const largeReady=largeChecks.size?await readReadyLargeWatermarkDescriptors([...largeChecks.values()]):new Map<string,LargeWatermarkDescriptor>()
     for(const id of batch) {
       const originalSelection=selection.get(id)!
+      const large=largeChecks.get(id)
+      if(large){
+        const descriptor=largeReady.get(id)
+        if(!descriptor){pendingLarge.push(large);continue}
+        assertLargeDescriptor(large,descriptor)
+        const bucket=process.env.R2_BUCKET_NAME?.trim()
+        if(!bucket)throw badSource()
+        totalBytes+=descriptor.bytes
+        if(totalBytes>MAX_BULK_BYTES)throw new DownloadError('Archive exceeds size limit',413)
+        result.push({photoId:id,fileId:'large:'+descriptor.jobId+':'+createHash('sha256').update(descriptor.key).digest('hex'),
+          name:sourceDownloadName(originalSelection,id).replace(/\.[^.]+$/,'')+'.jpg',size:descriptor.bytes,source:{type:'r2',bucket,key:descriptor.key}})
+        continue
+      }
       let file=originalSelection
       const signature=needed.get(id)
       if(signature) {
@@ -291,6 +323,20 @@ async function prepare(req:Request, ids:string[], clientSafe:boolean, variant:Do
       const fileId=signature?String(file.id)+':'+createHash('sha256').update(file.object_key||'').digest('hex'):String(file.id)
       result.push({photoId:id,fileId,name,size,source})
     }
+  }
+  if(pendingLarge.length){
+    // Only an explicit management plan may book worker slots. Links and ZIP
+    // verify the immutable manifest and never enqueue, render, or wait.
+    if(mode!=='plan')throw new DownloadError('Large watermark preparation is incomplete or expired. Please retry the download.',409)
+    let requested=0
+    for(const entry of pendingLarge.slice(0,MAX_LARGE_ENQUEUE_PER_PLAN)){
+      req.signal.throwIfAborted()
+      const state=await enqueueLargeWatermark(entry)
+      if(state==='unsupported'||state==='unavailable'||state==='failed')throw largeWatermarkUnavailable()
+      if(state==='busy')break
+      requested++
+    }
+    return Response.json({error:'Large watermarked photos are being prepared. Retry shortly.',state:'preparing_large_watermarks',ready:largeCount-pendingLarge.length,total:largeCount,requested},{status:409,headers:{'Cache-Control':'private, no-store','Retry-After':'5'}})
   }
   return result
 }
@@ -350,7 +396,7 @@ let activeZips=0
 export async function POST(req:Request) {
   try {
     const {ids,clientSafe,variant,mode,expected,includeWatermark}=normalizeBulkRequest(await requestPayload(req))
-    const files=await prepare(req,ids,clientSafe,variant,includeWatermark)
+    const files=await prepare(req,ids,clientSafe,variant,includeWatermark,mode)
     if(files instanceof Response)return files
     if(expected&&files.some(f=>expected.get(f.photoId)?.fileId!==f.fileId||expected.get(f.photoId)?.size!==f.size))throw new DownloadError('The selected files changed, please retry.',409)
     const plan=planZip(files)
@@ -371,7 +417,7 @@ export async function POST(req:Request) {
     if(activeZips>=MAX_CONCURRENT_ZIPS)return Response.json({error:'Server download slots busy; retry shortly.'},{status:503,headers:{...commonHeaders,'Retry-After':'5'}})
     activeZips++
     const abort=new AbortController()
-    const signal=AbortSignal.any([req.signal,abort.signal,AbortSignal.timeout(6*60*60*1000)])
+    const signal=AbortSignal.any([req.signal,abort.signal,AbortSignal.timeout(files.some(f=>f.fileId.startsWith('large:'))?30*60*1000:6*60*60*1000)])
     let finished=false
     const release=()=>{if(!finished){finished=true;activeZips--;signal.removeEventListener('abort',release);abort.abort()}}
     signal.addEventListener('abort',release,{once:true})

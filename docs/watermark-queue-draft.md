@@ -187,3 +187,28 @@ The fixture is removed afterward. Preparation is outside the cap, may use
 ~300MiB, so run on isolated CI or an approved idle maintenance test machine,
 not in the live photo-processing test. Do not infer this acceptance from the
 Mac benchmark alone.
+
+### Management batch downloads including watermarks
+The management checkbox defaults to unchecked. Camera originals always bypass
+watermark processing. HD with the checkbox uses the persisted current client
+preview. “Large” selects the latest proven distinct large original or falls
+back to the current HD only when no distinct large exists. For a selected
+distinct large requiring watermark, plan preflight checks the private current
+large receipt (source UUID, generation, signature, job UUID, bytes and exact
+scoped immutable key); it schedules at most eight selected missing outputs per
+request, subject to the globally bounded queue. No raw image or HD substitute
+is returned for a selected distinct large. The browser retries a pending plan
+at most six times (5, 8, 13, 20, 30, 30 s). Cancel stops polling but does not
+cancel shared already queued jobs. For very large selections or slow renders,
+retry manually or split into smaller batches. Terminal unsupported sources
+can be downloaded as HD by explicitly selecting HD instead.
+
+Links and native ZIP requests never enqueue. The manifest binds the immutable
+watermarked job/object identity and size; version changes/expiration reject a
+stale archive rather than silently substitute a new file. Signed links retain
+their existing 30-minute lifetime; native/server fallback plans containing
+temporary large outputs are bounded to 30 minutes from stream start (current
+receipt requires over 35 minutes of remaining lifetime). Direct browser
+downloads revalidate each batch of links; very slow downloads may need to
+retry/split if assets expire. Public client-safe ZIP remains HD-only and cannot
+disable the album watermark.
