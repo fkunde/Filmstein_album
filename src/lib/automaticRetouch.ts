@@ -331,6 +331,7 @@ async function claimWorkerBatchLocked(
   }
   if(failures.length)await queue.acknowledgeBatch(failures,{done:new Set()})
   const moreFrames=cull && queue.hasFollowingFrames(batch)
+  let forceFinalizeTail=false
   const lease=createWorkerLease(candidates.map(x=>x.job),workerName)
   let leaseDeadline = Math.min(lease.expiresAt, earliestSourceExpiry)
   const leaseSeconds = Math.floor((lease.expiresAt - lease.claimedAt) / 1000)
@@ -346,6 +347,10 @@ async function claimWorkerBatchLocked(
         const {rows}=await db.query('SELECT snapflare_ai.reserve($1,$2,$3,$4) AS state, statement_timestamp() AS started_at',
           [lease.leaseId,worker,leaseSeconds,{...spec,moreFrames,timestamp:item.timestamp}])
         switch(rows[0].state){
+          case 'ok_finalize_tail':
+            forceFinalizeTail=true
+            // Durable per-source defer budget requests this entire lease to finalize its tail.
+            // Falls through: the source has been reserved like an ordinary job.
           case 'ok': {
             // reserve() uses clock_timestamp() + leaseSeconds; its statement
             // start is a conservative lower bound on the actual durable deadline.
@@ -383,7 +388,7 @@ async function claimWorkerBatchLocked(
     sessionId: `project-${projectId}`,
     cull: items.some((i) => i.action === 'cull'),
     retouch,
-    moreFrames,
+    moreFrames:moreFrames&&!forceFinalizeTail,
     forceRetouch: manual?.forceRetouch === true,
     config,
     items,

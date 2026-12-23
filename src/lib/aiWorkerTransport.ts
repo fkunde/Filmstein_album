@@ -18,7 +18,7 @@ type Branch=typeof branches[number]
 type Descriptor={width:number;height:number;bytes:number;sha256:string}
 type Manifest=Record<Branch,Descriptor>
 type Spec=PhotoJob & {
-  timestamp?:number; moreFrames?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
+  timestamp?:number; moreFrames?:boolean; forceFinalizeTail?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
   preset:string; intensity:number; edge:string; keys:Record<Branch,string>; attemptKey:string
 }
 export function check(ok:unknown):asserts ok {if(!ok) throw Error('Rejected worker metadata')}
@@ -153,6 +153,9 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
   check(Array.isArray(deferredIds) && deferredIds.length<=6 && deferredIds.length<ids.size)
   const deferred=new Set(deferredIds)
   if(deferred.size){
+    // A durable force-finalize marker on any member applies to the whole
+    // mixed lease, not only the particular frame which exceeded its defer cap.
+    check(allTasks.every(t=>!t.spec.forceFinalizeTail))
     const ordered=tasks.map(t=>t.spec).filter(j=>j.action==='cull'&&!failed.has(j.photoId))
       .sort((a,b)=>Number(a.timestamp)-Number(b.timestamp)||a.photoId.localeCompare(b.photoId))
     check(deferredIds.length===deferred.size && ordered.length>=deferred.size &&

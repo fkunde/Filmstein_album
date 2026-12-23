@@ -229,6 +229,48 @@ async function main(){
  const finalRun=await progress(album,queued.runId)
  assert.equal(finalRun.remaining,0);assert.equal(finalRun.failed,0);assert.equal(finalRun.skipped,0)
  console.log('PASS 500 photos across '+pages+' actual PG-backed claims, deferred group and restart')
+ // One source may be repeatedly deferred because of interleaved old claims.
+ // Emulate two *valid* historical tail checkpoints and ensure its next lease
+ // is forced to close (including a different tail member's malicious defer).
+ const forcedAlbum=randomUUID()
+ const forcedPhotos=Array.from({length:40},(_,i)=>'GP-DEFER-'+String(i).padStart(2,'0'))
+ await rows('insert into projects(id,visual_settings) values($1,$2)',[forcedAlbum,{}])
+ await rows("insert into photos(global_photo_id,project_id,updated_at) select pid,$1,now()+idx*interval '100 milliseconds' from unnest($2::text[]) with ordinality as x(pid,idx)",[forcedAlbum,forcedPhotos])
+ await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at)
+ select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at
+ from photos cross join unnest(array['original','display']) b where project_id=$1::uuid`,[forcedAlbum])
+ await rows("update photos p set original_file_id=o.id,retouched_file_id=d.id from photo_files o,photo_files d where o.photo_id=p.global_photo_id and d.photo_id=p.global_photo_id and o.branch_type='original' and d.branch_type='display' and p.project_id=$1",[forcedAlbum])
+ const forcedRun=await submit(forcedAlbum,forcedPhotos)
+ const firstTail=(await request('claim',identity)).job
+ assert.equal(firstTail.projectId,forcedAlbum);assert.equal(firstTail.moreFrames,true)
+ const decisionsFor=items=>items.map(x=>({photo_id:x.photoId,status:'SELECTED_BEST',burst_id:1,burst_score:1,reason:'synthetic'}))
+ const tailId=firstTail.items.at(-1).photoId
+ const deferredPage={...identity,leaseId:firstTail.leaseId,cullDecisions:decisionsFor(firstTail.items.slice(0,-1)),retouchedPhotos:[],failedPhotoIds:[],deferredPhotoIds:[tailId]}
+ await request('complete',deferredPage)
+ // Make the second previously validated tail receipt durable; equivalent to
+ // a second deferral whose neighbouring frames have since changed.
+ await rows(`insert into snapflare_ai.tasks(lease,pid,project,identity_hash,deadline,spec,snapshot,changed,manifest,receipt,finished)
+ select gen_random_uuid(),pid,project,identity_hash,deadline,spec,snapshot,changed,manifest,receipt,finished from snapflare_ai.tasks
+ where lease=$1 and pid=$2 and receipt->>'deferred'='true'`,[firstTail.leaseId,tailId])
+ const closingLease=(await request('claim',identity)).job
+ assert.equal(closingLease.moreFrames,false)
+ assert.ok(closingLease.items.some(x=>x.photoId===tailId))
+ assert.equal((await one("select count(*) from snapflare_ai.tasks where lease=$1 and spec->>'forceFinalizeTail'='true'",[closingLease.leaseId])).count,'1')
+ const malicious={...identity,leaseId:closingLease.leaseId,cullDecisions:decisionsFor(closingLease.items.slice(0,-1)),retouchedPhotos:[],failedPhotoIds:[],deferredPhotoIds:[closingLease.items.at(-1).photoId]}
+ assert.notEqual(malicious.deferredPhotoIds[0],tailId)
+ await request('complete',malicious,409)
+ const closeAll={...malicious,cullDecisions:decisionsFor(closingLease.items),deferredPhotoIds:[]}
+ assert.equal((await request('complete',closeAll)).persistedCulled,closingLease.items.length)
+ assert.equal((await request('complete',closeAll)).persistedCulled,closingLease.items.length)
+ while((await progress(forcedAlbum,forcedRun.runId)).remaining){
+   const lease=(await request('claim',identity)).job
+   assert.equal(lease.projectId,forcedAlbum)
+   await request('complete',{...identity,leaseId:lease.leaseId,cullDecisions:decisionsFor(lease.items),retouchedPhotos:[],failedPhotoIds:[],deferredPhotoIds:[]})
+ }
+ assert.equal((await progress(forcedAlbum,forcedRun.runId)).failed,0)
+ assert.equal((await one("select count(*) from photos where project_id=$1 and metadata->'ai_cull' is not null",[forcedAlbum])).count,'40')
+ console.log('PASS durable defer budget forces atomic finalization, rejects another tail defer, exact ACK replay; all 40 decisions survive')
+
  // Retouch-only rolling lease: 12 reserved once, immediate subset publication
  // and retry, even after losing Node in-memory state. No customer data.
  const rollingAlbum=randomUUID()
