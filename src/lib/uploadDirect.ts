@@ -95,7 +95,7 @@ export async function createPlaceholderPhoto(params: {
     customer_public_consent: params.customerPublicConsent ?? null,
     print_code: printCode,
     print_count: 0,
-    metadata: {...markMeta(params.bridge??{}),...buildPendingUploadMetadata({
+    metadata: {...markMeta(params.bridge??{}),gallery_uploaded_at: now,...buildPendingUploadMetadata({
       sessionId: params.sessionId,
       fileName: params.fileName,
       status: 'uploading',

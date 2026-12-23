@@ -60,6 +60,7 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/ToastProvider";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { buildActiveFilterChips } from "@/lib/uxHelpers";
+import { sortGalleryPhotos } from "@/lib/photoGalleryOrder";
 import { countAiCullFilters, matchesAiCullFilter, type AiCullFilter } from "@/lib/aiCullDisplay";
 
 
@@ -460,15 +461,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
   const publishedCount = filteredPhotos.filter(p => p.isPublished).length;
   const displayPhotos = useMemo(() => {
-    let list = filteredPhotos.filter(p => publishFilter === "all" || Boolean(p.isPublished) === (publishFilter === "published"));
-    const mul = sortDir === "asc" ? 1 : -1;
-    list = [...list].sort((a, b) => {
-      if (sortKey === "name") return mul * a.fileName.localeCompare(b.fileName);
-      const ta = new Date(a.uploadedAt || 0).getTime();
-      const tb = new Date(b.uploadedAt || 0).getTime();
-      return mul * (ta - tb);
-    });
-    return list;
+    const list = filteredPhotos.filter(p => publishFilter === "all" || Boolean(p.isPublished) === (publishFilter === "published"));
+    return sortGalleryPhotos(list, sortKey, sortDir);
   }, [filteredPhotos, publishFilter, sortKey, sortDir]);
 
   const selectedPhotoIds = useMemo(()=>new Set(displayPhotos.filter(p=>selection.has(p.id)).map(p=>p.id)),[selection,displayPhotos]);
