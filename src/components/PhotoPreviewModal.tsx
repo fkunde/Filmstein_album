@@ -1,4 +1,5 @@
 "use client";
+import { canUsePersistedClientPreview } from '@/lib/clientPreviewPolicy'
 
 import PhotoDownloads, {sizeLabel} from "./PhotoDownloads";
 import { useTranslator } from "@/i18n/client";
@@ -250,7 +251,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const canUseDirectClientPreview = Boolean(
     clientDownloadMode
     && photo?.clientPreviewUrl
-    && (!watermarkConfig.enabled || photo.clientPreviewWatermarkSignature === watermarkVersionSignature)
+    && canUsePersistedClientPreview(watermarkConfig.enabled,watermarkVersionSignature,photo.clientPreviewWatermarkSignature)
   )
 
   const previewSrc = printPreviewEnabled && printPreviewSrc
@@ -680,7 +681,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
         {(photos.length>1&&!fullSize&&!splitCompare?[-1,0,1]:[0]).map(step=>{
           const i=(index+step+photos.length)%photos.length
           const item=photos[i]
-          const direct=item.clientPreviewUrl&&(!watermarkConfig.enabled||item.clientPreviewWatermarkSignature===watermarkVersionSignature)
+          const direct=item.clientPreviewUrl&&canUsePersistedClientPreview(watermarkConfig.enabled,watermarkVersionSignature,item.clientPreviewWatermarkSignature)
           const clientSrc=direct?item.clientPreviewUrl:"/api/photos/"+item.id+"/client-render?mode=preview&disposition=inline&ts="+item.id+"-"+i+"&wv="+encodeURIComponent(watermarkVersionSignature)+(debugPreview?"&debug=1":"")
           const src=step===0?activeSrc:clientDownloadMode?clientSrc:(item.displayUrl||item.file_url||item.url||item.originalUrl||item.thumbUrl)
           const placeholder=step===0&&clientDownloadMode&&highResRequested&&!highResLoaded?previewSrc:clientDownloadMode&&watermarkConfig.enabled?undefined:item.thumbUrl

@@ -65,7 +65,7 @@ export function getClientWatermarkConfig(project: Project | null): WatermarkConf
   const watermark = project?.visual_settings?.watermark;
   const asset = project?.project_assets?.watermark_logo
   return normalizeWatermarkConfig({
-    enabled: Boolean(watermark?.enabled && asset?.url),
+    enabled: Boolean(watermark?.enabled),
     logoUrl: asset?.url,
     logoVersion: typeof asset?.version_token === 'string' ? asset.version_token : undefined,
     position: watermark?.position || 'bottom-right',

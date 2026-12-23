@@ -446,6 +446,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       .maybeSingle()
 
     if (projectError) return Response.json({ error: projectError.message }, { status: 500 })
+    if (!projectRow) return Response.json({error:'Project unavailable'},{status:404})
 
     const { data: storageStateRow } = await supabase
       .from('project_storage_state')
@@ -472,6 +473,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       project_assets: (projectRow?.project_assets as Project['project_assets']) || undefined,
       visual_settings: (projectRow?.visual_settings as Project['visual_settings']) || undefined,
     } as Project)
+    if (watermark.enabled && !logoUrl) return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store'}})
     const watermarkEnabled = Boolean(watermark.enabled && logoUrl)
 
     const { data: fileRows, error: fileError } = await supabase
@@ -580,31 +582,10 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
 
     const logoFetchUrl = resolveWatermarkLogoFetchUrl(request, photoRow.project_id, logoUrl!)
 
-    const buildBypassResponse = (fallbackReason: string, watermarkFetchMs = 0, compositeMs = 0) => new Response(headOnly ? null : new Uint8Array(sourceBuffer), {
-      headers: {
-        'Content-Type': 'image/jpeg',
-        'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(`${id}-${mode}.jpg`)}`,
-        'Cache-Control': 'public, max-age=300',
-        'X-Watermark-Cache': 'BYPASS',
-        'X-Image-Source': source.sourceType,
-        'X-Debug-Source-Meta': debugSourceMeta,
-        'X-Watermark-Fallback': fallbackReason,
-        'X-Watermark-Logo-Url': logoFetchUrl,
-        ...buildDebugHeaders(debugEnabled, {
-          'X-Debug-Preview-Path': 'client-render',
-          'X-Debug-Preview-Source-Url': source.sourceKey,
-          'X-Debug-Render-Mode': mode,
-          'X-Debug-Image-Source': source.sourceType,
-          'X-Debug-Watermark-Version': watermarkVersionSignature,
-          'X-Debug-Source-Select-Ms': source.timing?.sourceSelectMs,
-          'X-Debug-Source-Read-Ms': source.timing?.sourceReadMs,
-          'X-Debug-Watermark-Url': logoFetchUrl,
-          'X-Debug-Watermark-Fetch-Ms': watermarkFetchMs,
-          'X-Debug-Composite-Ms': compositeMs,
-          'X-Debug-Total-Ms': msSince(requestStartedAt),
-        }),
-        ...(source.fallbackMessage ? { 'X-Image-Fallback': source.fallbackMessage } : {}),
-      },
+    // Never return the unwatermarked source when a required watermark fails.
+    const buildBypassResponse = () => new Response(null, {
+      status: 503,
+      headers: { 'Cache-Control': 'private, no-store', 'X-Watermark-Cache': 'ERROR' },
     })
 
     let logoResult: Awaited<ReturnType<typeof getNormalizedWatermarkLogoBuffer>>
@@ -616,11 +597,11 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         logoUrl: logoFetchUrl,
       })
     } catch {
-      return buildBypassResponse('logo-fetch-threw', msSince(watermarkFetchStartedAt), 0)
+      return buildBypassResponse()
     }
     const watermarkFetchMs = msSince(watermarkFetchStartedAt)
     if (!logoResult.buffer) {
-      return buildBypassResponse('logo-fetch-failed', watermarkFetchMs, 0)
+      return buildBypassResponse()
     }
     const logoBuffer = logoResult.buffer
 
@@ -635,7 +616,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         mode,
       })
     } catch {
-      return buildBypassResponse('watermark-composite-failed', watermarkFetchMs, msSince(compositeStartedAt))
+      return buildBypassResponse()
     }
 
     const compositeMs = msSince(compositeStartedAt)
