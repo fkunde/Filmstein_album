@@ -1,0 +1,42 @@
+name: Isolated AI rolling publication candidate
+on:
+  push:
+    branches: [fix/ai-worker-partial-20261223]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/fix/ai-worker-partial-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Synthetic PG17 dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common python3-numpy python3-pil
+          if ! test -x /usr/lib/postgresql/17/bin/postgres; then
+            printf '\ncreate_main_cluster = false\n' | sudo tee -a /etc/postgresql-common/createcluster.conf
+            if ! apt-cache show postgresql-17 >/dev/null 2>&1; then
+              sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+              sudo apt-get update
+            fi
+            sudo apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17
+          fi
+          mkdir "$RUNNER_TEMP/fixture-python"
+          ln -s /usr/bin/python3 "$RUNNER_TEMP/fixture-python/python3"
+          echo "$RUNNER_TEMP/fixture-python" >> "$GITHUB_PATH"
+      - run: npm ci --no-audit --no-fund
+      - run: node_modules/.bin/tsc --noEmit --incremental false
+      - run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --experimental-strip-types tests/retouchWorkerStore.test.mts tests/automaticRetouch.test.mts
+      - run: node_modules/.bin/vitest run tests/ui/workerClaimBound.test.tsx --reporter=dot
+      - name: Synthetic routes and actual PG17 with fake object storage
+        run: env -i PATH="$PATH" HOME="$HOME" PG_BIN=/usr/lib/postgresql/17/bin bash scripts/test/direct-worker-pg17.sh

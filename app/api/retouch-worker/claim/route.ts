@@ -42,7 +42,7 @@ export async function POST(req: Request) {
     return Response.json(
       {
         success: true,
-        capabilities: { retouchBatchSizeMax: RETOUCH_BATCH_MAX },
+        capabilities: { retouchBatchSizeMax: RETOUCH_BATCH_MAX, partialRetouchComplete: true },
         job,
         pollAfterMs: job ? 500 : 6000,
       },

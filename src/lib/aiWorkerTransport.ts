@@ -134,12 +134,15 @@ function unique(items:unknown,field:string,ids:Set<string>){
   return map
 }
 export async function publishResults(body:Record<string,unknown>,worker:string){
-  fields(body,['workerName','engineVersion','leaseId','retouchedPhotos','cullDecisions','failedPhotoIds','deferredPhotoIds'])
+  fields(body,['workerName','engineVersion','leaseId','retouchedPhotos','cullDecisions','failedPhotoIds','deferredPhotoIds','partial'])
   const lease=body.leaseId
   check(typeof lease==='string')
   const read=async(db:PoolClient):Promise<Task[]> => (await db.query('SELECT snapflare_ai.batch($1,$2) AS task',[lease,worker])).rows.map(x=>x.task)
-  const tasks=await aiDB(read)
-  check(tasks.length>0)
+  const allTasks=await aiDB(read)
+  check(allTasks.length>0)
+  check(body.partial===undefined || typeof body.partial==='boolean')
+  const partial=body.partial===true
+  const tasks=allTasks
   const ids=new Set(tasks.map(t=>t.spec.photoId))
   const decisions=unique(body.cullDecisions,'photo_id',ids),edits=unique(body.retouchedPhotos,'photoId',ids)
   check(Array.isArray(body.failedPhotoIds))
@@ -154,8 +157,15 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
     check(deferredIds.length===deferred.size && ordered.length>=deferred.size &&
       ordered.slice(-deferred.size).every(j=>j.moreFrames && deferred.has(j.photoId) && !decisions.has(j.photoId) && !edits.has(j.photoId)))
   }
+  // Partial publication is restricted to pure retouch streams; combined/cull
+  // streams must retain all-or-nothing burst semantics and deferred-tail checks.
+  const selectedIds=new Set([...edits.keys(),...failed])
+  if(partial)check(!decisions.size && !deferred.size && selectedIds.size>0 &&
+    edits.size+failed.size===selectedIds.size &&
+    allTasks.every(t=>t.spec.action==='retouch' && t.spec.retouch && !t.spec.cull))
+  const selected=partial ? tasks.filter(t=>selectedIds.has(t.spec.photoId)) : tasks
   const digest=hash(body)
-  const outputs=tasks.map(({spec:s,manifest})=>{
+  const outputs=selected.map(({spec:s,manifest})=>{
     const pid=s.photoId,decision=decisions.get(pid),edit=edits.get(pid)
     if(deferred.has(pid))return {deferred:true,digest}
     if(failed.has(pid)){check(!edit && (!decision || s.action==='cull'));return {failed:true,digest}}
@@ -177,20 +187,27 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
     }
     return {decision,edit,digest}
   })
+  const selectedKeys=new Set(selected.map(t=>t.spec.photoId))
   function replay(current:Task[]){
-    check(current.length===tasks.length)
-    if(!current.some(t=>t.finished)) return false
-    check(current.every(t=>(t.receipt as {digest?:string})?.digest===digest))
+    const subset=current.filter(t=>selectedKeys.has(t.spec.photoId))
+    check(subset.length===selected.length && (partial || current.length===tasks.length))
+    if(!subset.some(t=>t.finished)) return false
+    // Exact replay of the same subset only; never mix committed and new items.
+    check(subset.every(t=>(t.receipt as {digest?:string})?.digest===digest))
     return true
   }
+  let remaining=tasks.filter(t=>!t.finished).length
   if(!replay(tasks)){
     // No DB transaction/row locks held during R2 I/O.
-    for(const t of tasks) if(edits.has(t.spec.photoId))await verify(t.spec,t.manifest!)
-    await aiDB(async db=>{
-      if(replay(await read(db)))return
-      for(const [i,t] of tasks.entries())await db.query('SELECT snapflare_ai.finish($1,$2,$3,$4)',[lease,worker,t.spec.photoId,outputs[i]])
+    for(const t of selected) if(edits.has(t.spec.photoId))await verify(t.spec,t.manifest!)
+    remaining=await aiDB(async db=>{
+      const current=await read(db)
+      if(!replay(current)){
+        for(const [i,t] of selected.entries())await db.query('SELECT snapflare_ai.finish($1,$2,$3,$4)',[lease,worker,t.spec.photoId,outputs[i]])
+      }
+      return current.filter(t=>!t.finished && !selectedKeys.has(t.spec.photoId)).length
     })
   }
-  return {lease,batch:tasks.map(t=>t.spec).filter(j=>!deferred.has(j.photoId)),done:new Set([...ids].filter(id=>!failed.has(id)&&!deferred.has(id))),
-    result:{persistedRetouched:edits.size,persistedCulled:[...decisions.keys()].filter(k=>!failed.has(k)).length,failed:failed.size,errors:[]}}
+  return {lease,batch:selected.map(t=>t.spec).filter(j=>!deferred.has(j.photoId)),done:new Set([...selectedKeys].filter(id=>!failed.has(id)&&!deferred.has(id))),
+    remaining,result:{persistedRetouched:edits.size,persistedCulled:[...decisions.keys()].filter(k=>!failed.has(k)).length,failed:failed.size,errors:[],...(partial?{remaining}:{})}}
 }
