@@ -1,5 +1,5 @@
-import {randomUUID} from 'node:crypto'
-import {createWriteStream} from 'node:fs'
+import {createHash,randomUUID} from 'node:crypto'
+import {createWriteStream,fstatSync,type BigIntStats} from 'node:fs'
 import {lstat, mkdir, open, readFile, readlink, realpath, rm, statfs} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
@@ -18,6 +18,25 @@ export interface ScratchBudget {
   reserve(r:ScratchReservation):Promise<boolean>
   release(jobId:string,token:string):Promise<boolean>
   list():Promise<ScratchReservation[]>
+}
+// Attestations are created only by the active scratch writer, never from DB or
+// request metadata. A descriptor identity/version mismatch fails closed. The
+// record is bounded to the live workspace and discarded on cleanup.
+const sourceAttestations=new Map<string,{stat:BigIntStats;sha256:string}>()
+export function sameScratchFile(a:BigIntStats,b:BigIntStats){
+ return a.dev===b.dev && a.ino===b.ino && a.size===b.size && a.mode===b.mode &&
+  a.uid===b.uid && a.nlink===BigInt(1) && b.nlink===BigInt(1) && a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs
+}
+export function scratchSourceChecksum(file:string,stat:BigIntStats):string|undefined {
+ const attested=sourceAttestations.get(file)
+ if(!attested)return undefined
+ if(!sameScratchFile(attested.stat,stat))throw new Error('Scratch source identity changed')
+ return attested.sha256
+}
+/** Confirm the stream hash before expensive image decode. */
+export async function verifyScratchSource(file:string,expected:string){
+ const actual=scratchSourceChecksum(file,await lstat(file,{bigint:true}))
+ if(!actual || actual!==expected)throw new Error('Scratch source checksum mismatch')
 }
 function validBytes(n:number){return Number.isSafeInteger(n)&&n>=0}
 async function directory(root:string):Promise<string> {
@@ -78,11 +97,13 @@ export async function withMediaScratch<T>(rootPath:string,budget:ScratchBudget,j
       writing=true
       const task=(async()=>{
         let bytes=0,nextDiskCheck=8*1024*1024
+        const hash=isSource?createHash('sha256'):undefined
         try {
           if(await freeBytes(root)<MEDIA_SCRATCH_FREE_FLOOR)throw new Error('Insufficient free disk')
           const counter=new Transform({transform(chunk:Buffer,_enc,callback){
             bytes+=chunk.length
             if(bytes>limit){callback(new Error('Scratch byte limit exceeded'));return}
+            hash?.update(chunk)
             if(bytes>=nextDiskCheck){
               nextDiskCheck=bytes+8*1024*1024
               void freeBytes(root).then(free=>free<MEDIA_SCRATCH_FREE_FLOOR?callback(new Error('Insufficient free disk')):callback(null,chunk),error=>callback(error))
@@ -90,9 +111,23 @@ export async function withMediaScratch<T>(rootPath:string,budget:ScratchBudget,j
           }})
           const file=path.join(dir,name)
           const combined=signal?AbortSignal.any([lifetime.signal,signal]):lifetime.signal
-          await pipeline(Readable.from(input),counter,createWriteStream(file,{flags:'wx',mode:0o600}),{signal:combined})
-          if(isSource && bytes!==sourceLimit)throw new Error('Source size mismatch')
-          if(!isSource)outputUsed+=bytes
+          const writer=createWriteStream(file,{flags:'wx',mode:0o600})
+          let writtenStat:BigIntStats|undefined
+          if(isSource){
+            let descriptor:number|undefined
+            writer.once('open',fd=>{descriptor=fd})
+            writer.once('finish',()=>{
+              // Capture the actual write descriptor before the stream closes.
+              try{if(descriptor!==undefined)writtenStat=fstatSync(descriptor,{bigint:true})}catch{}
+            })
+          }
+          await pipeline(Readable.from(input),counter,writer,{signal:combined})
+          if(isSource){
+            if(bytes!==sourceLimit)throw new Error('Source size mismatch')
+            if(!writtenStat || !hash || writtenStat.size!==BigInt(bytes) ||
+              !sameScratchFile(writtenStat,await lstat(file,{bigint:true})))throw new Error('Scratch source identity changed')
+            sourceAttestations.set(file,{stat:writtenStat,sha256:hash.digest('hex')})
+          } else outputUsed+=bytes
           return file
         } catch(error) {poisoned=true;throw error}
       })()
@@ -110,6 +145,7 @@ export async function withMediaScratch<T>(rootPath:string,budget:ScratchBudget,j
     const unfinished=activeWrite
     lifetime.abort()
     if(unfinished)await unfinished.catch(()=>undefined)
+    sourceAttestations.delete(path.join(dir,'source.bin'))
     if(created) await rm(dir,{recursive:true})
     if(!await budget.release(jobId,token))throw new Error('Scratch reservation release failed')
     if(unfinished)throw new Error('Unfinished scratch write was canceled')
