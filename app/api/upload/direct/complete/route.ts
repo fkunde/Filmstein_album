@@ -59,14 +59,22 @@ export async function POST(req: Request) {
     }))
 
     const remoteSize = Number(head.ContentLength ?? 0)
-    if (remoteSize > 0 && Number(session.file_size_bytes) > 0 && remoteSize !== Number(session.file_size_bytes)) {
+    if (remoteSize !== Number(session.file_size_bytes)) {
       return Response.json({ success: false, error: `Uploaded object size mismatch (${remoteSize} != ${session.file_size_bytes})` }, { status: 409 })
     }
 
-    const { error: markUploadedError } = await supabase
+    const { data: marked, error: markUploadedError } = await supabase
       .from('upload_sessions')
       .update({ status: 'uploaded', processing_error: null })
       .eq('id', sessionId)
+      .eq('status', 'initiated')
+      .select('status')
+      .maybeSingle()
+    if (!markUploadedError && !marked) {
+      const {data: current, error: currentError} = await supabase.from('upload_sessions').select('status').eq('id',sessionId).maybeSingle()
+      if (!currentError && current && ['uploaded','processing','completed'].includes(current.status)) return Response.json({success:true,data:{sessionId,status:current.status}})
+      return Response.json({success:false,error:'Upload state changed; recovery required'},{status:409})
+    }
 
     const shouldUsePlaceholderState = Boolean(session.target_photo_id)
       && session.upload_decision !== 'overwrite'

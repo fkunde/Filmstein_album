@@ -6,6 +6,7 @@ import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, Clock, Folder, Plus } from "lucide-react";
 import {parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
 import { checksumFile } from "@/lib/fileChecksum";
+import { runDirectUpload, type JsonReply } from "@/lib/directUploadTransport";
 import { planUploads, type NameDecision } from "@/lib/uploadPolicy";
 import AlbumCreator, { albumPath, type AlbumOption } from "./AlbumCreator";
 import type { ProjectType } from "@/data/mockData";
@@ -102,6 +103,9 @@ const putFileToSignedUrl = (url: string, file: File, contentType: string, onProg
   new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
+    xhr.timeout = 120000;
+    xhr.ontimeout = () => reject(new Error("R2 upload timed out"));
+    xhr.onabort = () => reject(new Error("R2 upload canceled"));
     xhr.setRequestHeader("Content-Type", contentType || "application/octet-stream");
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
@@ -337,75 +341,40 @@ const UploadPanelContent = ({delivery, initialFiles,
 
     try {
       const newPhoto=file.nameDecision!=="version" && file.classification!=="retouch_upload";
-      const initRes = await fetch("/api/upload/direct/init", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectId,
-          folderId: newPhoto ? selectedFolderId || null : null,
-          fileName: file._raw.name,
-          mimeType: file._raw.type || "application/octet-stream",
-          fileSizeBytes: file._raw.size,
-          checksumSha256: file.checksumSha256,
-          displayPreset,
-          uploadDecision: file.uploadDecision ?? null,
-          nameDecision:file.nameDecision,
-          expectedPhotoId:file.matchedPhotoId,
-          bridge: newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
-          publishAfterProcessing:newPhoto && publish,
-          publishMode: strategy,
-        }),
-      });
-
-      const initBody = await initRes.json().catch(() => null);
-      if(initRes.status===409 && initBody?.code==="EXACT_DUPLICATE"){
-        setStatus(file.id,"Skipped",0,"exact checksum duplicate",{uploadDecision:"skip"});
-        return false;
-      }
-      if (!initRes.ok || !initBody?.success || !initBody?.data) {
-        setStatus(file.id, "Failed", 0, initBody?.error || `Init failed (${initRes.status})`);
-        return false;
-      }
-
-      const sessionId = String(initBody.data.sessionId);
-      setFiles((prev) => prev.map((f) => f.id === file.id ? { ...f, sessionId } : f));
-
-      const uploadStartedAt = Date.now();
-      uploadProgressRef.current[file.id] = { lastLoaded: 0, lastAt: uploadStartedAt };
-      setStatus(file.id, "Uploading", 0, "Uploading original to R2…", { uploadStartedAt, uploadedBytes: 0, uploadSpeedBps: 0 });
-      await putFileToSignedUrl(
-        String(initBody.data.uploadUrl),
-        file._raw,
-        file._raw.type || "application/octet-stream",
-        (progress, loadedBytes) => {
-          const now = Date.now();
-          const prev = uploadProgressRef.current[file.id] || { lastLoaded: 0, lastAt: now };
-          const deltaBytes = Math.max(0, loadedBytes - prev.lastLoaded);
-          const deltaMs = Math.max(1, now - prev.lastAt);
-          const instantBps = (deltaBytes / deltaMs) * 1000;
-          uploadProgressRef.current[file.id] = { lastLoaded: loadedBytes, lastAt: now };
-          setStatus(file.id, "Uploading", progress, "Uploading original to R2…", {
-            uploadedBytes: loadedBytes,
-            uploadSpeedBps: instantBps,
-            uploadStartedAt,
+      const requestBody = {
+        requestId:file.id, projectId,
+        folderId:newPhoto ? selectedFolderId || null : null,
+        fileName:file._raw.name, mimeType:file._raw.type || "application/octet-stream",
+        fileSizeBytes:file._raw.size, checksumSha256:file.checksumSha256, displayPreset,
+        uploadDecision:file.uploadDecision ?? null, nameDecision:file.nameDecision,
+        expectedPhotoId:file.matchedPhotoId,
+        bridge:newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
+        publishAfterProcessing:newPhoto && publish, publishMode:strategy,
+      };
+      const postJson = async (url:string, payload:unknown):Promise<JsonReply> => {
+        const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(20000)});
+        return {ok:response.ok,status:response.status,body:await response.json().catch(()=>null)};
+      };
+      const uploadStartedAt=Date.now();
+      uploadProgressRef.current[file.id]={lastLoaded:0,lastAt:uploadStartedAt};
+      const result=await runDirectUpload({
+        init:()=>postJson("/api/upload/direct/init",requestBody),
+        put:async url=>{
+          setStatus(file.id,"Uploading",0,"Uploading original to R2…",{uploadStartedAt,uploadedBytes:0,uploadSpeedBps:0});
+          await putFileToSignedUrl(url,file._raw!,file._raw!.type || "application/octet-stream",(progress,loadedBytes)=>{
+            const now=Date.now(), prev=uploadProgressRef.current[file.id] || {lastLoaded:0,lastAt:now};
+            const instantBps=(Math.max(0,loadedBytes-prev.lastLoaded)/Math.max(1,now-prev.lastAt))*1000;
+            uploadProgressRef.current[file.id]={lastLoaded:loadedBytes,lastAt:now};
+            setStatus(file.id,"Uploading",progress,"Uploading original to R2…",{uploadedBytes:loadedBytes,uploadSpeedBps:instantBps,uploadStartedAt});
           });
         },
-      );
-
-      setStatus(file.id, "Uploading", 100, "Original reached R2. Finalizing upload session…", {
-        uploadedBytes: file._raw.size,
-        uploadSpeedBps: 0,
+        complete:async sessionId=>{
+          setStatus(file.id,"Uploading",100,"Original reached R2. Confirming durable queue…",{uploadedBytes:file._raw!.size,uploadSpeedBps:0,sessionId});
+          return postJson("/api/upload/direct/complete",{sessionId});
+        },
+        sleep:ms=>new Promise(resolve=>setTimeout(resolve,ms)),
       });
-      const completeRes = await fetch("/api/upload/direct/complete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId }),
-      });
-
-      const completeBody = await completeRes.json().catch(() => null);
-      if (!completeRes.ok || !completeBody?.success) {
-        throw new Error(completeBody?.error || `Complete failed (${completeRes.status})`);
-      }
+      if(result==="duplicate") {setStatus(file.id,"Skipped",0,"exact checksum duplicate",{uploadDecision:"skip"});return false;}
 
       setFiles((prev) => prev.map((f) => f.id === file.id ? {
         ...f,

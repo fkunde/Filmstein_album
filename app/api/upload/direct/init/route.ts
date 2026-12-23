@@ -1,5 +1,5 @@
 import {normalizeMark} from "@/lib/bridge"
-import { PutObjectCommand } from '@aws-sdk/client-s3'
+import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 import { requireAdminApiAuth } from '@/lib/auth/session'
@@ -24,6 +24,8 @@ export async function POST(req: Request) {
       ? body.displayPreset
       : '4000'
     const uploadDecision = body?.uploadDecision === 'overwrite' || body?.uploadDecision === 'skip' ? body.uploadDecision : null
+    const requestId = typeof body?.requestId === 'string' ? body.requestId.trim().toLowerCase() : ''
+    if (requestId && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) return Response.json({success:false,error:'Invalid request ID'}, {status:400})
 
     if (!projectId || !fileName || !Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0 || !checksumSha256) {
       return Response.json({ success: false, error: 'Missing required upload init fields' }, { status: 400 })
@@ -40,6 +42,31 @@ export async function POST(req: Request) {
     if (folderId) {
       const {data: folder,error} = await supabase.from('project_folders').select('id').eq('id',folderId).eq('project_id',projectId).maybeSingle()
       if (error || !folder) return Response.json({success:false,error:'Album unavailable'},{status:400})
+    }
+    if (requestId) {
+      const {data: existing, error: existingError} = await supabase.from('upload_sessions')
+        .select('id,project_id,created_by_admin_user_id,file_name,file_size_bytes,checksum_sha256,mime_type,source_bucket_name,source_object_key,status,target_photo_id,classification,matched_photo_id,upload_decision,display_preset,folder_id')
+        .eq('id',requestId).maybeSingle()
+      if(existingError) return Response.json({success:false,error:'Session lookup failed'},{status:503})
+      if(existing) {
+        if(existing.project_id!==projectId || existing.created_by_admin_user_id!==auth.id || existing.file_name!==fileName || Number(existing.file_size_bytes)!==fileSizeBytes || existing.checksum_sha256!==checksumSha256 || existing.mime_type!==mimeType || existing.display_preset!==displayPreset || (existing.folder_id??null)!==folderId || (existing.upload_decision??null)!==uploadDecision || (body.expectedPhotoId && body.expectedPhotoId!==existing.matched_photo_id) || (body.nameDecision==='version' && existing.classification!=='retouch_upload'))
+          return Response.json({success:false,error:'Request ID conflict'},{status:409})
+        if(['uploaded','processing','completed'].includes(existing.status)) return Response.json({success:true,data:{sessionId:requestId,status:existing.status}})
+        if(existing.status!=='initiated') return Response.json({success:false,error:'Upload session requires recovery'},{status:409})
+        const expectedKey=buildUploadTempKey({projectId,sessionId:requestId,fileName})
+        if(existing.source_object_key!==expectedKey || existing.source_bucket_name!==process.env.R2_BUCKET_NAME || !existing.target_photo_id)
+          return Response.json({success:false,code:'SESSION_INITIALIZING',error:'Upload session is initializing or requires recovery'},{status:409})
+        try {
+          const head=await r2.send(new HeadObjectCommand({Bucket:existing.source_bucket_name,Key:expectedKey}))
+          if(Number(head.ContentLength)!==fileSizeBytes) return Response.json({success:false,error:'Existing upload size mismatch; recovery required'},{status:409})
+          return Response.json({success:true,data:{sessionId:requestId,status:'initiated',needsComplete:true}})
+        } catch (error) {
+          const e=error as {$metadata?:{httpStatusCode?:number};name?:string}
+          if(e.$metadata?.httpStatusCode!==404 && e.name!=='NotFound' && e.name!=='NoSuchKey') return Response.json({success:false,error:'Upload status unavailable'},{status:503})
+        }
+        const uploadUrl=await getSignedUrl(r2,new PutObjectCommand({Bucket:existing.source_bucket_name,Key:expectedKey,ContentType:mimeType}),{expiresIn:900})
+        return Response.json({success:true,data:{sessionId:requestId,status:'initiated',uploadUrl,method:'PUT',headers:{'Content-Type':mimeType}}})
+      }
     }
     const normalizedAnalysis = await analyzeUploadMetadata({projectId,fileName,checksumSha256})
     if (normalizedAnalysis.reason === 'exact checksum duplicate') {
@@ -88,6 +115,7 @@ export async function POST(req: Request) {
     const { data: insertedSession, error: insertError } = await supabase
       .from('upload_sessions')
       .insert([{
+        ...(requestId ? { id: requestId } : {}),
         project_id: projectId,
         folder_id: folderId,
         target_photo_id: uploadDecision === 'overwrite' ? normalizedAnalysis.matchedPhotoId : normalizedAnalysis.classification === 'retouch_upload' ? normalizedAnalysis.matchedPhotoId : null,
@@ -117,6 +145,10 @@ export async function POST(req: Request) {
 
     if (insertError || !insertedSession) {
       if (insertError?.code === '23505') {
+        if(requestId) {
+          const {data: same}=await supabase.from('upload_sessions').select('id,created_by_admin_user_id').eq('id',requestId).maybeSingle()
+          if(same?.created_by_admin_user_id===auth.id) return Response.json({success:false,code:'SESSION_INITIALIZING',error:'Upload session is initializing'}, {status:409})
+        }
         return Response.json({ success: false, code: 'UPLOAD_CONFLICT', error: 'An overlapping upload is already in progress. Try again after it completes.' }, { status: 409 })
       }
       return Response.json({ success: false, error: 'Failed to create upload session' }, { status: 500 })
