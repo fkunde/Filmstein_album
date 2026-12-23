@@ -50,8 +50,8 @@ application or a public route. The new one-shot command never runs on startup.
    and `SELECT count(*) FILTER(WHERE refs<0 OR sealed_at IS NOT NULL AND refs<>0) AS invalid FROM snapflare_gc.gate;`
    (expect zero invalid). No release hook applies SQL.
 2. Run as the dedicated media OS peer with its existing private PG configuration
-   (see [direct worker](direct-media-worker.md)), from the installed standalone directory:
-   `node .next/media-worker.cjs --gc --limit=5`. Default limit 1; valid range 1–5.
+   (see [direct worker](direct-media-worker.md)), from the isolated current/.media-runtime directory:
+   `node media-worker.cjs --gc --limit=5`. Default limit 1; valid range 1–5.
    No flags on the ordinary daemon cause cleanup. No object names in output.
 3. **Keep dry-run until a dedicated test bucket/prefix passes**: create synthetic
    objects only, verify SHA HEAD, verify a stale If-Match DELETE is rejected and
@@ -61,7 +61,7 @@ application or a public route. The new one-shot command never runs on startup.
 4. Only after independent approval, use the authorized bucket and verified endpoint.
    Stop the normal media worker first (busy lock refuses apply); use a separately
    controlled operator environment, never persist apply in canonical env:
-   `SNAPFLARE_MEDIA_GC=apply node .next/media-worker.cjs --gc --apply --limit=1`.
+   `SNAPFLARE_MEDIA_GC=apply node media-worker.cjs --gc --apply --limit=1`.
    Max 45 s run signal, 8 s per candidate network deadline, no SDK retries. Inspect
    held/removed/reconciled counts and log only aggregates. Restart the consumer
    in a finally step even on failure. Failed/held entries require review, not a loop.

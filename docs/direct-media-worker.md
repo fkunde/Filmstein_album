@@ -150,3 +150,50 @@ cannot be safely decoded fail the job. No implicit downgrade of resolution.
   order is 11, 10, 09 then earlier dependencies, only when each precondition
   allows it; otherwise leave durable schema and disable consumers. Never roll back
   to a client that could pre-delete existing versions or reactivate a web AI proxy.
+
+## Release gates and isolated CI
+
+* On the candidate branch only, `.github/workflows/media-candidate.yml` runs
+  on Ubuntu x64 with contents:read, no private config and no artifact upload.
+  Node 24 runs `npm ci` and `scripts/ci/check-media-candidate.sh`. Node 20.20.2
+  uses the same Linux builder, exact SHA, lock, native binary and bounded
+  extractor checks as release. `python3 scripts/ci/check-media-package.py`
+  then runs the extracted worker copy and HTTP server, using fake credentials,
+  nonexistent PG sockets and paused AI. This tests packaging/auth boundaries,
+  not a working business DB or systemd. The main release trigger is unchanged.
+* Locally, use a fresh checkout with no .env files except .env.example, Node
+  24, Python with NumPy/Pillow and PG17. After `npm ci`, run
+  `env -i HOME="$HOME" PATH="$PATH" PG_BIN=/path/to/pg17/bin bash scripts/ci/check-media-candidate.sh`.
+  For a native smoke (not Linux provenance), run
+  `SNAPFLARE_BUILD_ARTIFACT=1 SNAPFLARE_BUILD_SUPABASE_URL=http://127.0.0.1:35991 SNAPFLARE_BUILD_SUPABASE_ANON_KEY=snapflare-ci-build-marker-only npm run build && node scripts/build-media-worker.mjs && python3 scripts/ci/check-media-package.py --local`.
+* Before any main merge, suspend automated intake in an approved window,
+  install/review the updated external fetcher separately (git alone does not
+  update the installed copy), and keep writers/AI drained until synchronization,
+  migrations 01–11, permission checks and a private staging rehearsal pass.
+  Provision the service example, worker-only env, PostgreSQL peer, writable
+  scratch parent, dedicated user/group snapflare-media and ACL utilities.
+  Grant search only on ancestor directories of releases, not membership in
+  filmstein. Verify the unit is enabled via WantedBy and that the web user
+  cannot change current or releases. Keep GC in dry-run.
+* The operator opt-in is the root-owned empty file
+  `/var/lib/snapflare-deploy/require-media-worker` outside the repo. Install it
+  only after staging. With the updated fetcher a worker package without this
+  marker, or a marker without an enabled service and valid worker, cannot
+  replace the live release. Old releases without either still work.
+  With the marker the release root is root:filmstein 0750 plus a named
+  search-only worker ACL; the isolated .media-runtime is root:snapflare-media
+  0750 with its own copy of the bundled CLI and traced dependencies. Budget
+  this additional tree for each retained release. The fetcher tests that
+  .env.production is unreadable to the worker, runs paused as that account,
+  and checks worker service state after web health and before reopening.
+  Keep maintenance in place independently during initial rollout. An active
+  service alone does not prove queue throughput: verify a synthetic upload,
+  queue drain, restart and correct watermark before reopening. Never activate
+  a release using the pre-change fetcher.
+* On failure the fetcher reverts the symlink and restarts the previous service,
+  checking its consumer if present. For manual downgrade to a pre-worker build,
+  keep uploads and AI disabled, stop and disable the consumer and remove the
+  marker only under maintenance after reconciling receipts. Retain canonical
+  env, previous release and data. A code rollback is not a storage rollback;
+  see [GC guardrails](media-gc.md). Do not downgrade into destructive overwrite
+  or image proxy behavior.

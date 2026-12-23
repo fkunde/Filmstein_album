@@ -4,7 +4,7 @@
 Description=Snapflare single media consumer
 After=postgresql.service filmstein-album.service
 PartOf=filmstein-album.service
-ConditionPathExists=/opt/filmstein_album/current/.next/standalone/.next/media-worker.cjs
+ConditionPathExists=/opt/filmstein_album/current/.media-runtime/media-worker.cjs
 StartLimitIntervalSec=300
 StartLimitBurst=4
 
@@ -12,10 +12,10 @@ StartLimitBurst=4
 Type=simple
 User=snapflare-media
 Group=snapflare-media
-WorkingDirectory=/opt/filmstein_album/current/.next/standalone
+WorkingDirectory=/opt/filmstein_album/current/.media-runtime
 EnvironmentFile=/etc/filmstein_album/media-worker.env
 Environment=NODE_ENV=production MALLOC_ARENA_MAX=2 VIPS_CONCURRENCY=1
-ExecStart=/usr/bin/node --max-old-space-size=96 .next/media-worker.cjs
+ExecStart=/usr/bin/node --max-old-space-size=96 media-worker.cjs
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15
