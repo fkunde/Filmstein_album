@@ -647,10 +647,23 @@ export async function processDirectUploadSession(sessionId: string) {
   return run.value
 }
 
+function isUnsafeDirectOverwrite(session: UploadSessionRow): boolean {
+  return session.upload_decision === 'overwrite' || session.upload_category === 'overwrite-original'
+}
+
 async function processClaimedUploadSession(sessionId: string, session: UploadSessionRow) {
   if (!session.source_bucket_name || !session.source_object_key) {
     await setUploadSessionStatus(sessionId, { status: 'failed', processing_error: 'Upload source is missing' })
     return { success: false as const, error: 'Upload source is missing' }
+  }
+
+  // Never delete the existing version before a replacement has been durably
+  // staged and atomically published. Until that transaction exists, fail this
+  // candidate closed before touching photo rows, files or the source object.
+  if (isUnsafeDirectOverwrite(session)) {
+    const error = 'Overwrite temporarily unavailable: safe replacement is not enabled'
+    await setUploadSessionStatus(sessionId, { status: 'failed', processing_error: error })
+    return { success: false as const, error }
   }
 
   const shouldUsePlaceholderState = Boolean(session.target_photo_id)
