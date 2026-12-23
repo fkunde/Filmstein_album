@@ -4,6 +4,7 @@ export type Capture = {
   time: string;
   serial?: string;
   fraction?: string;
+  offset?: string;
   model?: string;
 };
 export type LocalShot = { path: string; capture: Capture };
@@ -18,7 +19,7 @@ export async function readCapture(
 ): Promise<Capture | undefined> {
   try {
     const tags = await exifr.parse(data, {
-      pick: [0x9003, 0x9291, 0xa431, 0xc62f, 0x110],
+      pick: [0x9003, 0x9291, 0x9011, 0xa431, 0xc62f, 0x110],
       reviveValues: false,
       translateValues: false,
     });
@@ -30,12 +31,14 @@ export async function readCapture(
     if (!Number.isFinite(Date.parse(time))) return;
     const serial = clean(tags.SerialNumber) || clean(tags.CameraSerialNumber);
     const fraction = clean(tags.SubSecTimeOriginal);
+    const offset = clean(tags.OffsetTimeOriginal);
     return {
       time,
       model: clean(tags.Model),
       serial:
         serial && !/^(0+|UNKNOWN|N\/A|-+)$/.test(serial) ? serial : undefined,
       fraction: fraction && /^\d{1,9}$/.test(fraction) ? fraction : undefined,
+      ...(offset && /^[+-]\d{2}:\d{2}$/.test(offset) ? { offset } : {}),
     };
   } catch {
     return;

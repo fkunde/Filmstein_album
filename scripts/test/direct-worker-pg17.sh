@@ -35,9 +35,11 @@ for migration in supabase/migrations/202612230[1-8]0000*.sql; do "${P[@]}" -f "$
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223090000_ai_worker_publish.sql; done
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223100000_upload_display_1600.sql; done
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223110000_media_gc.sql; done
-for version in 20261223120000_ai_queue_active_photos 20261223140000_direct_canonical_intake 20261223150000_ai_worker_active_capacity 20261223160000_watermark_progress_origin; do
+for version in 20261223120000_ai_queue_active_photos 20261223140000_direct_canonical_intake 20261223150000_ai_worker_active_capacity 20261223160000_watermark_progress_origin 20261223203000_ai_deferred_tail_retry_budget 20261223203100_ai_capture_order_watermark; do
  for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/$version.sql; done
 done
+"${P[@]}" -f supabase/migrations/20261223170000_watermark_alpha_generation.sql
+"${P[@]}" -f supabase/migrations/20261223180000_large_watermark_queue.sql
 node scripts/build-media-worker.mjs
 env -i USER="$(id -un)" PATH="$PATH" PGHOST="$PGHOST" PGPORT="$PGPORT" PGDATABASE=postgres SNAPFLARE_MEDIA_WORKER=enabled SNAPFLARE_DATABASE_MODE=postgres SNAPFLARE_MEDIA_DB_SOCKET_DIR="$PGHOST" SNAPFLARE_MEDIA_DB_PORT="$PGPORT" SNAPFLARE_MEDIA_DB_NAME=postgres SNAPFLARE_MEDIA_SCRATCH_ROOT="$D/scratch" R2_BUCKET_NAME=fixture-bucket R2_ACCOUNT_ID=fake R2_ACCESS_KEY_ID=fake R2_SECRET_ACCESS_KEY=fake node scripts/test/direct-worker-fixture.cjs
 env -i USER="$(id -un)" PATH="$PATH" PGHOST="$PGHOST" PGPORT="$PGPORT" PGDATABASE=postgres SNAPFLARE_MEDIA_WORKER=enabled SNAPFLARE_DATABASE_MODE=postgres SNAPFLARE_MEDIA_DB_SOCKET_DIR="$PGHOST" SNAPFLARE_MEDIA_DB_PORT="$PGPORT" SNAPFLARE_MEDIA_DB_NAME=postgres SNAPFLARE_MEDIA_SCRATCH_ROOT="$D/scratch" R2_BUCKET_NAME=fixture-bucket R2_ACCOUNT_ID=fake R2_ACCESS_KEY_ID=fake R2_SECRET_ACCESS_KEY=fake SNAPFLARE_PHOTO_JOBS_DIR="$D/ai" SNAPFLARE_WORKER_KEY=fixture-key SNAPFLARE_PARTIAL_REPORTER_FIXTURE="${SNAPFLARE_PARTIAL_REPORTER_FIXTURE:-}" node scripts/test/ai-worker-fixture.cjs

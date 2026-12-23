@@ -1,4 +1,5 @@
 import sharp from 'sharp'
+import {encodeDisplayJpeg} from './displayJpeg.ts'
 
 type Size = { width: number; height: number }
 
@@ -10,14 +11,9 @@ export async function buildRetouchImages(original: Buffer, source: Size, preset:
       Math.min(meta.width, meta.height) !== Math.min(source.width, source.height)) {
     throw new Error('Expected a full-resolution retouched JPEG. Check the original and update the retouch worker.')
   }
-  const displayPreset = preset === 'original' || preset === '6000' ? preset : '4000'
-  const edge = Number(displayPreset)
-  const display = displayPreset === 'original' || Math.max(meta.width, meta.height) <= edge
-    ? original
-    : await sharp(original)
-      .resize({ width: edge, height: edge, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 90, mozjpeg: true })
-      .toBuffer()
+  // Explicit historic worker lease size remains valid; all newly issued leases are HD.
+  const displayPreset = preset === 'original' || preset === '6000' || preset === '1600' ? preset : '4000'
+  const display = await encodeDisplayJpeg(original,displayPreset)
 
   let quality = 82
   let thumb: Buffer

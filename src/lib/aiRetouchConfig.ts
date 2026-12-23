@@ -5,6 +5,7 @@ export const DEFAULT_AI_RETOUCH_CONFIG: ProjectAiRetouchConfig = {
   enabled: false,
   auto_on_upload: false,
   cull_on_upload: false,
+  basic_screen_on_upload: false,
   preset: 'clean_tech_cool',
   intensity: 1.0,
   enable_crop_2a: true,
@@ -30,6 +31,7 @@ export function extractProjectAiRetouchConfig(visualSettings: unknown): ProjectA
     auto_on_upload: required || raw.auto_on_upload === true,
     // Legacy auto_cull_bursts defaulted to true but never enabled automatic hiding.
     cull_on_upload: required ? strategy === 'keepers' : raw.cull_on_upload === true,
+    basic_screen_on_upload: raw.basic_screen_on_upload === true,
     preset:
       typeof raw.preset === 'string' && raw.preset.trim()
         ? raw.preset.trim()

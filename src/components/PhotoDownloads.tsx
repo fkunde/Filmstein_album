@@ -1,6 +1,7 @@
 "use client"
 
 import {useTranslator} from "@/i18n/client"
+import {hasLargeImage} from "@/lib/displayPolicy"
 import type {Photo, PhotoSize} from "@/data/mockData"
 
 export function sizeLabel(size?: PhotoSize, bytes = true) {
@@ -11,13 +12,13 @@ export function sizeLabel(size?: PhotoSize, bytes = true) {
     : ""].filter(Boolean).join(" · ")
 }
 
-type Variant = "current" | "retouched-original" | "original" | "client-display" | "client-original"
+type Variant = "current" | "large" | "retouched-original" | "original" | "client-display" | "client-original"
 export default function PhotoDownloads({photo, client, download}: {
   photo: Photo; client: boolean; download: (variant: Variant) => Promise<void>
 }) {
   const tr = useTranslator()
   const sizes = photo.sizes
-  const full = photo.retouchedOriginalUrl && photo.retouchedOriginalUrl !== photo.originalUrl
+  const full = photo.hasLargeImage ?? hasLargeImage(sizes)
   const option = (variant: Variant, label: string, size?: PhotoSize) => {
     const details = sizeLabel(size, !client)
     return <button type="button" className="block min-h-10 w-full cursor-pointer rounded-sm px-2.5 py-2 text-left text-[13px] leading-5 hover:bg-gallery-paper-deep"
@@ -28,9 +29,9 @@ export default function PhotoDownloads({photo, client, download}: {
   }
   return <>
     {option(client ? "client-display" : "current", "Download HD", sizes?.display)}
-    {client ? option("client-original", "Download full size", sizes?.full?.width ? sizes.full : sizes?.display)
+    {client ? (full && option("client-original", "Download large image", sizes?.full))
       : <>
-        {full && option("retouched-original", "Download full-size edit", sizes?.full)}
+        {full && option("large", "Download large image", sizes?.full)}
         {option("original", "Download camera original", sizes?.source)}
       </>}
   </>

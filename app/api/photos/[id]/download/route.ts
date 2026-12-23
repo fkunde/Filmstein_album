@@ -7,7 +7,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import type { PhotoFileRow } from '@/lib/photoVersions'
-import { selectStrictDownloadFile, type DownloadVariant } from '@/lib/photoDownloadVariant'
+import {selectStrictDownloadFile, firstCameraCandidate, cameraOverwriteSessionId, verifyCameraOverwrite, sourceDownloadName, type DownloadVariant} from '@/lib/photoDownloadVariant'
 import { getCandidateLocalPaths } from '@/lib/aiRetouchConfig'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
 import { resolveSelfFetchOrigin } from '@/lib/internalOrigin'
@@ -18,11 +18,17 @@ import { resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
 
 async function fetchSelfRender(request: NextRequest, renderPath: string, method: 'GET' | 'HEAD') {
   const internalUrl = `${resolveSelfFetchOrigin(request)}${renderPath}`
-  try {
-    return await fetch(internalUrl, { method })
-  } catch {
-    return await fetch(`${request.nextUrl.origin}${renderPath}`, { method })
+  // Only share authorization for our own renderer, not unrelated/admin cookies.
+  // Never forward these on an R2 redirect or fall back to a request-controlled host.
+  const shareCookies=(request.headers.get('cookie')||'').split(';').map(x=>x.trim())
+    .filter(x=>x.startsWith('snapflare_share_project_access_')||x.startsWith('snapflare_share_folder_access_')).join('; ')
+  const response=await fetch(internalUrl,{method,headers:shareCookies?{cookie:shareCookies}:undefined,redirect:'manual'})
+  if (response.status===307) {
+    const target=response.headers.get('location')
+    if (!target || !target.startsWith('https://')) return new Response(null,{status:502})
+    return fetch(target,{method,redirect:'error'})
   }
+  return response
 }
 
 function getSupabaseAdmin() {
@@ -95,7 +101,7 @@ async function readExactAdminFile(
 } | null> {
   const provider = String(file.storage_provider || '').trim().toLowerCase()
   const objectKey = String(file.object_key || '').trim()
-  const fallbackMime = String((file as Record<string, unknown>).mime_type || 'image/jpeg')
+  const fallbackMime = String((file as Record<string, unknown>).mime_type || (file.branch_type==='raw'?'application/octet-stream':'image/jpeg'))
 
   if (provider === 'local') {
     if (!objectKey) return null
@@ -198,7 +204,7 @@ async function resolveDownload(
     const variantRaw = request.nextUrl.searchParams.get("variant")
     const clientSafe = request.nextUrl.searchParams.get('clientSafe') === 'true'
     const variant: DownloadVariant =
-      variantRaw === 'original' || variantRaw === 'retouched-original' || variantRaw === 'current' || variantRaw === 'client-original'
+      variantRaw === 'original' || variantRaw === 'retouched-original' || variantRaw === 'current' || variantRaw === 'client-original' || variantRaw === 'large'
         ? variantRaw
         : 'original'
 
@@ -260,7 +266,7 @@ async function resolveDownload(
 
     const { data: fileRows, error } = await supabase
       .from("photo_files")
-      .select("id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, mime_type, version_no, created_at, file_size_bytes, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)")
+      .select("id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, mime_type, version_no, created_at, file_size_bytes, width, height, derived_from:processing_meta->>derived_from, upload_session_id:processing_meta->>session_id, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)")
       .is("processing_meta->>bin_id", null)
       .eq("photo_id", id)
       .order('version_no', { ascending: false })
@@ -271,19 +277,31 @@ async function resolveDownload(
     }
 
     const rows = (fileRows ?? []) as PhotoFileRow[]
-    const resolved = selectStrictDownloadFile(rows, variant)
+    const verifiedCameraOverwrites=new Set<string>()
+    if(!clientSafe&&variant==='original'){
+      const candidate=firstCameraCandidate(rows)?.file
+      const sessionId=candidate?cameraOverwriteSessionId(candidate):null
+      if(candidate&&sessionId){
+        const {data:receipt,error:receiptError}=await supabase.from('upload_sessions')
+          .select('id,project_id,target_photo_id,result_photo_id,result_original_file_id,classification,upload_category,upload_decision,upload_source,status')
+          .eq('id',sessionId).eq('project_id',photoRow.project_id).maybeSingle()
+        if(receiptError)return Response.json({error:'Camera original provenance unavailable'},{status:503})
+        if(verifyCameraOverwrite(candidate,photoRow.project_id,receipt??undefined))verifiedCameraOverwrites.add(candidate.id)
+      }
+    }
+    const resolved = selectStrictDownloadFile(rows, variant,verifiedCameraOverwrites)
 
     if (!resolved) {
       return Response.json({ error: `No downloadable file found for variant ${variant}` }, { status: 404 });
     }
 
     const { file, versionNo, branch } = resolved
-    const sourceName =
-      file.original_file_name || file.file_name || file.object_key?.split("/").pop() || `${id}.jpg`;
-    const ext = path.extname(sourceName).toLowerCase() || '.jpg';
-    const readableBase = stripLegacyDownloadPrefixes(id, path.basename(sourceName, ext).replace(/\s+/g, '_'));
+    const sourceName=sourceDownloadName(file,id)
+    const sourceExt=path.extname(sourceName)
+    const ext = clientSafe||branch==='display' ? '.jpg' : sourceExt.toLowerCase()||'.jpg';
+    const readableBase = stripLegacyDownloadPrefixes(id, path.basename(sourceName, sourceExt).replace(/\s+/g, '_'));
     const variantSuffix =
-      variant === 'original' ? 'original' : variant === 'retouched-original' ? 'retouched_original' : 'retouched'
+      variant === 'original' ? 'original' : variant === 'retouched-original' ? 'retouched_original' : variant === 'large' ? 'large' : 'retouched'
     const filename = `${id}_v${versionNo}_${variantSuffix}_${readableBase}${ext}`;
 
     // Client-safe public downloads continue to route through watermarked client-render.

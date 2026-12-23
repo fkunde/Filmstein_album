@@ -61,7 +61,7 @@ export async function GET(req: Request, context: RouteContext) {
     ])
     const config = extractProjectAiRetouchConfig(permission.projectRow?.visual_settings)
     return Response.json(
-      { success: true, serviceHealth, config, stats: { ...stats, pending: queue.pending }, runs: queue.runs, pendingIds: queue.pendingIds, jobs: queue.jobs },
+      { success: true, serviceHealth, config, basicAvailable:process.env.SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK !== 'false', stats: { ...stats, pending: queue.pending }, runs: queue.runs, pendingIds: queue.pendingIds, jobs: queue.jobs },
       { headers: { 'Cache-Control': 'private, no-store' } },
     )
   } catch (err) {
@@ -124,9 +124,25 @@ export async function POST(req: Request, context: RouteContext) {
       return Response.json({success:true,...result})
     }
 
+    if (action === 'save_basic_screening') {
+      if (body.enabled === true && process.env.SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK === 'false') return Response.json({success:false,error:'Basic screening is paused on this server.'},{status:503})
+      if (typeof body.enabled !== 'boolean') return Response.json({success:false,error:'Invalid screening setting'},{status:400})
+      const nextVisual = {...existingVisual, ai_retouch:{...asRecord(existingVisual.ai_retouch),basic_screen_on_upload:body.enabled},last_edited_at:new Date().toISOString()}
+      const {error}=await supabase.from('projects').update({visual_settings:nextVisual}).eq('id',id)
+      if(error)return Response.json({success:false,error:error.message},{status:500})
+      invalidateProjectReadCaches(id)
+      return Response.json({success:true,config:extractProjectAiRetouchConfig(nextVisual)})
+    }
+
     if (action === 'save_config') {
+      const proposed = asRecord(body.config) ?? {}
+      // Existing smart opt-ins stay configured on disconnect; new enables need a live Mac.
+      if(proposed.cull_on_upload === true && !currentConfig.cull_on_upload && !(await checkRetouchServiceHealth()).online)
+        return Response.json({success:false,error:'Mac engine offline',code:'AI_WORKER_OFFLINE'},{status:409})
+      // Basic screening is independent and only edited through its narrow action.
+      const {basic_screen_on_upload: _basic, ...smartPatch}=proposed
       const nextConfig = extractProjectAiRetouchConfig({
-        ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) },
+        ai_retouch: { ...currentConfig, ...smartPatch },
       })
       const nextVisual = {
         ...existingVisual,

@@ -49,11 +49,13 @@ function Toggle({
   title,
   hint,
   checked,
+  disabled = false,
   onChange,
 }: {
   title: string;
   hint?: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (value: boolean) => void;
 }) {
   return (
@@ -68,6 +70,7 @@ function Toggle({
         role="switch"
         aria-label={title}
         checked={checked}
+        disabled={disabled}
         onChange={(event) => onChange(event.target.checked)}
       />
     </label>
@@ -105,6 +108,7 @@ export default function AiRetouchPanel({
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
   const [online, setOnline] = useState(false);
+  const [basicAvailable,setBasicAvailable]=useState(true);
   const [workerLabel, setWorkerLabel] = useState("");
   const [workerKeyInfo, setWorkerKeyInfo] = useState<WorkerKeyInfo | null>(null);
   const [freshKey, setFreshKey] = useState<string | null>(null);
@@ -133,7 +137,7 @@ export default function AiRetouchPanel({
   const { retouch, cull } = uploadActions(config);
   const screening = mode === "screen";
   const required = strategy === "keepers" || strategy === "retouch";
-  const title = screening ? "AI culling" : "AI Retouch";
+  const title = screening ? "Photo screening" : "AI Retouch";
   const reserved = new Set(queuedIds);
   const eligible = photos.filter(p => !reserved.has(p.id) && !p.isPlaceholder && !p.processingState && p.uploadSource !== "customer_qr");
   const selected = new Set(selectedIds);
@@ -162,6 +166,7 @@ export default function AiRetouchPanel({
       if (!res.ok || !data.success) throw new Error(tr("Unable to load settings."));
       if (signal?.aborted) return;
       setOnline(data.serviceHealth?.online === true);
+      setBasicAvailable(data.basicAvailable !== false);
       onOnlineChange?.(data.serviceHealth?.online === true);
       if(Array.isArray(data.jobs)) setJobs(data.jobs);
       setPaused(data.serviceHealth?.disabled === true);
@@ -290,7 +295,7 @@ export default function AiRetouchPanel({
           (data.running ? " · " + tr("Running tasks kept") : ""));
         return;
       }
-      if (action === "save_config") {
+      if (action === "save_config" || action === "save_basic_screening") {
         setConfig(data.config);
         setNotice(tr("Saved"));
         return;
@@ -439,12 +444,12 @@ export default function AiRetouchPanel({
 
   return (
     <>
-      {online && !paused && (["screen", "edit"] as const).map(tool => {
+      {(["screen", "edit"] as const).filter(tool=>tool==="screen" || (online && !paused)).map(tool => {
         const Icon = tool === "screen" ? ListFilter : Sparkles;
         return <button key={tool} type="button" aria-haspopup="dialog" onClick={() => openModal(tool)}
           className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-sm border border-gallery-line bg-gallery-surface px-3 text-left text-[13px] font-medium text-gallery-ink hover:border-gallery-ink/20">
           <Icon size={16} className="shrink-0 text-tech-blue" aria-hidden="true" />
-          <span className="flex-1">{tr(tool === "screen" ? "AI culling" : "AI Retouch")}</span>
+          <span className="flex-1">{tr(tool === "screen" ? "Photo screening" : "AI Retouch")}</span>
           {selectedIds.length > 0 && <span className="text-xs tabular-nums text-tech-blue">{selectedIds.length}</span>}
           <ChevronRight size={15} className="text-gallery-stone" aria-hidden="true" />
         </button>
@@ -753,6 +758,12 @@ export default function AiRetouchPanel({
                   ))}
                 </div>
               ) : (
+                <div>
+                  {screening && <div className="mt-4 border-b pb-2">
+                    <Toggle title={tr("Basic screening")} hint={tr("Server checks new thumbnails for extreme exposure and very low detail. Review suggestions only; photos remain visible.")}
+                      checked={config.basic_screen_on_upload === true} disabled={busy || (!basicAvailable && config.basic_screen_on_upload !== true)}
+                      onChange={(value) => void submit("save_basic_screening", { enabled:value })}/>
+                  </div>}
                 <fieldset disabled={busy || paused} className="min-w-0">
                   <div className="mt-4 border-b pb-2">
                     <h3 className="mb-1 text-xs font-medium text-muted-foreground">
@@ -767,8 +778,9 @@ export default function AiRetouchPanel({
                       onChange={(value) => save({ enabled: value, auto_on_upload: value })}
                     />
                     : <Toggle
-                      title={tr("Auto cull")}
-                      hint={tr("Hide closed eyes, blurry shots and burst duplicates from viewers.")}
+                      title={tr("Smart screening")}
+                      hint={tr(online ? "Hide closed eyes, blurry shots and burst duplicates from viewers." : "Needs the Mac engine online.")}
+                      disabled={!online}
                       checked={cull}
                       onChange={(value) => save({ cull_on_upload: value })}
                     />}
@@ -846,6 +858,7 @@ export default function AiRetouchPanel({
                     </button>
                   </div>
                 </fieldset>
+                </div>
               )}
             </>
           )}

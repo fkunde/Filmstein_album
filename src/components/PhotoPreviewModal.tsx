@@ -1,4 +1,6 @@
 "use client";
+import { checkClientRenderDownload } from '@/lib/clientRenderDownload'
+import { hasLargeImage } from '@/lib/displayPolicy'
 import { canUsePersistedClientPreview } from '@/lib/clientPreviewPolicy'
 
 import PhotoDownloads, {sizeLabel} from "./PhotoDownloads";
@@ -52,6 +54,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const viewport=useRef<HTMLDivElement>(null);
   const review=Boolean(onToggleSelect && !clientDownloadMode);
   const current=photos[index];
+  const hasLarge=current?.hasLargeImage ?? hasLargeImage(current?.sizes);
   const picked=selectedIds.includes(current?.id);
 
   const [immersive,setImmersive]=useState(false)
@@ -61,12 +64,12 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   const [showInfo, setShowInfo] = useState(false);
   const [imageLoading, setImageLoading] = useState(true);
   const [highResId,setHighResId]=useState<string|null>(null);
-  const highResRequested=highResId===current?.id;
+  const highResRequested=hasLarge&&highResId===current?.id;
   const setHighResRequested=useCallback((requested:boolean)=>setHighResId(requested?current?.id:null), [current?.id]);
   const [highResLoaded, setHighResLoaded] = useState(false);
   const [highResFailed, setHighResFailed] = useState(false);
   const [printPreviewEnabled, setPrintPreviewEnabled] = useState(false);
-  const fullSize=zoom && highResRequested && !printPreviewEnabled;
+  const fullSize=zoom && (!hasLarge || highResRequested) && !printPreviewEnabled;
   const [previewSrcOverride, setPreviewSrcOverride] = useState<string | null>(null);
   const [markingPrinted, setMarkingPrinted] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
@@ -104,7 +107,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   },[photos,index,current,onExclude]);
   const toggleFocusZoom = useCallback(() => {
     if (printPreviewEnabled) return;
-    if (!fullSize && !highResRequested) {
+    if (hasLarge && !fullSize && !highResRequested) {
       setHighResRequested(true);
       setHighResFailed(false);
       setImageLoading(true);
@@ -115,7 +118,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     }
     setSplitCompare(false);
     setZoom(!fullSize);
-  }, [printPreviewEnabled, fullSize, highResRequested, imageLoading, setHighResRequested]);
+  }, [printPreviewEnabled, fullSize, highResRequested, imageLoading, setHighResRequested, hasLarge]);
 
   useEffect(()=>{
     if(!open || !current) return;
@@ -269,8 +272,8 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       : (photo.retouchedOriginalUrl || photo.originalUrl || photo.displayUrl || photo.file_url || photo.url || photo.thumbUrl))
     : ''
 
-  const fullLabel = [tr("View full size"), sizeLabel(photo?.sizes?.full, false)].filter(Boolean).join(" · ")
-  const quality = [tr(highResRequested && highResLoaded ? "Full size" : "HD photo"),
+  const fullLabel = [tr("View large image"), sizeLabel(photo?.sizes?.full, false)].filter(Boolean).join(" · ")
+  const quality = [tr(highResRequested && highResLoaded ? "Large image" : "HD photo"),
     sizeLabel(highResRequested && highResLoaded ? photo?.sizes?.full : photo?.sizes?.display, false)].filter(Boolean).join(" · ")
   const hasOriginalCompare = Boolean(!clientDownloadMode && (photo?.versionCount ?? 1) > 1 && photo?.originalUrl && photo?.displayUrl && photo.originalUrl !== photo.displayUrl)
   const effectiveProjectId = projectId || photo?.projectId || project?.id
@@ -368,13 +371,13 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     }
   }
 
-  const openDownload = async (variant: "current" | "retouched-original" | "original" | "client-display" | "client-original") => {
+  const openDownload = async (variant: "current" | "large" | "retouched-original" | "original" | "client-display" | "client-original") => {
     const url = clientDownloadMode
       ? `/api/photos/${photo.id}/client-render?mode=${variant === 'client-display' ? 'preview' : 'download'}&disposition=attachment&v=${imageRevision}&wv=${encodeURIComponent(watermarkVersionSignature)}`
       : `/api/photos/${photo.id}/download?variant=${variant}`;
-    const check = await fetch(url, { method: "HEAD" });
-    if (!check.ok) {
-      toast({ variant: "error", title: tr("Download failed") });
+    const check = await checkClientRenderDownload(url,clientDownloadMode);
+    if (check !== 'ready') {
+      toast({ variant: "error", title: check==='pending'?tr("Large image is being prepared. Try again shortly."):check==='unsupported'?tr("This large JPEG cannot be watermarked within the server limit. Download HD instead."):tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
@@ -698,7 +701,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center preview-spinner">
               <div className="flex items-center gap-3 rounded-full bg-white/10 px-4 py-2 text-sm text-white">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                {highResRequested && !highResLoaded ? tr("Loading high resolution…") : tr("Loading image…")}
+                {highResRequested && !highResLoaded ? tr("Loading large image…") : tr("Loading image…")}
               </div>
             </div>
           )}
@@ -859,7 +862,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
             onClick={()=>onToggleAdminColorTag?.(photo.id,tag)}
             className={`size-5 rounded-full text-[11px] font-semibold text-black aria-pressed:ring-2 aria-pressed:ring-white ${colorLabelMap[tag].bg}`}>{i<4?i+6:""}</button>)}
           {!printPreviewEnabled && <button type="button" aria-pressed={fullSize} onClick={()=>{
-            if(!fullSize && !highResRequested){
+            if(hasLarge && !fullSize && !highResRequested){
               setHighResRequested(true);
               setHighResFailed(false);
               if(activeSrc!==highResSrc) setImageLoading(true);
@@ -869,9 +872,9 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               setImageLoading(false);
             }
             setZoom(!fullSize);
-          }} className="rounded-full border border-white/30 px-2 py-1.5">{fullSize ? tr("Fit to screen") : fullLabel}</button>}
+          }} className="rounded-full border border-white/30 px-2 py-1.5">{fullSize ? tr("Fit to screen") : hasLarge ? fullLabel : tr("Zoom in")}</button>}
         </div>}
-        {!review && !printPreviewEnabled && !highResLoaded && (
+        {!review && hasLarge && !printPreviewEnabled && !highResLoaded && (
           <button
             type="button"
             className="rounded-full border border-white/15 bg-white/5 px-3 py-1 text-xs text-white/85 transition hover:bg-white/10 disabled:opacity-50"
@@ -883,7 +886,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               setHighResFailed(false)
             }}
           >
-            {highResRequested && imageLoading ? tr("Loading high resolution…") : fullLabel}
+            {highResRequested && imageLoading ? tr("Loading large image…") : fullLabel}
           </button>
         )}
         {printPreviewEnabled && (
@@ -893,7 +896,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
       </div>
 
       {highResFailed && !printPreviewEnabled && (
-        <div className="absolute bottom-[calc(max(1.5rem,env(safe-area-inset-bottom))+2.5rem)] left-1/2 z-20 -translate-x-1/2 rounded-full border border-white/10 bg-black/60 px-3 py-1 text-xs text-white/85 backdrop-blur">{tr("Original image unavailable. Current image is the highest available quality.")}</div>
+        <div className="absolute bottom-[calc(max(1.5rem,env(safe-area-inset-bottom))+2.5rem)] left-1/2 z-20 -translate-x-1/2 rounded-full border border-white/10 bg-black/60 px-3 py-1 text-xs text-white/85 backdrop-blur">{clientDownloadMode?tr("Large image is preparing or unavailable. Try again shortly or download HD."):tr("Original image unavailable. Current image is the highest available quality.")}</div>
       )}
 
       {showInfo && (

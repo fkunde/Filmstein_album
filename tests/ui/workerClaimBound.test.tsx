@@ -11,7 +11,7 @@ it('limits even chunked metadata before claiming and accepts ordinary worker req
  expect((await POST(image)).status).toBe(400);expect(calls).not.toHaveBeenCalled()
  const good=new Request('http://local',{method:'POST',headers:{'x-snapflare-protocol':'r2-v2'},body:JSON.stringify({workerName:'fixture',engineVersion:'1'})})
  const result = await POST(good)
- expect(result.status).toBe(200);expect(calls).toHaveBeenCalledWith('fixture','1','identity',3)
+ expect(result.status).toBe(200);expect(calls).toHaveBeenCalledWith('fixture','1','identity',3,false)
  expect(await result.json()).toMatchObject({success:true,job:null,capabilities:{retouchBatchSizeMax:12,partialRetouchComplete:true}})
 })
 
@@ -27,7 +27,20 @@ it('negotiates bounded integer batch size; malformed values never reach the queu
  for(const size of [1,3,12]){
   const result=await POST(request(size))
   expect(result.status).toBe(200)
-  expect(calls).toHaveBeenLastCalledWith('fixture','1','identity',size)
+  expect(calls).toHaveBeenLastCalledWith('fixture','1','identity',size,false)
   expect(await result.json()).toMatchObject({capabilities:{retouchBatchSizeMax:12,partialRetouchComplete:true}})
  }
+})
+
+it('unknown capture batching capability is explicit, never inferred',async()=>{
+ calls.mockClear()
+ const request=(captureOrderingV1:unknown)=>new Request('http://local',{method:'POST',
+  headers:{'x-snapflare-protocol':'r2-v2'},
+  body:JSON.stringify({workerName:'fixture',engineVersion:'1',captureOrderingV1})})
+ for(const size of [false,null,0,'true',[]])expect((await POST(request(size))).status).toBe(400)
+ expect(calls).not.toHaveBeenCalled()
+ const result=await POST(request(true))
+ expect(result.status).toBe(200)
+ expect(calls).toHaveBeenLastCalledWith('fixture','1','identity',3,true)
+ expect(await result.json()).toMatchObject({capabilities:{captureOrderingV1:true}})
 })

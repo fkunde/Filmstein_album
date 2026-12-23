@@ -65,7 +65,7 @@ function getWatermarkVersionSignature(project) {
   const watermark = normalizeWatermarkConfig((project.visual_settings || {}).watermark || {}, project.project_assets?.watermark_logo || {})
   const asset = project.project_assets?.watermark_logo || {}
   return [
-    'v7',
+    'v8',
     watermark.enabled ? '1' : '0',
     asset.url || '',
     asset.version_token || '',
@@ -162,12 +162,14 @@ async function buildWatermarkedClientPreview({ sourceBuffer, logoBuffer, waterma
     logoAspectRatio: (logoMeta.width || 1) / Math.max(1, logoMeta.height || 1),
   })
 
-  const resizedLogo = await sharp(logoBuffer)
+  const { data, info } = await sharp(logoBuffer, { limitInputPixels: 8_000_000 })
     .resize({ width: layout.logoWidth, withoutEnlargement: true })
-    .png()
-    .toBuffer()
-
-  const logoWithOpacity = await sharp(resizedLogo).ensureAlpha(layout.opacity).png().toBuffer()
+    .toColourspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+  if (info.channels !== 4) throw new Error('Invalid RGBA watermark')
+  if (layout.opacity !== 1) {
+    for (let i = 3; i < data.length; i += 4) data[i] = Math.round(data[i] * layout.opacity)
+  }
+  const logoWithOpacity = await sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer()
   return normalizedSource
     .clone()
     .composite([

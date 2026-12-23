@@ -1,4 +1,5 @@
 "use client";
+import { checkClientRenderDownload } from '@/lib/clientRenderDownload'
 
 import PhotoDownloads from "./PhotoDownloads";
 import { Stars, type EditReview } from "./BridgeTools";
@@ -80,6 +81,7 @@ const PhotoCard = ({
   const openDownload = async (
     variantName:
       | "current"
+      | "large"
       | "retouched-original"
       | "original"
       | "client-display"
@@ -90,9 +92,9 @@ const PhotoCard = ({
           variantName === "client-display" ? "preview" : "download"
         }&disposition=attachment&v=${encodeURIComponent(photo.revision || String(photo.latestVersionNo ?? 1))}`
       : `/api/photos/${photo.id}/download?variant=${variantName}`;
-    const check = await fetch(url, { method: "HEAD" });
-    if (!check.ok) {
-      toast({ variant: "error", title: tr("Download failed") });
+    const check = await checkClientRenderDownload(url,clientDownloadMode);
+    if (check !== 'ready') {
+      toast({ variant: "error", title: check==='pending'?tr("Large image is being prepared. Try again shortly."):check==='unsupported'?tr("This large JPEG cannot be watermarked within the server limit. Download HD instead."):tr("Download failed") });
       setShowDownloadMenu(false);
       return;
     }
@@ -336,7 +338,7 @@ const PhotoCard = ({
         </div>
 
         {/* Bottom-right AI badges */}
-        {!clientDownloadMode && (photo.aiPending || photo.aiRetouch || aiCullBadge) ? (
+        {!clientDownloadMode && (photo.aiPending || photo.aiRetouch || aiCullBadge || (photo.basicScreen && (photo.basicScreen.exposure!=="none" || photo.basicScreen.detail==="very_low_detail"))) ? (
           <div className="pointer-events-none absolute right-2 bottom-2 z-20 flex flex-wrap justify-end gap-1">
             {photo.aiPending ? <span className="rounded-sm bg-gallery-night/80 px-1.5 py-0.5 text-[10px] text-white">{tr("AI processing")}</span> : photo.aiRetouch ? (
               <span className={cn("rounded-sm px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm",
@@ -344,6 +346,8 @@ const PhotoCard = ({
                 {tr(photo.aiRetouch.qcPassed === false ? "Review AI edit" : "AI Retouched")}
               </span>
             ) : null}
+            {photo.basicScreen && photo.basicScreen.exposure !== "none" && <span className="rounded-sm bg-amber-800/90 px-1.5 py-0.5 text-[10px] text-white">{tr(photo.basicScreen.exposure==="nearly_black"?"Review near-black":"Review near-white")}</span>}
+            {photo.basicScreen && photo.basicScreen.detail === "very_low_detail" && <span className="rounded-sm bg-amber-800/90 px-1.5 py-0.5 text-[10px] text-white">{tr("Review low detail")}</span>}
             {!photo.aiPending && aiCullBadge ? (
               <span
                 className={`rounded-sm px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${getAiCullBadgeClass(

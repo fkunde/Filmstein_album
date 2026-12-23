@@ -19,15 +19,17 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
-from threading import Condition
+from threading import BoundedSemaphore, Condition, Lock, local
 import hashlib
 import io
+import math
 from binascii import b2a_base64
 import getpass
 import json
 import os
 import platform
 import socket
+import shutil
 import signal
 import subprocess
 import re
@@ -43,6 +45,8 @@ from typing import Any
 from retouch_v3.version import ENGINE_VERSION
 from .pipeline import RetouchEngineAdapter, RetouchRequestOptions, decode_bytes_to_srgb
 from .r2_url_policy import require_signed_r2_url
+from .resource_budget import StagePlan, StageLimiter, plan_lease, MAX_SOURCE_PIXELS
+from .cull_analysis_cache import CullAnalysisCache, build_cache_identity, policy_token
 
 DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
 
@@ -104,13 +108,13 @@ def read_throughput_settings(path: Path | None, defaults: tuple[int, int]) -> tu
 
 
 def mac_free_bytes() -> int | None:
-    """Use free + speculative pages only; inactive may be expensive to reclaim."""
+    """Legacy fallback; avoid double counting speculative/free pages."""
     if sys.platform != "darwin":
         return None
     try:
         output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=1.0, check=True).stdout
         size = int(re.search(r"page size of (\d+) bytes", output).group(1))
-        pages = sum(int(re.search(rf"^Pages {name}:\s*(\d+)\.", output, re.M).group(1)) for name in ("free", "speculative"))
+        pages = int(re.search(r"^Pages free:\s*(\d+)\.", output,re.M).group(1))
         return size * pages
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return None
@@ -312,7 +316,8 @@ def _send_metadata(url: str, key: str, body: dict[str, Any], deadline: float | N
 
 
 def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[str, Any], jpeg: bytes, deadline: float | None = None) -> None:
-    from PIL import Image, ImageOps
+    from PIL import Image
+    from .display_jpeg import build_display_and_thumb
     lease_timeout(deadline, 40)
     files, bodies = {}, {}
     with Image.open(io.BytesIO(jpeg)) as image:
@@ -320,22 +325,9 @@ def _publish_jpegs(server: str, key: str, worker: str, lease: str, item: dict[st
             raise ValueError("Invalid rendered JPEG")
         files["original"] = {"width": image.width, "height": image.height}
         bodies["original"] = jpeg
-        display = item["edge"]
-        if display not in ("original", "1600", "4000", "6000"):
-            raise ValueError("Unknown display size")
-        # Engine outputs sRGB. Never copy full-resolution metadata to customer derivatives.
-        oriented = ImageOps.exif_transpose(image)
-        for branch, edge, quality in (("display", max(oriented.size) if display == "original" else int(display), 90),
-                                      ("thumb", 400, 76)):
-            derived = oriented.copy()
-            derived.thumbnail((edge, edge), Image.Resampling.LANCZOS)
-            derived.info.clear()
-            out = io.BytesIO()
-            derived.save(out, format="JPEG", quality=quality)
-            bodies[branch] = out.getvalue()
-            files[branch] = {"width": derived.width, "height": derived.height}
-            derived.close()
-        oriented.close()
+        for branch, (data, width, height) in build_display_and_thumb(jpeg, image, item["edge"]).items():
+            bodies[branch] = data
+            files[branch] = {"width": width, "height": height}
     for branch, data in bodies.items():
         files[branch].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     body = {"leaseId": lease, "photoId": item["photoId"], "workerName": worker,
@@ -444,6 +436,343 @@ def prefetch_headroom(response, requested, remaining):
     return headroom if headroom >= max(2, limit // 2) else 0
 
 
+# Combined cull/retouch leases retain a bounded, private spool of *immutable*
+# original JPEGs. TemporaryFile descriptors disappear even after a hard process
+# exit on macOS/POSIX. No file is written to application/cache or served to users.
+def cull_fingerprint_flags(items, more_frames):
+    """Time is a cheap exact prefilter; never skip enabled quality checks.
+
+    An isolated timestamp cannot pass the current <=2.5s adjacency test. For
+    unknown timestamps, grouping is forbidden. Preserve boundary candidates
+    and conservative fingerprints if the incoming capture order is not sorted.
+    """
+    timestamps = [it.get("timestamp") for it in items]
+    known = lambda t: type(t) in (int,float) and math.isfinite(t)
+    numeric = [t for t in timestamps if known(t)]
+    sorted_capture = numeric == sorted(numeric) and len(numeric)==len(timestamps)
+    flags = []
+    for i, t in enumerate(timestamps):
+        if not known(t):
+            flags.append(False)
+            continue
+        if not sorted_capture:
+            flags.append(True)
+            continue
+        adjacent = [timestamps[j] for j in (i-1,i+1) if 0<=j<len(timestamps)]
+        flags.append(any(known(n) and abs(t-n)<=2.5 for n in adjacent) or
+                     (i==len(timestamps)-1 and bool(more_frames)))
+    return flags
+
+
+COMBINED_SPOOL_MAX_BYTES = 512 * 1024**2
+COMBINED_SPOOL_FREE_RESERVE = 1024**3
+COMBINED_MAX_RETOUCH_SLOTS = 4
+
+
+class CombinedSourceSpool:
+    """Hold only a bounded set of originals until their bursts are finalized."""
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.files = {}
+        self.used = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _ty, _value, _tb):
+        with self.lock:
+            for file, _ in self.files.values():
+                file.close()
+            self.files.clear()
+            self.used = 0
+
+    def put(self, pid: str, raw: bytes) -> bool:
+        # Keep cull/camera metadata validation on the R2 download path. This
+        # stores only the successfully validated byte sequence, never a URL.
+        n = len(raw)
+        with self.lock:
+            if pid in self.files or n > COMBINED_SPOOL_MAX_BYTES - self.used:
+                return False
+            file = None
+            try:
+                if shutil.disk_usage(tempfile.gettempdir()).free < n + COMBINED_SPOOL_FREE_RESERVE:
+                    return False
+                file = tempfile.TemporaryFile(mode="w+b")
+                file.write(raw)
+                file.flush()
+                self.files[pid] = (file, n)
+                self.used += n
+                return True
+            except OSError:
+                if file is not None:
+                    file.close()
+                return False  # recover by the original, bounded R2 read
+
+    def take(self, pid: str) -> bytes | None:
+        with self.lock:
+            entry = self.files.pop(pid, None)
+        if entry is None:
+            return None
+        file, n = entry
+        try:
+            file.seek(0)
+            raw = file.read(n + 1)
+            return raw if len(raw) == n else None
+        except OSError:
+            return None
+        finally:
+            file.close()
+            with self.lock:
+                self.used -= n
+
+    def discard(self, pid: str) -> None:
+        with self.lock:
+            entry = self.files.pop(pid, None)
+            if entry is not None:
+                file, n = entry
+                file.close()
+                self.used -= n
+
+
+def process_combined_lease(items, cull_items, direct_retouch_items, job, download,
+                           retouch_one, adapter, get_landmarker, parallelism, deadline,
+                           landmarker_factory=None, resource_plan: StagePlan|None=None,
+                           analysis_cache:CullAnalysisCache|None=None,analysis_policy:str|None=None):
+    """Bounded independent frame analysis, deterministic capture-order grouping.
+
+    Only a finalized burst's selected winner enters the retouch pool. The
+    unfinished tail is still deferred to the next lease; the server's whole-
+    lease atomic publication contract remains unchanged.
+    """
+    from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
+    culler = BurstCullerSession(
+        max_gap_sec=2.5, max_burst_span_sec=5.5, max_burst_size=7,
+        burst_sim_threshold=0.85, drop_single_blink=True,
+    )
+    item_map = {str(it["photoId"]): it for it in cull_items}
+    flags=cull_fingerprint_flags(cull_items,job.get("moreFrames"))
+    # Independent IMAGE-mode landmarker instances, never shared across
+    # inference threads. Reserve one retouch slot when adding a second cull
+    # lane so combined tasks do not grow the expensive full-resolution pool.
+    cull_slots = (resource_plan.cull_slots if resource_plan else
+        (2 if landmarker_factory is not None and parallelism >= 3 else 1))
+    edit_slots = resource_plan.edit_slots if resource_plan else max(1, parallelism - cull_slots)
+    stage_budget = BoundedSemaphore(parallelism)
+    limiter = StageLimiter(resource_plan,on_throttle=lambda n,reason:print(
+        f"  资源压力降级: 本租约并发 {n} · {reason}",flush=True)) if resource_plan else None
+
+    def admit(kind,index=None):
+        return limiter.enter(kind,index) if limiter is not None else stage_budget
+    gate = OrderedSync() if edit_slots > 1 else None
+    deferred_ids, failed_ids, decisions, retouched = [], [], [], []
+    futures, results = {}, {}
+    selected_n = culled_n = burst_n = next_winner = 0
+    session_local = local()
+    models = []
+    metrics_lock = Lock()
+    metrics = {"cull_get_s": 0.0, "cull_analysis_s": 0.0, "cull_frames": 0,
+               "spool_hits": 0, "winner_get_s": 0.0, "winner_engine_s": 0.0,
+               "winner_publish_s": 0.0, "cull_wait_s": 0.0, "edit_wait_s": 0.0,
+               "analysis_cache_hits": 0, "analysis_cache_misses": 0}
+    started = time.monotonic()
+
+    def record(name, amount):
+        with metrics_lock:
+            metrics[name] += amount
+
+    # Legacy/test call sites can supply a single shared instance only: use one
+    # serial frame lane in that case. No concurrent accesses to that instance.
+    def model():
+        if cull_slots == 1:
+            return get_landmarker()
+        instance = getattr(session_local, "landmarker", None)
+        if instance is None:
+            instance = landmarker_factory()
+            session_local.landmarker = instance
+            with metrics_lock:
+                models.append(instance)
+        return instance
+
+    print(f"  连拍流水线: 独立筛选 {cull_slots} · 有序分组 · 已确认照片精修并发 {edit_slots}", flush=True)
+
+    def can_start():
+        try:
+            lease_timeout(deadline, 90)
+            return True
+        except LeaseDeadlineError:
+            return False
+
+    try:
+        with CombinedSourceSpool() as spool, \
+             ThreadPoolExecutor(max_workers=cull_slots, thread_name_prefix="snapflare-cull-analyze") as reads, \
+             ThreadPoolExecutor(max_workers=edit_slots, thread_name_prefix="snapflare-combined-edit") as edits:
+            analyses = {}
+
+            def analyze_one(index,it):
+                pid = str(it["photoId"])
+                ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
+                if analysis_cache is not None:
+                    cached=analysis_cache.get(it.get("sourceSha256"),analysis_policy,flags[index],pid,ts_val)
+                    if cached is not None:
+                        record("analysis_cache_hits",1)
+                        # No image transfer or model call; a selected winner
+                        # still fetches its original on demand for retouch.
+                        return cached
+                    record("analysis_cache_misses",1)
+                # At the one-slot safety floor, a full-res edit and frame
+                # inference cannot overlap. Above it, the two bounded pools
+                # consume disjoint shares of the same effective slot budget.
+                t = time.monotonic()
+                with admit("cull"):
+                    record("cull_wait_s", time.monotonic() - t)
+                    t = time.monotonic()
+                    raw = download(it)
+                    record("cull_get_s", time.monotonic() - t)
+                    t = time.monotonic()
+                    spool.put(pid, raw)
+                    rgb_u8, _ = decode_bytes_to_srgb(raw, max_edge=1600)
+                    del raw
+                    fp={} if flags[index] else {"compute_burst_fingerprint":False}
+                    rep = analyze_frame_quality(rgb_u8, landmarker=model(), photo_id=pid,
+                                                timestamp=ts_val, yunet_path=adapter.yunet_path,**fp)
+                    record("cull_analysis_s",time.monotonic()-t)
+                    record("cull_frames",1)
+                    if analysis_cache is not None:
+                        analysis_cache.put(it.get("sourceSha256"),analysis_policy,flags[index],rep)
+                    return rep
+
+            def save_results(block: bool = False):
+                if not futures:
+                    return
+                done, _ = wait(futures, timeout=None if block else 0, return_when=FIRST_COMPLETED)
+                for future in done:
+                    results[futures.pop(future)] = future.result()
+
+            def submit_winner(it):
+                nonlocal next_winner
+                pid = str(it["photoId"])
+                if not can_start():
+                    failed_ids.append(pid)
+                    spool.discard(pid)
+                    return
+                t = time.monotonic()
+                while len(futures) >= edit_slots:
+                    save_results(True)
+                record("edit_wait_s", time.monotonic() - t)
+                if not can_start():
+                    failed_ids.append(pid)
+                    spool.discard(pid)
+                    return
+                index = next_winner
+                next_winner += 1
+
+                def source():
+                    raw = spool.take(pid)
+                    if raw is not None:
+                        record("spool_hits", 1)
+                        return raw
+                    return download(it)
+
+                def run_edit():
+                    t = time.monotonic()
+                    with admit("edit",index):
+                        record("edit_wait_s", time.monotonic() - t)
+                        return retouch_one((index, it), gate, source, len(items), record)
+                futures[edits.submit(run_edit)] = index
+
+            def finalize(burst):
+                nonlocal selected_n, culled_n, burst_n
+                burst_n += 1
+                for dec in burst["decisions"]:
+                    pid = str(dec["photo_id"])
+                    decisions.append(dec)
+                    if str(dec.get("status") or "") in ("SELECTED_BEST", "SELECTED_BEST_FALLBACK"):
+                        selected_n += 1
+                        if pid in item_map:
+                            submit_winner(item_map[pid])
+                    else:
+                        culled_n += 1
+                        spool.discard(pid)
+
+            # GET/decode/face inference order is immaterial. Feed *only* the
+            # compact FrameQualityReport to the burst state machine, strictly
+            # in capture order, bounded to cull_slots outstanding results.
+            cursor = 0
+
+            def fill_analyses():
+                nonlocal cursor
+                while cursor < len(cull_items) and len(analyses) < cull_slots and can_start():
+                    analyses[cursor] = reads.submit(analyze_one,cursor,cull_items[cursor])
+                    cursor += 1
+
+            fill_analyses()
+            for i, it in enumerate(cull_items):
+                pid = str(it["photoId"])
+                future = analyses.pop(i, None)
+                try:
+                    if future is None:
+                        raise LeaseDeadlineError("Lease budget exhausted")
+                    waited = time.monotonic()
+                    rep = future.result()
+                    record("cull_wait_s", time.monotonic() - waited)
+                    # Finish already-started analysis but do not initiate new
+                    # work after the lease budget is exhausted.
+                    if not can_start():
+                        raise LeaseDeadlineError("Lease budget exhausted")
+                except Exception as exc:
+                    print(f"  筛选失败 {pid}: {type(exc).__name__}", flush=True)
+                    failed_ids.append(pid)
+                    spool.discard(pid)
+                else:
+                    fill_analyses()
+                    for burst in culler.ingest(rep):
+                        finalize(burst)
+                finally:
+                    fill_analyses()
+                    save_results()
+
+            tail = culler.flush()
+            if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (burst_n or failed_ids) and all(
+                    item_map[str(d["photo_id"])].get("timestamp") is not None for d in tail[-1]["decisions"]):
+                deferred_ids = [str(d["photo_id"]) for d in tail.pop()["decisions"]]
+                for pid in deferred_ids:
+                    spool.discard(pid)
+            for burst in tail:
+                finalize(burst)
+            print(f"  连拍筛选完成: {burst_n} 组 | 保留 {selected_n} 张 | 隐藏 {culled_n} 张", flush=True)
+
+            # Preserve the old SceneSync ordering: all selected cull frames
+            # first, then already-screened retouch-only frames in claim order.
+            for it in direct_retouch_items:
+                submit_winner(it)
+            while futures:
+                save_results(True)
+            for future in analyses.values():
+                future.cancel()
+            for index in sorted(results):
+                pid, outcome = results[index]
+                if outcome is None:
+                    failed_ids.append(pid)
+                else:
+                    retouched.append(outcome)
+    finally:
+        # Executors have joined. Each independently owned model is now idle.
+        for instance in models:
+            try:
+                instance.close()
+            except Exception:
+                pass
+
+    # Aggregate timings only, no source URLs, identifiers or photo content.
+    summary = " ".join(f"{k}={v:.2f}" for k, v in metrics.items())
+    print(f"  连拍流水线统计 wall_s={time.monotonic()-started:.2f} {summary}", flush=True)
+    return {
+        "leaseId": str(job["leaseId"]), "cullDecisions": decisions,
+        "retouchedPhotos": retouched, "failedPhotoIds": sorted(set(failed_ids)),
+        "deferredPhotoIds": deferred_ids,
+    }
+
+
 def process_claimed_job(
     job: dict[str, Any],
     server_url: str,
@@ -454,6 +783,9 @@ def process_claimed_job(
     retouch_concurrency: int = 1,
     reporter: PartialResultReporter | None = None,
     prefetch=None,
+    landmarker_factory=None,
+    resource_plan: StagePlan|None=None,
+    analysis_cache:CullAnalysisCache|None=None,
 ) -> dict[str, Any]:
     """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
     lease_id = str(job["leaseId"])
@@ -463,6 +795,7 @@ def process_claimed_job(
     do_cull = bool(job.get("cull"))
     do_retouch = bool(job.get("retouch"))
     deadline = lease_deadline(job)
+    analysis_policy=policy_token(job) if analysis_cache is not None else None
 
     print(
         f"[{_ts()}] 领到批次 {lease_id[:8]} | 项目 {str(job.get('projectId', ''))[:8]} | "
@@ -491,12 +824,88 @@ def process_claimed_job(
 
         if item.get("sourceSha256") and hashlib.sha256(received).hexdigest() != item["sourceSha256"]:
             raise ValueError("Source checksum mismatch")
+        if resource_plan is not None:
+            from PIL import Image
+            with Image.open(io.BytesIO(received)) as header:
+                pixels=header.width*header.height
+                if pixels<=0 or pixels>MAX_SOURCE_PIXELS or (job.get("retouch") and pixels>resource_plan.max_pixels):
+                    raise ValueError("Source dimensions exceed safe lease budget")
         return received
+
+    def retouch_one(entry: tuple[int, dict[str, Any]], gate=None, source=None, total=None, record=None) -> tuple[str, dict[str, Any] | None]:
+        index, it = entry
+        pid = str(it["photoId"])
+        fname = str(it.get("fileName") or pid)
+        raw = res = None
+        try:
+            # The advertised deadline is authoritative. Leave time to send
+            # all per-item completion metadata instead of starting stale work.
+            lease_timeout(deadline, 90)
+            opts = RetouchRequestOptions(
+                max_edge=0,
+                jpeg_quality=95,
+                preset=str(cfg.get("preset") or "clean_tech_cool"),
+                intensity=float(cfg.get("intensity", 1.0)),
+                skin_smooth_strength=float(cfg.get("skin_smooth_strength", 0.54)),
+                enable_crop_2a=bool(cfg.get("enable_crop_2a", True)),
+                enable_screen_moire=bool(cfg.get("enable_screen_moire", True)),
+                session_id=session_id,
+                timestamp=float(it["timestamp"]) if it.get("timestamp") is not None else None,
+            )
+            stage_started = time.monotonic()
+            raw = source() if source is not None else download(it)
+            if record: record("winner_get_s", time.monotonic()-stage_started)
+            stage_started = time.monotonic()
+            # Independent original decode/analyze/render/upload; shared
+            # scene color cache sync remains in exact claim order.
+            if gate is None:
+                res = adapter.process_bytes(raw, opts)
+            else:
+                res = adapter.process_bytes(raw, opts, sync_turn=gate.turn(index))
+            raw = None
+            if record: record("winner_engine_s", time.monotonic()-stage_started)
+            lease_timeout(deadline, 90)
+            route = (res.params.get("scene_route") or {}).get("route", "default")
+            print(
+                f"  [修图 {index + 1}/{total if total is not None else len(retouch_targets)}] {fname} -> route={route}, "
+                f"{res.timing_ms['total']:.0f} ms, {len(res.jpeg_bytes) / 1024:.0f} KB, "
+                f"QC={'OK' if res.qc.get('passed') else 'WARN'}",
+                flush=True,
+            )
+            stage_started = time.monotonic()
+            _publish_jpegs(server_url, worker_key, worker_name, lease_id, it, res.jpeg_bytes,
+                           **({"deadline": deadline} if deadline is not None else {}))
+            if record: record("winner_publish_s", time.monotonic()-stage_started)
+            crop = res.params.get("crop") or {}
+            return pid, {
+                "photoId": pid, "qc_passed": bool(res.qc.get("passed")),
+                "timing_ms": float(res.timing_ms["total"]), "route": str(route)[:128],
+                "is_group_photo": bool((res.params.get("scene_route") or {}).get("is_group_photo")),
+                "crop_applied": bool(crop.get("applied")), "crop_deg": float(crop.get("rotate_deg") or 0),
+                "moire_applied": bool((res.screen_moire_meta or {}).get("applied")),
+            }
+        except Exception as exc:
+            print(f"  [修图失败] {fname}: {type(exc).__name__}", flush=True)
+            return pid, None
+        finally:
+            if gate is not None:
+                gate.finish(index)
+            raw = res = None
+
+    if cull_items and do_retouch:
+        # No partial commit for mixed/cull leases: pipeline only confirmed
+        # winners locally and keep the existing atomic server contract.
+        slots = (resource_plan.total_slots if resource_plan else
+                 min(COMBINED_MAX_RETOUCH_SLOTS, effective_retouch_concurrency(retouch_concurrency)))
+        return process_combined_lease(items, cull_items, direct_retouch_items, job, download,
+                                      retouch_one, adapter, get_landmarker, slots, deadline,landmarker_factory,
+                                      resource_plan,analysis_cache,analysis_policy)
 
     if cull_items:
         from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
 
-        lm = get_landmarker()
+        lm = None
+        cache_hits=cache_misses=0
         culler = BurstCullerSession(
             max_gap_sec=2.5,
             max_burst_span_sec=5.5,
@@ -506,22 +915,27 @@ def process_claimed_job(
         )
         bursts: list[dict[str, Any]] = []
         item_map = {str(it["photoId"]): it for it in cull_items}
-        for it in cull_items:
+        flags=cull_fingerprint_flags(cull_items,job.get("moreFrames"))
+        for index,it in enumerate(cull_items):
             pid = str(it["photoId"])
             try:
-                raw = download(it)
-                rgb_u8, _ = decode_bytes_to_srgb(raw, max_edge=1600)
-                del raw
-                ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
-                rep = analyze_frame_quality(
-                    rgb_u8,
-                    landmarker=lm,
-                    photo_id=pid,
-                    timestamp=ts_val,
-                    yunet_path=adapter.yunet_path,
-                )
+                ts_val=float(it["timestamp"]) if it.get("timestamp") is not None else None
+                rep=analysis_cache.get(it.get("sourceSha256"),analysis_policy,flags[index],pid,ts_val) if analysis_cache else None
+                if rep is not None:
+                    cache_hits+=1
+                else:
+                    if analysis_cache is not None:cache_misses+=1
+                    raw=download(it)
+                    rgb_u8,_=decode_bytes_to_srgb(raw,max_edge=1600)
+                    del raw
+                    if lm is None:lm=get_landmarker()
+                    rep=analyze_frame_quality(rgb_u8,landmarker=lm,photo_id=pid,timestamp=ts_val,
+                        yunet_path=adapter.yunet_path,
+                        **({} if flags[index] else {"compute_burst_fingerprint":False}))
+                    if analysis_cache is not None:
+                        analysis_cache.put(it.get("sourceSha256"),analysis_policy,flags[index],rep)
+                    del rgb_u8
                 bursts.extend(culler.ingest(rep))
-                del rgb_u8
             except Exception as exc:
                 print(f"  筛选失败 {pid}: {type(exc).__name__}", flush=True)
                 failed_ids.append(pid)
@@ -532,7 +946,8 @@ def process_claimed_job(
         # No tentative winner is published, nor is the tail counted as failed.
         # A full seven-frame burst cannot accept another frame.
         tail = culler.flush()
-        if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (bursts or failed_ids):
+        if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (bursts or failed_ids) and all(
+                item_map[str(d["photo_id"])].get("timestamp") is not None for d in tail[-1]["decisions"]):
             deferred_ids = [str(d["photo_id"]) for d in tail.pop()["decisions"]]
         bursts.extend(tail)
         cull_decisions = [d for b in bursts for d in b["decisions"]]
@@ -548,7 +963,8 @@ def process_claimed_job(
             else:
                 culled_n += 1
         print(
-            f"  连拍筛选完成: {len(bursts)} 组 | 保留 {selected_n} 张 | 隐藏 {culled_n} 张",
+            f"  连拍筛选完成: {len(bursts)} 组 | 保留 {selected_n} 张 | 隐藏 {culled_n} 张"
+            + (f" | 缓存命中 {cache_hits} · 未命中 {cache_misses}" if analysis_cache is not None else ""),
             flush=True,
         )
 
@@ -558,63 +974,16 @@ def process_claimed_job(
     if do_retouch and retouch_targets:
         # Never change ordering or memory bounds for cull/burst and mixed jobs.
         parallelism = 1 if do_cull or cull_items else min(
-            effective_retouch_concurrency(retouch_concurrency), len(retouch_targets))
+            resource_plan.edit_slots if resource_plan else effective_retouch_concurrency(retouch_concurrency),
+            len(retouch_targets))
         gate = OrderedSync() if parallelism > 1 else None
-        print(f"  本批精修并发 {parallelism} · {len(retouch_targets)} 张", flush=True)
+        limiter=StageLimiter(resource_plan,on_throttle=lambda n,reason:print(
+            f"  资源压力降级: 本租约并发 {n} · {reason}",flush=True)) if resource_plan else None
 
-        def retouch_one(entry: tuple[int, dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
-            index, it = entry
-            pid = str(it["photoId"])
-            fname = str(it.get("fileName") or pid)
-            raw = res = None
-            try:
-                # The advertised deadline is authoritative. Leave time to send
-                # all per-item completion metadata instead of starting stale work.
-                lease_timeout(deadline, 90)
-                opts = RetouchRequestOptions(
-                    max_edge=0,
-                    jpeg_quality=95,
-                    preset=str(cfg.get("preset") or "clean_tech_cool"),
-                    intensity=float(cfg.get("intensity", 1.0)),
-                    skin_smooth_strength=float(cfg.get("skin_smooth_strength", 0.54)),
-                    enable_crop_2a=bool(cfg.get("enable_crop_2a", True)),
-                    enable_screen_moire=bool(cfg.get("enable_screen_moire", True)),
-                    session_id=session_id,
-                    timestamp=float(it["timestamp"]) if it.get("timestamp") is not None else None,
-                )
-                raw = download(it)
-                # Independent original decode/analyze/render/upload; shared
-                # scene color cache sync remains in exact claim order.
-                if gate is None:
-                    res = adapter.process_bytes(raw, opts)
-                else:
-                    res = adapter.process_bytes(raw, opts, sync_turn=gate.turn(index))
-                raw = None
-                lease_timeout(deadline, 90)
-                route = (res.params.get("scene_route") or {}).get("route", "default")
-                print(
-                    f"  [修图 {index + 1}/{len(retouch_targets)}] {fname} -> route={route}, "
-                    f"{res.timing_ms['total']:.0f} ms, {len(res.jpeg_bytes) / 1024:.0f} KB, "
-                    f"QC={'OK' if res.qc.get('passed') else 'WARN'}",
-                    flush=True,
-                )
-                _publish_jpegs(server_url, worker_key, worker_name, lease_id, it, res.jpeg_bytes,
-                               **({"deadline": deadline} if deadline is not None else {}))
-                crop = res.params.get("crop") or {}
-                return pid, {
-                    "photoId": pid, "qc_passed": bool(res.qc.get("passed")),
-                    "timing_ms": float(res.timing_ms["total"]), "route": str(route)[:128],
-                    "is_group_photo": bool((res.params.get("scene_route") or {}).get("is_group_photo")),
-                    "crop_applied": bool(crop.get("applied")), "crop_deg": float(crop.get("rotate_deg") or 0),
-                    "moire_applied": bool((res.screen_moire_meta or {}).get("applied")),
-                }
-            except Exception as exc:
-                print(f"  [修图失败] {fname}: {type(exc).__name__}", flush=True)
-                return pid, None
-            finally:
-                if gate is not None:
-                    gate.finish(index)
-                raw = res = None
+        def run_retouch(entry):
+            if limiter is None:return retouch_one(entry,gate)
+            with limiter.enter("edit",entry[0]):return retouch_one(entry,gate)
+        print(f"  本批精修并发 {parallelism} · {len(retouch_targets)} 张", flush=True)
 
         def collect(results: Any) -> None:
             for pid, result in results:
@@ -640,7 +1009,7 @@ def process_claimed_job(
                             break
                     else:
                         while len(in_flight) < parallelism and next_index < len(retouch_targets):
-                            future = pool.submit(retouch_one, (next_index, retouch_targets[next_index]))
+                            future = pool.submit(run_retouch,(next_index,retouch_targets[next_index]))
                             in_flight[future] = next_index
                             next_index += 1
                     if not in_flight:
@@ -657,11 +1026,11 @@ def process_claimed_job(
             reporter.flush_if_due(force=True)
             collect(outcomes[index] for index in sorted(outcomes))
         elif parallelism == 1:
-            collect(map(retouch_one, enumerate(retouch_targets)))
+            collect(map(run_retouch, enumerate(retouch_targets)))
         else:
             # Legacy backend requires complete outcomes for every lease item.
             with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="snapflare-retouch") as pool:
-                collect(pool.map(retouch_one, enumerate(retouch_targets)))
+                collect(pool.map(run_retouch, enumerate(retouch_targets)))
 
     return {
         "leaseId": lease_id,
@@ -749,8 +1118,7 @@ def main() -> None:
     print(f" 本机标识:   {args.name}", flush=True)
     throughput_defaults = (args.retouch_batch_size, args.retouch_concurrency)
     requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
-    concurrency = effective_retouch_concurrency(requested_parallel)
-    print(f" 每批请求: {requested_batch} 张 · 本机精修并发上限: {concurrency} · 筛选始终串行", flush=True)
+    print(f" 每批请求: {requested_batch} 张 · 用户并发上限: {requested_parallel} · 按拍摄尺寸和内存压力分配筛选/精修",flush=True)
     print(" 模式:       仅出站 HTTPS（无需公网 IP / 无需内网穿透）", flush=True)
     print("============================================================", flush=True)
 
@@ -760,14 +1128,18 @@ def main() -> None:
     )
 
     lm_holder: dict[str, Any] = {"instance": None}
+    analysis_cache:CullAnalysisCache|None=None
+    cache_disabled=False
+
+    def new_landmarker() -> Any:
+        if not args.landmarker.exists():
+            raise FileNotFoundError(f"FaceLandmarker model not found: {args.landmarker}")
+        from realtime_pipeline.quality_cull import create_face_landmarker
+        return create_face_landmarker(args.landmarker, num_faces=16)
 
     def get_landmarker() -> Any:
         if lm_holder["instance"] is None:
-            if not args.landmarker.exists():
-                raise FileNotFoundError(f"FaceLandmarker model not found: {args.landmarker}")
-            from realtime_pipeline.quality_cull import create_face_landmarker
-
-            lm_holder["instance"] = create_face_landmarker(args.landmarker, num_faces=16)
+            lm_holder["instance"] = new_landmarker()
         return lm_holder["instance"]
 
     claim_url = f"{server_url}/api/retouch-worker/claim"
@@ -785,6 +1157,8 @@ def main() -> None:
 
     def claim(size):
         body = {"workerName": args.name, "engineVersion": ENGINE_VERSION}
+        if not capability_rejected and (capability_response.get("capabilities") or {}).get("captureOrderingV1") is True:
+            body["captureOrderingV1"] = True
         if size != LEGACY_RETOUCH_BATCH:
             body["retouchBatchSize"] = size
         return _http_json(claim_url, worker_key, body, timeout=30.0)
@@ -800,15 +1174,6 @@ def main() -> None:
         while not stop_requested or prefetched_future is not None:
             requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
             claim_size = LEGACY_RETOUCH_BATCH if capability_rejected else negotiated_retouch_batch(capability_response, requested_batch)
-            concurrency = effective_retouch_concurrency(requested_parallel)
-            if concurrency != last_concurrency:
-                # This is a safe batch boundary: no previous thread pool lives.
-                import cv2
-                if original_cv_threads is None:
-                    original_cv_threads = cv2.getNumThreads()
-                cv2.setNumThreads(max(1, (os.cpu_count() or 1) // concurrency) if concurrency > 1 else original_cv_threads)
-                last_concurrency = concurrency
-                print(f"  下一批本机精修并发上限 {concurrency}", flush=True)
             if claim_size != last_claim_size:
                 last_claim_size = claim_size
                 print(f"  服务端精修每批请求调整为 {claim_size} 张", flush=True)
@@ -822,7 +1187,8 @@ def main() -> None:
                     code, res = claim(actual_size)
                 # New release advertised capability may disappear after server
                 # rollback. Revert to legacy only after explicit validation rejection.
-                if actual_size != LEGACY_RETOUCH_BATCH and code in (400, 422):
+                if (actual_size != LEGACY_RETOUCH_BATCH or
+                    (not capability_rejected and (capability_response.get("capabilities") or {}).get("captureOrderingV1") is True)) and code in (400, 422):
                     capability_response = {}
                     capability_rejected = True
                     continue
@@ -868,6 +1234,34 @@ def main() -> None:
                 time.sleep(max(1.0, min(15.0, poll_ms / 1000.0)))
                 continue
 
+            actual_items=list(job.get("items") or [])
+            if job.get("cull") and not cache_disabled:
+                try:
+                    if analysis_cache is None:
+                        analysis_cache=CullAnalysisCache(build_cache_identity(args.yunet,args.landmarker))
+                        print("  本机筛选缓存已启用: 最多256条、1MiB计费容量、30分钟、不上传",flush=True)
+                    elif not analysis_cache.identity.still_current():
+                        analysis_cache.clear();analysis_cache=None;cache_disabled=True
+                        print("  模型文件有变化，本次进程禁用筛选缓存；重启后重新验证",flush=True)
+                except (OSError,ValueError,TypeError,AttributeError,ImportError):
+                    cache_disabled=True;analysis_cache=None
+                    print("  筛选缓存版本无法验证，继续正常分析",flush=True)
+            resource_plan=plan_lease(requested_parallel,actual_items,bool(job.get("cull")),
+                                     bool(job.get("retouch")),True)
+            concurrency=resource_plan.total_slots
+            if concurrency != last_concurrency:
+                # Safe boundary: neither the prior cull nor edit executor lives.
+                import cv2
+                if original_cv_threads is None:
+                    original_cv_threads=cv2.getNumThreads()
+                cv2.setNumThreads(max(1,(os.cpu_count() or 1)//concurrency) if concurrency>1 else original_cv_threads)
+                last_concurrency=concurrency
+            mem=resource_plan.snapshot
+            print(f"  本租约资源预算: 用户上限 {resource_plan.user_limit} · "
+                  f"筛选 {resource_plan.cull_slots} · 精修 {resource_plan.edit_slots} · "
+                  f"同时最多 {concurrency} · 源像素上限 {resource_plan.max_pixels/1e6:.1f} MP · "
+                  f"估计工作预算 {resource_plan.stage_budget/1024**3:.1f} GiB · "
+                  f"压力 {mem.pressure if mem.pressure is not None else 'unknown'} · {resource_plan.reason}",flush=True)
             t_batch = time.perf_counter()
             reporter = (PartialResultReporter(job, server_url, worker_key, args.name.strip())
                         if supports_partial_retouch(res) and pure_retouch_job(job) else None)
@@ -892,7 +1286,8 @@ def main() -> None:
                 worker_key=worker_key,
                 adapter=adapter,
                 get_landmarker=get_landmarker, worker_name=args.name.strip(),
-                retouch_concurrency=concurrency, reporter=reporter, prefetch=prefetch_next,
+                retouch_concurrency=requested_parallel, reporter=reporter,prefetch=prefetch_next,
+                landmarker_factory=new_landmarker,resource_plan=resource_plan,analysis_cache=analysis_cache,
             )
             if reporter is not None:
                 if reporter.failed:
@@ -905,9 +1300,11 @@ def main() -> None:
 
             try:
                 deadline = lease_deadline(job)
+                commit_started = time.perf_counter()
                 c_code, c_res = _send_metadata(complete_url, worker_key, completion,
                                                 **({"deadline": deadline} if deadline is not None else {}))
                 dt_s = time.perf_counter() - t_batch
+                print(f"  完整租约提交 commit_s={time.perf_counter()-commit_started:.2f}", flush=True)
                 if c_code == 200 and c_res.get("success"):
                     print(
                         f"[{_ts()}] ✅ 批次完成 ({dt_s:.1f}s) | 入库精修 {c_res.get('persistedRetouched', 0)} 张 | "

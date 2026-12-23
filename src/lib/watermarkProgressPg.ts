@@ -60,3 +60,66 @@ export async function readReadyWatermarkPreviews(entries: readonly {projectId:st
   }
   return result
 }
+
+/** Server-only, read-only management batch lookup. Caller MUST first verify
+ * each photo's project access; this intentionally does not require public
+ * publication and is never used in a client-safe request. */
+export async function readReadyManagementWatermarkPreviews(entries:readonly {projectId:string;photoId:string;signature:string;sourceFileId:string}[]){
+  const result=new Map<string,string>()
+  for(let i=0;i<entries.length;i+=50){
+    const rows=entries.slice(i,i+50)
+    if(rows.some(x=>x.signature.length>4096))throw Error('Invalid watermark signature')
+    const query=await database().query(
+      'select x.photo_id, snapflare_watermark.admin_current_preview(x.project_id::uuid,x.photo_id,x.signature,x.source_file_id::uuid) as key from jsonb_to_recordset($1::jsonb) as x(project_id text,photo_id text,signature text,source_file_id text)',
+      [JSON.stringify(rows.map(x=>({project_id:x.projectId,photo_id:x.photoId,signature:x.signature,source_file_id:x.sourceFileId})))])
+    for(const row of query.rows)if(typeof row.key==='string')result.set(row.photo_id,row.key)
+  }
+  return result
+}
+
+export type LargeWatermarkRequest={projectId:string;photoId:string;signature:string;requirePublished:boolean}
+export type LargeWatermarkDescriptor={key:string;bytes:number;sourceFileId:string;jobId:string}
+export async function readReadyLargeWatermarkDescriptors(entries:readonly LargeWatermarkRequest[]) {
+ const result=new Map<string,LargeWatermarkDescriptor>()
+ if(process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED!=='true')return result
+ for(let i=0;i<entries.length;i+=50){
+  const rows=entries.slice(i,i+50)
+  if(rows.some(x=>x.signature.length>4096||typeof x.requirePublished!=='boolean'))throw Error('Invalid large watermark query')
+  const q=await database().query('select x.photo_id,snapflare_watermark.current_large(x.project_id::uuid,x.photo_id,x.signature,x.require_published) as item from jsonb_to_recordset($1::jsonb) as x(project_id text,photo_id text,signature text,require_published boolean)',[JSON.stringify(rows.map(x=>({project_id:x.projectId,photo_id:x.photoId,signature:x.signature,require_published:x.requirePublished})))])
+  for(const row of q.rows){
+   const d=row.item as LargeWatermarkDescriptor|null
+   if(d&&typeof d.key==='string'&&Number.isSafeInteger(d.bytes)&&d.bytes>0&&d.bytes<=64*1024*1024)result.set(row.photo_id,d)
+  }
+ }
+ return result
+}
+export async function readReadyLargeWatermarks(entries:readonly LargeWatermarkRequest[]){
+ return new Map([...await readReadyLargeWatermarkDescriptors(entries)].map(([id,d])=>[id,d.key]))
+}
+export async function enqueueLargeWatermark(entry:LargeWatermarkRequest):Promise<'pending'|'ready'|'busy'|'unavailable'|'failed'|'unsupported'>{
+ if(process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED!=='true'||entry.signature.length>4096||typeof entry.requirePublished!=='boolean')return 'unavailable'
+ const q=await database().query('select snapflare_watermark.enqueue_large($1::uuid,$2,$3,$4) as status',[entry.projectId,entry.photoId,entry.signature,entry.requirePublished])
+ const s=q.rows[0]?.status
+ return ['pending','ready','busy','unavailable','failed','unsupported'].includes(s)?s:'unavailable'
+}
+const largeWaits=new Map<string,Promise<{key?:string;state:string}>>()
+export async function requestCurrentLargeWatermark(entry:LargeWatermarkRequest){
+ const id=JSON.stringify(entry),existing=largeWaits.get(id)
+ if(existing)return existing
+ if(largeWaits.size>=8)return {state:'busy'}
+ const task=(async()=>{
+  const ready=async()=>(await readReadyLargeWatermarks([entry])).get(entry.photoId)
+  let key=await ready()
+  if(key)return {state:'ready',key}
+  const state=await enqueueLargeWatermark(entry)
+  if(state!=='ready'&&state!=='pending')return {state}
+  for(const ms of [300,600,1200,2400,3600]){
+   await new Promise(resolve=>setTimeout(resolve,ms))
+   key=await ready()
+   if(key)return {key,state:'ready'}
+  }
+  return {state:'pending'}
+ })()
+ largeWaits.set(id,task)
+ try{return await task}finally{largeWaits.delete(id)}
+}

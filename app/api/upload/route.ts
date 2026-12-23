@@ -1,5 +1,7 @@
+import { extractProjectAiRetouchConfig } from '@/lib/aiRetouchConfig'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
+import {maybeInspectThumbnailQuality} from '@/lib/thumbnailQualityPrecheck'
 import { encodeDisplayJpeg } from '@/lib/displayJpeg'
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
@@ -381,13 +383,9 @@ export async function POST(req: Request) {
     const projectId = formData.get('projectId') as string | null;
     const folderId = formData.get('folderId') as string | null;
     const photoId = formData.get('photoId') as string | null;
-    const displayPresetRaw = formData.get('displayPreset');
     const uploadCategory = formData.get('uploadCategory') as string | null;
     const overwriteOriginal = uploadCategory === 'overwrite-original';
-    const displayPreset =
-      displayPresetRaw === 'original' || displayPresetRaw === '6000' || displayPresetRaw === '4000' || displayPresetRaw === '1600'
-        ? displayPresetRaw
-        : '4000';
+    const displayPreset = '4000';
 
     if (!file) {
       return new Response(JSON.stringify({ success: false, error: 'Missing file' }), { status: 400 });
@@ -672,12 +670,16 @@ export async function POST(req: Request) {
     createdFileIds.original = originalFileRow.id;
 
     let displayUrl = '';
+    // Reuse publication settings lookup; no per-image extra request for screening.
+    const { data: uploadProjectSettings } = createdNewPhoto
+      ? await supabase.from('projects').select('visual_settings').eq('id',targetProjectId).maybeSingle() : {data:null};
+    const uploadSettings = uploadProjectSettings?.visual_settings;
 
     if (uploadKind === 'image') {
-      const isRetouchUpload = uploadCategory === 'retouch' || (hasSystemPhotoIdPrefix && targetPhotoId !== null) || (targetPhotoId !== null && (looksLikeRetouchFile(file.name) || extractVersionNoFromFileName(file.name) !== null));
       const thumbBuffer = await buildThumb(originalBuffer);
-      const displayBuffer = await buildDisplay(originalBuffer, isRetouchUpload ? 'original' : displayPreset);
+      const displayBuffer = await buildDisplay(originalBuffer, displayPreset);
       const thumbMeta = await getImageMetadata(thumbBuffer);
+      const qualityPrecheck = await maybeInspectThumbnailQuality(thumbBuffer, process.env.SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK !== 'false' && extractProjectAiRetouchConfig(uploadSettings).basic_screen_on_upload === true);
       const displayMeta = await getImageMetadata(displayBuffer);
       const safeName = sanitizeFileName(file.name.replace(/\.[^.]+$/, ''));
       const versionedBaseName = `${safeName}_v${nextVersionNo}`;
@@ -715,7 +717,7 @@ export async function POST(req: Request) {
           width: thumbMeta.width,
           height: thumbMeta.height,
           checksum_sha256: sha256(thumbBuffer),
-          exif: thumbMeta.exif,
+          exif: { ...thumbMeta.exif, ...(qualityPrecheck?{quality_precheck:qualityPrecheck}:{}) },
           processing_meta: { derived_from: 'original', preset: 'thumb-400px-100kb' },
           created_by: null,
         }])
@@ -745,7 +747,7 @@ export async function POST(req: Request) {
           height: displayMeta.height,
           checksum_sha256: sha256(displayBuffer),
           exif: displayMeta.exif,
-          processing_meta: { derived_from: 'original', preset: isRetouchUpload ? 'original' : displayPreset },
+          processing_meta: { derived_from: 'original', preset: displayPreset },
           created_by: null,
         }])
         .select('id')
@@ -786,12 +788,9 @@ export async function POST(req: Request) {
       upload_source: 'ftp',
     };
 
-    let uploadSettings: unknown
     if (createdNewPhoto) {
       const bridge=embeddedXmp(originalBuffer);
       Object.assign(photoUpdates,markFields(bridge),{metadata:markMeta(bridge)});
-      const {data: settings} = await supabase.from('projects').select('visual_settings').eq('id',targetProjectId).maybeSingle();
-      uploadSettings = settings?.visual_settings
       if (publishStrategy(uploadSettings) === "immediate") photoUpdates.is_published = true;
     }
     if (createdFileIds.original) {

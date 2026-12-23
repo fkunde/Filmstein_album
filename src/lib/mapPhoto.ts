@@ -1,3 +1,4 @@
+import {hasLargeImage} from "@/lib/displayPolicy";
 import { resolvePhotoPublicUrl } from "@/lib/resolvePhotoPublicUrl";
 
 function toStringValue(value: unknown): string {
@@ -21,7 +22,7 @@ function fileSize(file: Record<string, unknown> | null) {
     bytes: Number(file?.file_size_bytes) || undefined }
 }
 
-export function mapRowToPhoto(row: Record<string, unknown>) {
+export function mapRowToPhoto(row: Record<string, unknown>, includeBasicScreen = false) {
   const latestOriginalFile = asRecord(row.latest_original_file);
   const latestThumbFile = asRecord(row.latest_thumb_file);
   const latestDisplayFile = asRecord(row.latest_display_file);
@@ -35,6 +36,12 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     ? { ...processing, version_no: latestDisplayFile?.version_no, ...(storedAI?.version_no === latestDisplayFile?.version_no ? storedAI : {}) } as Record<string, unknown>
     : storedAI?.version_no && storedAI.version_no !== latestDisplayFile?.version_no ? null : storedAI;
   const aiCullRaw = asRecord(metadata?.ai_cull);
+  // Keep original review hints when the Mac creates a newer edited thumbnail.
+  // Never reuse a previous camera source's score on an unrelated replacement.
+  const sourceReviewThumb = processing?.derived_from === 'ai_retouch'
+    ? asRecord(row.first_thumb_file) : latestThumbFile;
+  const basicRaw = includeBasicScreen ? asRecord(asRecord(sourceReviewThumb?.exif)?.quality_precheck) : null;
+  const basicScreen = basicRaw && (basicRaw.version === 1 || basicRaw.version === 2) && ["nearly_black","nearly_white","none"].includes(String(basicRaw.exposure)) && ["very_low_detail","none","not_evaluated"].includes(String(basicRaw.detail)) ? {exposure:basicRaw.exposure as "nearly_black"|"nearly_white"|"none",detail:basicRaw.detail as "very_low_detail"|"none"|"not_evaluated"} : undefined;
 
   const cardFile = latestThumbFile ?? latestDisplayFile ?? latestOriginalFile ?? firstOriginalFile ?? row;
   const displayActiveFile = latestDisplayFile ?? latestOriginalFile ?? firstOriginalFile ?? row;
@@ -91,8 +98,11 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     : []
   const clientMarkCount = Number(row.client_mark_count) || clientMarkDetails.length || 0
 
+  const sizes = { display: fileSize(latestDisplayFile), full: fileSize(latestOriginalFile), source: fileSize(firstOriginalFile) };
+
   return {
-    sizes: { display: fileSize(latestDisplayFile), full: fileSize(latestOriginalFile), source: fileSize(firstOriginalFile) },
+    sizes,
+    hasLargeImage: hasLargeImage(sizes),
     revision: toStringValue(row.updated_at)||undefined,
     id: toStringValue(row.global_photo_id) || toStringValue(row.id),
     projectId: toStringValue(row.project_id),
@@ -164,6 +174,7 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
           appliedAt: toStringValue(aiRetouchRaw.applied_at) || undefined,
         }
       : undefined,
+    ...(basicScreen ? {basicScreen} : {}),
     aiCull: aiCullRaw?.status
       ? {
           status: toStringValue(aiCullRaw.status),

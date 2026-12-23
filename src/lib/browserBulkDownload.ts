@@ -1,5 +1,5 @@
 import { MAX_BULK_FILES, planZip, readableChunks, zipChunks, type ZipEntry } from './streamingZip'
-export type BulkRequest = {photoIds:string[];clientSafe?:boolean;variant?:'preview'|'full'|'original'}
+export type BulkRequest = {photoIds:string[];clientSafe?:boolean;includeWatermark?:boolean;variant?:'preview'|'full'|'original'}
 type PlanItem=ZipEntry&{photoId:string;fileId:string}
 type DownloadPlan={entries:PlanItem[];directAvailable:boolean;totalBytes:number}
 type LinkItem=PlanItem&{url:string}
@@ -14,11 +14,30 @@ function validatePlan(payload:unknown):DownloadPlan {
     typeof b.directAvailable!=='boolean'||!Number.isSafeInteger(b.totalBytes)||b.totalBytes<=0) throw new Error('Invalid download manifest')
   return b
 }
+async function waitForPreparation(ms:number,signal:AbortSignal){
+  signal.throwIfAborted()
+  await new Promise<void>((resolve,reject)=>{
+    const done=()=>{signal.removeEventListener('abort',cancel);resolve()}
+    const timer=setTimeout(done,ms)
+    const cancel=()=>{clearTimeout(timer);signal.removeEventListener('abort',cancel);reject(signal.reason)}
+    signal.addEventListener('abort',cancel,{once:true})
+  })
+  signal.throwIfAborted()
+}
 async function postJson(request:BulkRequest,mode:'plan'|'links',signal:AbortSignal) {
-  const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...request,mode}),credentials:'same-origin',cache:'no-store',signal})
-  const body=await response.json().catch(()=>null)
-  if(!response.ok||!body?.success)throw new Error(body?.error||'Download unavailable')
-  return body
+  // At most six automatic polls, increasingly spaced. Large ZIP planning
+  // queues only selected photos and cannot silently turn into a raw download.
+  const waits=[5000,8000,13000,20000,30000,30000]
+  for(let attempt=0;;attempt++){
+    const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...request,mode}),credentials:'same-origin',cache:'no-store',signal})
+    const body=await response.json().catch(()=>null)
+    if(mode==='plan'&&!request.clientSafe&&request.variant==='full'&&request.includeWatermark&&response.status===409&&body?.state==='preparing_large_watermarks'&&attempt<waits.length){
+      await waitForPreparation(waits[attempt],signal)
+      continue
+    }
+    if(!response.ok||!body?.success)throw new Error(body?.error||'Download unavailable')
+    return body
+  }
 }
 /** Browser download manager owns the disk file and supports cancellation;
  * no XHR/fetch blob. POST keeps selection metadata outside a long URL. */

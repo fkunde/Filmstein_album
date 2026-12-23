@@ -7,7 +7,7 @@ import { open, statfs } from 'node:fs/promises'
 import path from 'node:path'
 import { Client } from 'pg'
 import sharp from 'sharp'
-import { processWatermark } from './watermarkWorker'
+import { processWatermark,processLargeWatermark,collectExpiredLargeWatermark } from './watermarkWorker'
 import { cameraDate } from './cameraDate'
 import { readCapture } from './captureMatch'
 import { publishNewUpload } from './uploadPolicy'
@@ -19,6 +19,8 @@ import { withR2MediaScratch, streamR2ScratchObject } from './mediaR2ScratchServe
 import { configuredScratchObjectStore } from './mediaScratchPublishServer'
 import { publishScratchJpeg, publishScratchOriginal } from './mediaScratchPublish'
 import { renderScratchDisplay, renderScratchThumb, type RenderedScratchImage } from './mediaScratchRender'
+import {maybeInspectThumbnailQuality} from './thumbnailQualityPrecheck'
+import {extractProjectAiRetouchConfig} from './aiRetouchConfig'
 import {createMediaTimingReporter,timeMediaPhase,type MediaJobTiming} from './mediaWorkerTiming'
 const reportMediaTiming=createMediaTimingReporter()
 
@@ -98,13 +100,17 @@ async function stage(client: Client, job: Job, root: string, signal: AbortSignal
       const thumbImage=await timeMediaPhase(timing,'thumbRender',()=>renderScratchThumb(file,ws,signal))
       timing.thumbEncodes=thumbImage.encodes
       const thumb = await timeMediaPhase(timing,'thumbPutHead',()=>persist(thumbImage,'thumb',s.id))
-      // Retouch uploads keep original dimensions. Never expose the original
-      // itself as a client-visible display (including GPS/EXIF).
-      const preset = s.classification === 'retouch_upload' ? 'original' : s.display_preset
+      // Optional, versioned A/B research signal. No original/HD decode or extra
+      // database query. Published only with this thumb in the normal receipt.
+      const qualityPrecheck = process.env.SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK !== 'false' && s.upload_source !== 'customer_qr' && s.classification !== 'retouch_upload' && extractProjectAiRetouchConfig(job.preferences).basic_screen_on_upload === true
+        ? await timeMediaPhase(timing,'thumbQualityPrecheck',()=>maybeInspectThumbnailQuality(thumbImage.path,true)) : undefined
+      // A replacement retains its full-size original branch but uses the same HD
+      // as every new upload. Old explicitly non-HD sessions retain their bound policy.
+      const preset = s.classification === 'retouch_upload' && s.display_preset !== '4000' ? 'original' : s.display_preset
       const displayImage=await timeMediaPhase(timing,'displayRender',()=>renderScratchDisplay(file,sourceBytes,preset,ws,signal))
       timing.displayEncodes=displayImage.encodes
       const display = await timeMediaPhase(timing,'displayPutHead',()=>persist(displayImage,'display',job.displayKey))
-      return { original: { ...original, ...info }, thumb, display }
+      return { original: { ...original, ...info }, thumb: { ...thumb, ...(qualityPrecheck?{exif:{quality_precheck:qualityPrecheck}}:{}) }, display }
     },
   })
 }
@@ -166,6 +172,9 @@ export async function runMediaWorker(signal: AbortSignal, once = false, requeste
     sharp.cache(false)
     await recoverMediaScratch(root, createMediaScratchBudget(client))
     let watermarkTurn = false
+    let largeTurn=0
+    let nextLargeGc=0
+    const largeEnabled=process.env.SNAPFLARE_WATERMARK_LARGE_QUEUE_ENABLED==='true'
     const enabled = process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true'
     while (!stop.aborted) {
       const fs = await statfs(root)
@@ -173,10 +182,13 @@ export async function runMediaWorker(signal: AbortSignal, once = false, requeste
         (await createMediaScratchBudget(client).list()).length > 0
       let result = pressure ? 'pressure' : 'idle'
       if (!pressure) {
+        if(largeEnabled&&!requested&&largeTurn++%3===0)result=await processLargeWatermark(client,root,stop)
         const first = enabled && watermarkTurn && !requested
-        if (first) result = await processWatermark(client, root, stop)
+        if (first && result==='idle') result = await processWatermark(client, root, stop)
         if (result === 'idle') result = await processDirectUploadSession(client, root, stop, requested)
         if (result === 'idle' && enabled && !first && !requested) result = await processWatermark(client, root, stop)
+        if(result==='idle'&&largeEnabled&&!requested)result=await processLargeWatermark(client,root,stop)
+        if(largeEnabled&&!requested&&Date.now()>=nextLargeGc){nextLargeGc=Date.now()+60_000;await collectExpiredLargeWatermark(client,stop)}
         watermarkTurn = !watermarkTurn
       }
       if (once) return result

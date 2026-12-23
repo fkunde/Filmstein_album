@@ -109,7 +109,7 @@ class FrameQualityReport:
     raw_quality_score: float       # 0..100 standalone score before burst-relative sharpness
     faces: list[dict[str, Any]] = field(default_factory=list)
     blink_face_box: list[int] | None = None
-    fingerprint: np.ndarray = field(default_factory=lambda: np.zeros(1, dtype=np.float32), repr=False)
+    fingerprint: np.ndarray | None = field(default_factory=lambda: np.zeros(1, dtype=np.float32), repr=False)
     analyze_ms: float = 0.0
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -138,6 +138,7 @@ def analyze_frame_quality(
     source_path: str | None = None,
     timestamp: float | None = None,
     yunet_path: Path | None = None,
+    compute_burst_fingerprint: bool = True,
 ) -> FrameQualityReport:
     """Stage 1: Fast single-pass MediaPipe blink + expression + focus sharpness + exposure audit.
     When `yunet_path` is provided, also runs YuNet-guided face-crop upsampling for any small/group
@@ -378,7 +379,7 @@ def analyze_frame_quality(
         sharp_abs = float(np.clip(face_sharpness / 3.2, 15.0, 100.0))
         raw_quality = 0.45 * eye_open_score + 0.30 * sharp_abs + 0.15 * expression_score + 0.10 * exposure_score
 
-    fp = _compute_burst_layout_fp(work)
+    fp = _compute_burst_layout_fp(work) if compute_burst_fingerprint else None
     dt_ms = (time.perf_counter() - t0) * 1000.0
 
     return FrameQualityReport(
@@ -441,12 +442,18 @@ class BurstCullerSession:
             return False, 0.0
         prev = self._active_burst[-1]
         first = self._active_burst[0]
-        if rep.timestamp is not None and prev.timestamp is not None:
-            if abs(rep.timestamp - prev.timestamp) > self.max_gap_sec:
-                return False, 0.0
-        if rep.timestamp is not None and first.timestamp is not None:
-            if abs(rep.timestamp - first.timestamp) > self.max_burst_span_sec:
-                return False, 0.0
+        # An absent/ambiguous capture time may still be quality-scored, but
+        # never infer a burst from upload order or thumbnail similarity alone.
+        if rep.timestamp is None or prev.timestamp is None or first.timestamp is None:
+            return False, 0.0
+        if abs(rep.timestamp - prev.timestamp) > self.max_gap_sec:
+            return False, 0.0
+        if abs(rep.timestamp - first.timestamp) > self.max_burst_span_sec:
+            return False, 0.0
+        # Isolated frames skipped their unnecessary fingerprint calculation.
+        # Fail conservatively as a single frame rather than compare absent data.
+        if rep.fingerprint is None or prev.fingerprint is None or first.fingerprint is None:
+            return False, 0.0
         # Require strong similarity against BOTH previous frame & burst anchor (stops gradual drift-chaining!)
         sim_prev = float(np.dot(rep.fingerprint, prev.fingerprint))
         sim_first = float(np.dot(rep.fingerprint, first.fingerprint))

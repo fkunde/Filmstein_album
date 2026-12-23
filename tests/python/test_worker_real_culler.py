@@ -25,7 +25,7 @@ class RealGroupingTest(unittest.TestCase):
   bursts=[]
   for i in range(500):bursts.extend(baseline.ingest(report(i)))
   bursts.extend(baseline.flush());expected=[d for b in bursts for d in b['decisions']]
-  original=quality.analyze_frame_quality;quality.analyze_frame_quality=lambda image,landmarker,photo_id,timestamp,yunet_path:report(int(photo_id))
+  original=quality.analyze_frame_quality;quality.analyze_frame_quality=lambda image,landmarker,photo_id,timestamp,yunet_path,**kw:report(int(photo_id))
   items=[{'photoId':str(i),'action':'cull','downloadUrl':'synthetic','timestamp':i*.1} for i in range(500)]
   fixtures.Tracked.live=fixtures.Tracked.peak=0
   try:
@@ -47,7 +47,7 @@ class RealGroupingTest(unittest.TestCase):
   expected=[(d['photo_id'],d['status'],d['burst_score']) for b in full for d in b['decisions']]
   pending=[{'photoId':str(i),'action':'cull','downloadUrl':'synthetic','timestamp':frame(i).timestamp} for i in range(500)]
   actual=[];deferred=0
-  with patch.dict(sys.modules,{'realtime_pipeline.quality_cull':quality}),patch.object(quality,'analyze_frame_quality',side_effect=lambda image,landmarker,photo_id,timestamp,yunet_path:frame(int(photo_id))),patch.object(fixtures.worker,'_download_photo_bytes',side_effect=lambda **kw:fixtures.Tracked()),contextlib.redirect_stdout(io.StringIO()):
+  with patch.dict(sys.modules,{'realtime_pipeline.quality_cull':quality}),patch.object(quality,'analyze_frame_quality',side_effect=lambda image,landmarker,photo_id,timestamp,yunet_path,**kw:frame(int(photo_id))),patch.object(fixtures.worker,'_download_photo_bytes',side_effect=lambda **kw:fixtures.Tracked()),contextlib.redirect_stdout(io.StringIO()):
    while pending:
     page=pending[:14]
     result=fixtures.worker.process_claimed_job({'leaseId':'synthetic','items':page,'moreFrames':len(pending)>14,'cull':True,'retouch':False},'https://invalid','dummy',types.SimpleNamespace(yunet_path=None),lambda:None)
@@ -59,4 +59,21 @@ class RealGroupingTest(unittest.TestCase):
     pending=[i for i in page if i['photoId'] in result['deferredPhotoIds']]+pending[14:]
   self.assertGreater(deferred,0)
   self.assertEqual(expected,actual)
+ def test_unknown_capture_quality_only_and_time_prefilter(self):
+  known=[report(i) for i in range(3)]
+  known[0].timestamp=1;known[1].timestamp=10;known[2].timestamp=20
+  for r in known:r.fingerprint=None
+  unknown=report(4);unknown.timestamp=None;unknown.fingerprint=None
+  unknown.blink_state='closed'
+  c=quality.BurstCullerSession();groups=[]
+  for r in known+[unknown]:groups.extend(c.ingest(r))
+  groups.extend(c.flush())
+  self.assertEqual([x['status'] for b in groups for x in b['decisions']],
+   ['SELECTED_BEST','SELECTED_BEST','SELECTED_BEST','CULLED_BLINK'])
+  self.assertEqual(fixtures.worker.cull_fingerprint_flags(
+   [{'timestamp':1},{'timestamp':1.2},{'timestamp':10},{'timestamp':20}],False),[True,True,False,False])
+  self.assertEqual(fixtures.worker.cull_fingerprint_flags(
+   [{'timestamp':1},{'timestamp':10}],True),[False,True])
+  self.assertEqual(fixtures.worker.cull_fingerprint_flags(
+   [{'timestamp':None},{'timestamp':None}],False),[False,False])
 if __name__=='__main__':unittest.main()

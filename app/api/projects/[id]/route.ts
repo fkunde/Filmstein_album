@@ -339,6 +339,7 @@ export async function GET(req: Request, context: RouteContext) {
         client_marked: clientMarkedPhotoIds.has(row.global_photo_id),
         latest_original_file: latestVersion?.byBranch.original ?? null,
         latest_thumb_file: latestVersion?.byBranch.thumb ?? null,
+        first_thumb_file: publishedOnly ? null : firstVersion?.byBranch.thumb ?? null,
         latest_display_file: latestVersion?.byBranch.display ?? null,
         latest_client_preview_file: latestVersion?.byBranch.client_preview ?? null,
         first_original_file: firstVersion?.byBranch.original ?? firstVersion?.byBranch.raw ?? null,
@@ -346,7 +347,7 @@ export async function GET(req: Request, context: RouteContext) {
         version_count: versionCount,
         latest_version_no: getLatestVersionNo(fileRows),
         first_version_no: getFirstVersionNo(fileRows),
-      })
+      }, !publishedOnly)
       const original=firstVersion?.byBranch.original??firstVersion?.byBranch.raw
       return publishedOnly?mapped:{...mapped,capture:original?.exif?.capture}
     })

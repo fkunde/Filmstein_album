@@ -27,10 +27,11 @@ export async function POST(req: Request) {
     let body: Record<string, unknown>
     try { body = size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {} }
     catch { return Response.json({ success: false, error: 'Invalid metadata' }, { status: 400 }) }
-    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => k !== 'workerName' && k !== 'engineVersion' && k !== 'retouchBatchSize') ||
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => k !== 'workerName' && k !== 'engineVersion' && k !== 'retouchBatchSize' && k !== 'captureOrderingV1') ||
       (body.workerName !== undefined && (typeof body.workerName !== 'string' || body.workerName.length > 128)) ||
       (body.engineVersion !== undefined && (typeof body.engineVersion !== 'string' || body.engineVersion.length > 128)) ||
-      (body.retouchBatchSize !== undefined && !isRetouchBatchSize(body.retouchBatchSize)))
+      (body.retouchBatchSize !== undefined && !isRetouchBatchSize(body.retouchBatchSize)) ||
+      (body.captureOrderingV1 !== undefined && body.captureOrderingV1 !== true))
       return Response.json({ success: false, error: 'Invalid metadata' }, { status: 400 })
     const workerName = typeof body.workerName === 'string' && body.workerName.trim() ? body.workerName.trim() : 'Mac Worker'
     const engineVersion = typeof body.engineVersion === 'string' && body.engineVersion.trim() ? body.engineVersion.trim() : 'v5.1.2'
@@ -38,11 +39,11 @@ export async function POST(req: Request) {
     if(req.headers.get('x-snapflare-protocol')!=='r2-v2')
       return Response.json({success:false,error:'Upgrade worker to r2-v2'},{status:426})
     const retouchBatchSize = isRetouchBatchSize(body.retouchBatchSize) ? body.retouchBatchSize : RETOUCH_BATCH_DEFAULT
-    const job = await claimWorkerBatch(workerName, engineVersion,identity(rawKey,workerName,engineVersion),retouchBatchSize)
+    const job = await claimWorkerBatch(workerName, engineVersion,identity(rawKey,workerName,engineVersion),retouchBatchSize,body.captureOrderingV1===true)
     return Response.json(
       {
         success: true,
-        capabilities: { retouchBatchSizeMax: RETOUCH_BATCH_MAX, partialRetouchComplete: true },
+        capabilities: { retouchBatchSizeMax: RETOUCH_BATCH_MAX, partialRetouchComplete: true, captureOrderingV1: true },
         job,
         pollAfterMs: job ? 500 : 6000,
       },

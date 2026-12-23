@@ -1,6 +1,6 @@
 /** Constant-space, privacy-safe worker telemetry. Only a fixed set of phases
  * and counters is retained. No project, filename, photo ID, key or error text. */
-const PHASES=['getSpool','verifySource','metadata','originalPutHead','canonicalHead','thumbRender','thumbPutHead','displayRender','displayPutHead','stageTotal','dbPublish','jobTotal'] as const
+const PHASES=['getSpool','verifySource','metadata','originalPutHead','canonicalHead','thumbRender','thumbPutHead','thumbQualityPrecheck','displayRender','displayPutHead','stageTotal','dbPublish','jobTotal'] as const
 type Phase=typeof PHASES[number]
 export type MediaJobTiming={sourceBytes:number;raw:boolean;canonicalOriginal?:boolean;thumbEncodes?:number;displayEncodes?:number;phases:Partial<Record<Phase,number>>}
 export async function timeMediaPhase<T>(job:MediaJobTiming,phase:Phase,fn:()=>Promise<T>):Promise<T>{

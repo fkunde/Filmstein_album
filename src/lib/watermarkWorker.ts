@@ -1,11 +1,14 @@
 import 'server-only'
 import type { Client } from 'pg'
 import { createHash } from 'node:crypto'
+import { HeadObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
+import { r2 } from './r2/client'
 import sharp from 'sharp'
 import type { Project } from '@/data/mockData'
 import { BoundedBufferCache } from './boundedBufferCache'
 import { WatermarkOverlayCache } from './watermarkOverlayCache'
 import { getWatermarkVersionSignature } from './clientWatermark'
+import { verifyScratchSource } from './mediaScratch'
 import { createMediaScratchBudget } from './mediaScratchPg'
 import { streamR2ScratchObject, withR2MediaScratch } from './mediaR2ScratchServer'
 import { configuredScratchObjectStore, publishScratchJpeg } from './mediaScratchPublishServer'
@@ -102,4 +105,75 @@ export async function processWatermark(client:Client,root:string,shutdown:AbortS
     await client.query('select snapflare_watermark.fail($1,$2,$3)',[...lease,code])
     return 'deferred'
   }
+}
+
+type LargeClaim=Claim&{signature:string;bucket:string;object_key:string;bytes:number|string;width:number;height:number;source_checksum?:string|null}
+/** Same single worker, shared PostgreSQL scratch budget, unchanged native
+ * memory/service cap. Only an explicitly requested current original is read. */
+export async function processLargeWatermark(client:Client,root:string,shutdown:AbortSignal){
+ const job:LargeClaim|undefined=(await client.query('select * from snapflare_watermark.claim_large()')).rows[0]
+ if(!job)return 'idle'
+ const lease=[job.job_id,job.lease_token]
+ const signal=AbortSignal.any([shutdown,AbortSignal.timeout(240000)])
+ try{
+  const base=(process.env.R2_PUBLIC_BASE_URL||'').replace(/\/+$/,'')
+  if(job.bucket!==process.env.R2_BUCKET_NAME||!base.startsWith('https://')||!/^[-A-Za-z0-9_]+$/.test(job.photo_id))throw Error('Large source unavailable')
+  const project={project_assets:{watermark_logo:job.config.logo},visual_settings:{watermark:job.config.watermark}} as Project
+  const signature=getWatermarkVersionSignature(project)
+  if(signature!==job.signature)throw Error('Stale watermark settings')
+  const photo=job.project_id+'/'+job.photo_id+'/'
+  const sourceKey=job.object_key.startsWith(base+'/')?job.object_key.slice(base.length+1):job.object_key
+  if(!sourceKey.startsWith(photo+'original/'))throw Error('Only same-photo originals are allowed')
+  const sourceBytes=Number(job.bytes)
+  if(!Number.isSafeInteger(sourceBytes)||sourceBytes<=0||sourceBytes>120*1024*1024||job.width*job.height>48_000_000)throw Error('Large source too big')
+  const prefix=photo+'client-large/'+job.generation
+  const key=prefix+'/'+job.source_file_id+'-'+job.job_id+'.jpg'
+  const saved=await withR2MediaScratch({root,budget:createMediaScratchBudget(client),jobId:job.job_id,bucket:job.bucket,key:sourceKey,sourceBytes,
+   outputBytes:64*1024*1024,read:streamR2ScratchObject,signal,async process(file,ws){
+    if(job.source_checksum){
+      if(!/^[a-f0-9]{64}$/.test(job.source_checksum))throw Error('Invalid original checksum')
+      await verifyScratchSource(file,job.source_checksum)
+    }
+    const logo=await logoFor(job,job.bucket,base,signature,signal)
+    const image=await renderScratchWatermark(file,logo.buffer,job.config.watermark,ws,signal,{logoAspectRatio:logo.aspectRatio,overlayReuse:{cache:overlays,identity:{projectId:logo.projectId,revision:logo.overlayRevision}}},'download')
+    if(!((image.width===job.width&&image.height===job.height)||(image.width===job.height&&image.height===job.width)))throw Error('Large image dimensions changed')
+    if(!(await client.query('select snapflare_watermark.stage_large($1,$2,$3,$4,$5) as ok',[...lease,key,image.bytes,image.checksumSha256])).rows[0]?.ok)throw Error('Stale large staging lease')
+    const result=await publishScratchJpeg({root,file:image.path,expectedPrefix:prefix,key,bytes:image.bytes,checksumSha256:image.checksumSha256,store:configuredScratchObjectStore(),signal})
+    return {...result,width:image.width,height:image.height}
+   }
+  })
+  const result=await client.query('select snapflare_watermark.complete_large($1,$2,$3,$4,$5,$6,$7,$8) as ok',[...lease,saved.key,saved.bytes,saved.checksumSha256,saved.width,saved.height,signature])
+  return result.rows[0]?.ok?'completed':'stale'
+ }catch(error){
+  const permanent=error instanceof Error&&/^(Large progressive or CMYK|Unsupported large JPEG|Only same-photo originals|Invalid original checksum|Large source too big)/.test(error.message)
+  await client.query('select snapflare_watermark.fail_large($1,$2,$3)',[...lease,permanent])
+  return 'deferred'
+ }
+}
+
+
+type LargeGc={jobId:string;projectId:string;photoId:string;generation:string;sourceFileId:string;bucket:string;key:string;bytes:number;sha:string}
+/** Only temporary generated large outputs. Disabled by default; exact local
+ * stage identity, R2 checksum, bytes and ETag must all match before conditional
+ * delete. A receipt can never be reactivated after retirement/final failure. */
+export async function collectExpiredLargeWatermark(client:Client,shutdown:AbortSignal){
+ if(process.env.SNAPFLARE_WATERMARK_LARGE_GC!=='apply')return
+ const item:LargeGc|null=(await client.query('select snapflare_watermark.large_gc_candidate() as item')).rows[0]?.item??null
+ if(!item)return
+ const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+ if(item.bucket!==process.env.R2_BUCKET_NAME||![item.jobId,item.projectId,item.generation,item.sourceFileId].every(v=>uuid.test(v))||!/^[-A-Za-z0-9_]+$/.test(item.photoId)||item.key!==item.projectId+'/'+item.photoId+'/client-large/'+item.generation+'/'+item.sourceFileId+'-'+item.jobId+'.jpg'||!Number.isSafeInteger(item.bytes)||item.bytes<=0||item.bytes>64*1024*1024||!/^[0-9a-f]{64}$/.test(item.sha))return
+ const signal=AbortSignal.any([shutdown,AbortSignal.timeout(8000)]),object={Bucket:item.bucket,Key:item.key}
+ const head=async()=>{
+  try{return await r2.send(new HeadObjectCommand({...object,ChecksumMode:'ENABLED'}),{abortSignal:signal})}
+  catch(e){const error=e as {name:string;$metadata?:{httpStatusCode?:number}};if(error.$metadata?.httpStatusCode===404&&['NotFound','NoSuchKey'].includes(error.name))return null;throw e}
+ }
+ try{
+  const before=await head()
+  if(before){
+   if(before.ContentLength!==item.bytes||before.ContentType!=='image/jpeg'||before.ChecksumSHA256!==Buffer.from(item.sha,'hex').toString('base64')||!before.ETag||!/^"[a-fA-F0-9]{32}"$/.test(before.ETag))return
+   await r2.send(new DeleteObjectCommand({...object,IfMatch:before.ETag}),{abortSignal:signal})
+   if(await head())return
+  }
+  await client.query('select snapflare_watermark.large_gc_ack($1,$2)',[item.jobId,item.key])
+ }catch{ /* Metadata fence and daily backoff persist; no broad deletion or retry loop. */ }
 }

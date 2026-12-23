@@ -31,7 +31,7 @@ class FakeCuller:
   decisions=[{'photo_id':x,'burst_id':n,'status':'SELECTED_BEST' if i==0 else 'CULLED_DUPLICATE'} for i,x in enumerate(self.active)]
   self.active=[];return [{'decisions':decisions}]
 quality.BurstCullerSession=FakeCuller
-quality.analyze_frame_quality=lambda image,landmarker,photo_id,timestamp,yunet_path:photo_id
+quality.analyze_frame_quality=lambda image,landmarker,photo_id,timestamp,yunet_path,**kw:photo_id
 sys.modules['realtime_pipeline']=types.ModuleType('realtime_pipeline');sys.modules['realtime_pipeline.quality_cull']=quality
 
 class Tracked:

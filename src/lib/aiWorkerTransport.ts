@@ -18,7 +18,7 @@ type Branch=typeof branches[number]
 type Descriptor={width:number;height:number;bytes:number;sha256:string}
 type Manifest=Record<Branch,Descriptor>
 type Spec=PhotoJob & {
-  timestamp?:number; moreFrames?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
+  timestamp?:number|null; moreFrames?:boolean; forceFinalizeTail?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
   preset:string; intensity:number; edge:string; keys:Record<Branch,string>; attemptKey:string
 }
 export function check(ok:unknown):asserts ok {if(!ok) throw Error('Rejected worker metadata')}
@@ -58,10 +58,11 @@ function bucket(){
   return name
 }
 export function specification(job:PhotoJob,action:'cull'|'retouch',retouch:boolean,engine:string,
-    config:ProjectAiRetouchConfig,source:PhotoFileRow,preset:unknown):Spec {
+    config:ProjectAiRetouchConfig,source:PhotoFileRow,_preset:unknown):Spec {
   check(source.object_key && source.photo_id===job.photoId && source.storage_provider==='r2' && source.bucket_name===bucket())
   check(source.branch_type==='original'||(!retouch && source.branch_type==='display'))
-  const edge=['original','1600','4000','6000'].includes(String(preset))?String(preset):'4000'
+  // New worker leases always use HD; already-issued leases carry their own immutable edge.
+  const edge='4000'
   const width=Number(source.width),height=Number(source.height)
   check(!retouch || (width>0 && height>0 && width*height<=48_000_000))
   return {...job,action,retouch,engine,sourceId:source.id,objectKey:source.object_key,width,height,preset:config.preset,
@@ -152,10 +153,13 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
   check(Array.isArray(deferredIds) && deferredIds.length<=6 && deferredIds.length<ids.size)
   const deferred=new Set(deferredIds)
   if(deferred.size){
+    // A durable force-finalize marker on any member applies to the whole
+    // mixed lease, not only the particular frame which exceeded its defer cap.
+    check(allTasks.every(t=>!t.spec.forceFinalizeTail))
     const ordered=tasks.map(t=>t.spec).filter(j=>j.action==='cull'&&!failed.has(j.photoId))
-      .sort((a,b)=>Number(a.timestamp)-Number(b.timestamp)||a.photoId.localeCompare(b.photoId))
+      .sort((a,b)=>(a.timestamp??Infinity)-(b.timestamp??Infinity)||(a.photoId<b.photoId?-1:a.photoId>b.photoId?1:0))
     check(deferredIds.length===deferred.size && ordered.length>=deferred.size &&
-      ordered.slice(-deferred.size).every(j=>j.moreFrames && deferred.has(j.photoId) && !decisions.has(j.photoId) && !edits.has(j.photoId)))
+      ordered.slice(-deferred.size).every(j=>j.moreFrames && typeof j.timestamp==='number' && deferred.has(j.photoId) && !decisions.has(j.photoId) && !edits.has(j.photoId)))
   }
   // Partial publication is restricted to pure retouch streams; combined/cull
   // streams must retain all-or-nothing burst semantics and deferred-tail checks.

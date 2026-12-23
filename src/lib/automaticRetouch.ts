@@ -13,10 +13,11 @@ import {
   releaseWorkerLease,
 } from './retouchWorkerStore'
 import { supabase } from './supabase/server'
+import {captureOrderFromExif,UNKNOWN_CAPTURE,type CaptureOrder} from './captureOrdering'
 
 const runtime = globalThis as typeof globalThis & {
   photoQueue?: PhotoJobQueue
-  ingesting?: Promise<void>
+  ingesting?: Promise<number>
   photoTimer?: NodeJS.Timeout
   queueControl?: Promise<unknown>
 }
@@ -40,11 +41,31 @@ async function settings(projectId: string) {
   return extractProjectAiRetouchConfig(data?.visual_settings)
 }
 
+/** Authoritative original-file EXIF only. A missing timestamp stays unknown,
+ * never replaced with file creation/upload/processing time. */
+async function captureOrders(targets: readonly {photoId:string;originalId:string|null}[]){
+  const map=new Map<string,CaptureOrder>()
+  const wanted=new Map(targets.filter(x=>x.originalId).map(x=>[x.originalId!,x.photoId]))
+  const ids=[...wanted.keys()]
+  for(let offset=0;offset<ids.length;offset+=100){
+    const chunk=ids.slice(offset,offset+100)
+    const {data,error}=await supabase.from('photo_files').select('id,photo_id,branch_type,exif').in('id',chunk)
+    if(error)throw error
+    for(const id of chunk)map.set(id,UNKNOWN_CAPTURE)
+    for(const row of data??[]){
+      if(row.branch_type==='original'&&wanted.get(row.id)===row.photo_id)
+        map.set(row.id,captureOrderFromExif(row.exif))
+    }
+  }
+  return map
+}
+
 export async function enqueuePhoto(
   input: Pick<PhotoJob, 'projectId' | 'photoId' | 'folderId'> & {
     publishAfter?: PhotoJob["publishAfter"]
     originalId: string | null
     displayId: string | null
+    captureOrder?:CaptureOrder
   },
   visualSettings?: unknown,
 ) {
@@ -55,7 +76,9 @@ export async function enqueuePhoto(
       : extractProjectAiRetouchConfig(visualSettings),
   )
   if (!actions.cull && !actions.retouch) return
-  await queue.add({ ...input, originalId: input.originalId, displayId: input.displayId, ...actions })
+  const captureOrder=actions.cull ? input.captureOrder ??
+    (await captureOrders([input])).get(input.originalId)??UNKNOWN_CAPTURE : undefined
+  await queue.add({ ...input, originalId: input.originalId, displayId: input.displayId, ...actions,captureOrder })
   startPhotoQueue()
 }
 
@@ -143,10 +166,12 @@ export async function enqueueManual(options: ManualOptions, photoIds?: string[])
     }
     if (!photoIds && data.length < pageSize) break
   }
-  // Keep neighbouring frames together even when the selection spans API pages.
-  targets.sort((a, b) => a.updated.localeCompare(b.updated))
+  // Preserve the established retouch-only manual order. Culling gets its
+  // authoritative EXIF ordering only when the queue selects the lease.
+  targets.sort((a,b)=>a.updated.localeCompare(b.updated))
+  const orders=options.cull?await captureOrders(targets):new Map<string,CaptureOrder>()
   const result = await queue.addManual(options, targets.map(({photoId,folderId,originalId,displayId}) =>
-    ({photoId,folderId,originalId,displayId})))
+    ({photoId,folderId,originalId,displayId,...(options.cull?{captureOrder:orders.get(originalId)??UNKNOWN_CAPTURE}:{})})))
   if (result.queued) startPhotoQueue()
   return { ...result, ignored: (photoIds?.length ?? targets.length) - result.queued }
 }
@@ -162,12 +187,24 @@ function ingest(){
 
 async function drainInbox(){
   const jobs=await aiDB(async db=>(await db.query('SELECT snapflare_ai.incoming() as job')).rows.map(row=>row.job))
-  if(!jobs.length)return
+  if(!jobs.length)return 0
+  const toOrder=jobs.filter(j=>uploadActions(extractProjectAiRetouchConfig(j.settings)).cull)
+  const orders=await captureOrders(toOrder)
   for(const {photoId,projectId,folderId,originalId,displayId,category,settings} of jobs){
     const publishAfter=webPublishPlan(category,publishStrategy(settings))
-    await enqueuePhoto({photoId,projectId,folderId,originalId,displayId,publishAfter},settings)
+    await enqueuePhoto({photoId,projectId,folderId,originalId,displayId,publishAfter,
+      captureOrder:orders.get(originalId)},settings)
   }
   await aiDB(db=>db.query('SELECT snapflare_ai.delivered($1)',[jobs.map(j=>j.id)]))
+  return jobs.length
+}
+
+// Drain bounded inbox pages before choosing a chronological page. If a
+// large backlog still has unloaded jobs, let the next 6-second claim poll
+// continue instead of claiming arbitrary UUID-ordered first 32.
+async function ingestForClaim(){
+  for(let page=0;page<8;page++)if(await ingest()<32)return true
+  return false
 }
 
 export type ClaimedWorkerBatch = {
@@ -189,7 +226,9 @@ export type ClaimedWorkerBatch = {
     requiresWorkerAuth: boolean
     edge: string
     sourceSha256?: string
-    timestamp: number
+    sourceWidth?: number
+    sourceHeight?: number
+    timestamp: number|null
     fileName: string
   }>
 }
@@ -200,8 +239,8 @@ function asRec(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-export function claimWorkerBatch(workerName: string, engineVersion: string, worker: string, retouchBatchSize = RETOUCH_BATCH_DEFAULT) {
-  return withQueueControl(() => claimWorkerBatchLocked(workerName, engineVersion, worker, retouchBatchSize))
+export function claimWorkerBatch(workerName: string, engineVersion: string, worker: string, retouchBatchSize = RETOUCH_BATCH_DEFAULT, captureOrderingV1=false) {
+  return withQueueControl(() => claimWorkerBatchLocked(workerName, engineVersion, worker, retouchBatchSize,captureOrderingV1))
 }
 
 async function claimWorkerBatchLocked(
@@ -209,6 +248,7 @@ async function claimWorkerBatchLocked(
   engineVersion: string,
   worker: string,
   retouchBatchSize: number,
+  captureOrderingV1=false,
 ): Promise<ClaimedWorkerBatch | null> {
   recordWorkerHeartbeat(workerName, engineVersion)
   if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1') return null
@@ -219,9 +259,34 @@ async function claimWorkerBatchLocked(
   if(active.some(row=>row.cull) || remainingSlots<=0) return null
   const exclude=getLeasedPhotoKeys()
   for(const row of active) exclude.add(`${row.project_id}:${row.pid}:${row.original_id}`)
-  await ingest()
-  const batch = await queue.claimBatch(exclude, Date.now(), Math.min(retouchBatchSize,remainingSlots),active.length>0)
+  if(!await ingestForClaim())return null
+  await queue.load()
+  // Legacy durable queue records had no captureOrder metadata. Backfill once
+  // from that job's original DB record before any culling page is selected.
+  const legacy=queue.pending().filter(j=>j.cull&&j.captureOrder===undefined)
+  if(legacy.length)await queue.hydrateCaptureOrders(await captureOrders(legacy))
+  let batch = await queue.claimBatch(exclude, Date.now(), Math.min(retouchBatchSize,remainingSlots),active.length>0,captureOrderingV1)
   if (!batch.length) return null
+
+  const clock=batch[0].captureOrder?.clock
+  let qualityOnly=clock==='unknown'
+  if(batch[0].cull&&(clock==='absolute'||clock==='wall')){
+    const first=batch[0]
+    const boundary=await aiDB(async db=>(await db.query('SELECT * FROM snapflare_ai.capture_boundary($1,$2,$3,$4)',
+      [first.projectId,first.folderId,first.runId??null,clock])).rows[0])
+    if(boundary){
+      const late=batch.filter(j=>{
+        const t=j.captureOrder?.timestamp
+        return typeof t==='number'&&(t<boundary.capture_time ||
+          (t===boundary.capture_time&&j.photoId<=boundary.pid) ||
+          (j.queuedAt>new Date(boundary.closed_at).getTime()&&t<=boundary.capture_time+2.5))
+      })
+      // A late frame cannot safely replace a previously published burst
+      // winner. Treat this subset independently (quality checks still run),
+      // withhold later chronological frames for the following lease.
+      if(late.length){qualityOnly=true;batch=captureOrderingV1?late:late.slice(0,1)}
+    }
+  }
 
   const { projectId, runId } = batch[0]
   const manual = runId ? queue.manualOptions(projectId, runId) : undefined
@@ -315,9 +380,10 @@ async function claimWorkerBatchLocked(
       continue
     }
 
-    const cap = asRec(first?.byBranch.original?.exif)?.captured_at ?? asRec(src.exif)?.captured_at
-    const tsStr = typeof cap === 'string' && cap ? cap : String(src.created_at || row?.updated_at || '')
-    const ts = !Number.isNaN(Date.parse(tsStr)) ? Date.parse(tsStr) / 1000 : Date.now() / 1000
+    const order=job.captureOrder??captureOrderFromExif(first?.byBranch.original?.exif)
+    // Legacy clients cannot isolate multiple null timestamps; for a single
+    // unknown/late cull lease no cross-frame grouping is possible anyway.
+    const ts=qualityOnly&&action==='cull'?null:order.timestamp
 
     done.delete(job.photoId)
     try {
@@ -326,11 +392,14 @@ async function claimWorkerBatchLocked(
       const downloadUrl=await signSource(spec,src.branch_type!,600)
       earliestSourceExpiry = Math.min(earliestSourceExpiry, signingStartedAt + 599_000)
       candidates.push({job,spec,item:{photoId:job.photoId,action,downloadUrl,requiresWorkerAuth:false,
-        edge:spec.edge,sourceSha256:(src as InputFile).checksum_sha256??undefined,timestamp:ts,fileName:job.photoId+'.jpg'}})
+        edge:spec.edge,sourceSha256:(src as InputFile).checksum_sha256??undefined,
+        sourceWidth:spec.width>0?spec.width:undefined,sourceHeight:spec.height>0?spec.height:undefined,
+        timestamp:ts,fileName:job.photoId+'.jpg'}})
     } catch { failures.push(job) }
   }
   if(failures.length)await queue.acknowledgeBatch(failures,{done:new Set()})
-  const moreFrames=cull && queue.hasFollowingFrames(batch)
+  const moreFrames=cull && !qualityOnly && queue.hasFollowingFrames(batch)
+  let forceFinalizeTail=false
   const lease=createWorkerLease(candidates.map(x=>x.job),workerName)
   let leaseDeadline = Math.min(lease.expiresAt, earliestSourceExpiry)
   const leaseSeconds = Math.floor((lease.expiresAt - lease.claimedAt) / 1000)
@@ -346,6 +415,10 @@ async function claimWorkerBatchLocked(
         const {rows}=await db.query('SELECT snapflare_ai.reserve($1,$2,$3,$4) AS state, statement_timestamp() AS started_at',
           [lease.leaseId,worker,leaseSeconds,{...spec,moreFrames,timestamp:item.timestamp}])
         switch(rows[0].state){
+          case 'ok_finalize_tail':
+            forceFinalizeTail=true
+            // Durable per-source defer budget requests this entire lease to finalize its tail.
+            // Falls through: the source has been reserved like an ordinary job.
           case 'ok': {
             // reserve() uses clock_timestamp() + leaseSeconds; its statement
             // start is a conservative lower bound on the actual durable deadline.
@@ -373,7 +446,7 @@ async function claimWorkerBatchLocked(
 
   if (!activeJobs.length) {releaseWorkerLease(lease.leaseId);return null}
 
-  items.sort((a, b) => a.timestamp - b.timestamp || a.photoId.localeCompare(b.photoId))
+  items.sort((a,b)=>(a.timestamp??Infinity)-(b.timestamp??Infinity) || (a.photoId<b.photoId?-1:a.photoId>b.photoId?1:0))
   return {
     leaseId: lease.leaseId,
     leaseExpiresAt: new Date(leaseDeadline).toISOString(),
@@ -383,7 +456,7 @@ async function claimWorkerBatchLocked(
     sessionId: `project-${projectId}`,
     cull: items.some((i) => i.action === 'cull'),
     retouch,
-    moreFrames,
+    moreFrames:moreFrames&&!forceFinalizeTail,
     forceRetouch: manual?.forceRetouch === true,
     config,
     items,
