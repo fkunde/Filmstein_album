@@ -48,7 +48,7 @@ import LivePanel from "./LivePanel";
 import BlinkPanel from "./BlinkPanel";
 import AiRetouchPanel from "./AiRetouchPanel";
 import UploadPanel from "@/components/UploadPanel";
-import WatermarkProgress from "@/components/WatermarkProgress";
+import { getWatermarkVersionSignature } from "@/lib/clientWatermark";
 import PhotoProcessingProgress from "@/components/PhotoProcessingProgress";
 import ProjectEditDialog from "@/components/ProjectEditDialog";
 import ShareModal from "@/components/ShareModal";
@@ -1377,7 +1377,6 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   }`}
                   aria-hidden="true"
                 />
-      {project && <WatermarkProgress projectId={project.id} /> }
                 {isProjectPaused ? tr("Access paused") : isProjectLive ? tr("Client gallery open") : tr("No published photos")}
               </span>
             ) : null}
@@ -1688,8 +1687,6 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               </div>
             ) : null}
 
-            {showMeta && <PhotoProcessingProgress key={projectId} projectId={projectId} photos={photos} paused={polling.paused} />}
-
             {/* Library heading + primary Upload CTA */}
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-4">
               <div className="min-w-0">
@@ -1721,9 +1718,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     </>
                   )}
                 </div>
-                <h2 className="mt-1 truncate text-2xl font-semibold leading-tight tracking-[-0.03em] text-gallery-ink sm:text-[1.75rem]">
-                  {activeAlbumTitle}
-                </h2>
+                <div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <h2 className="min-w-0 truncate text-2xl font-semibold leading-tight tracking-[-0.03em] text-gallery-ink sm:text-[1.75rem]">{activeAlbumTitle}</h2>
+                  {showMeta && project && <PhotoProcessingProgress key={projectId} projectId={projectId} photos={photos} paused={polling.paused} watermarkEnabled={project.visual_settings?.watermark?.enabled === true} watermarkSignature={getWatermarkVersionSignature(project)} />}
+                </div>
               </div>
 
               <button

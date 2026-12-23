@@ -1,4 +1,7 @@
 {
+  "Processing {count} photos": "{count} Fotos in Bearbeitung",
+  "Some processing tasks failed": "Einige Verarbeitungen fehlgeschlagen",
+  "Processing status unavailable": "Verarbeitungsstatus nicht verfügbar",
   "Album render progress": "Fortschritt der Albumverarbeitung",
   "{count} photos remaining": "Noch {count} Fotos",
   "{count} processing": "{count} in Bearbeitung",

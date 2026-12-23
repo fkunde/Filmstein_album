@@ -1,4 +1,7 @@
 {
+  "Processing {count} photos": "处理中 {count} 张",
+  "Some processing tasks failed": "部分处理失败",
+  "Processing status unavailable": "处理状态暂不可用",
   "Album render progress": "相册图片处理进度",
   "{count} photos remaining": "剩余 {count} 张",
   "{count} processing": "{count} 张处理中",

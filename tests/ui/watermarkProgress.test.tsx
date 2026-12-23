@@ -8,7 +8,7 @@ vi.mock('@/lib/auth/projectPermissions', () => ({ getProjectPermissionContext: m
 vi.mock('@/lib/watermarkProgressPg', () => ({ readWatermarkProgress: mocks.read }))
 vi.mock('@/i18n/client', () => ({ useTranslator: () => (s: string) => s }))
 import { GET } from '../../app/api/projects/[id]/watermark-progress/route'
-import WatermarkProgress from '@/components/WatermarkProgress'
+import PhotoProcessingProgress from '@/components/PhotoProcessingProgress'
 const id='00000000-0000-4000-8000-000000000001'
 const context = { params: Promise.resolve({ id }) }
 const progress = {generation:'g1',enabled:true,total:500,completed:123,failed:2,waiting:1,queued:373,processing:1}
@@ -29,11 +29,65 @@ describe('watermark progress', () => {
    const failure=await GET(new Request('http://localhost'),context)
    expect(failure.status).toBe(503); expect(await failure.text()).not.toContain('private data')
  })
- it('shows persistent server counts, not a time estimate', async () => {
+ it('shows unified generic status, no progress bar or fabricated estimate', async () => {
    vi.stubGlobal('fetch',vi.fn().mockResolvedValue(new Response(JSON.stringify({enabled:true,progress}), {status:200,headers:{'Content-Type':'application/json'}})))
-   render(<WatermarkProgress projectId={id}/>)
-   await waitFor(()=>expect(screen.getByText(/123 \/ 500/)).toBeTruthy())
-   expect(screen.getByRole('progressbar').getAttribute('value')).toBe('123')
-   expect(screen.getByText(/Failed.*2/)).toBeTruthy()
+   render(<PhotoProcessingProgress projectId={id} photos={[]} paused={false} watermarkEnabled watermarkSignature="v1"/>)
+   await waitFor(()=>expect(screen.getByText('Processing 375 photos')).toBeTruthy())
+   expect(screen.queryByRole('progressbar')).toBeNull()
+   expect(screen.getByText(/Estimating remaining time/)).toBeTruthy()
+   expect(screen.getByText(/Some processing tasks failed/)).toBeTruthy()
  })
 })
+
+import { act } from '@testing-library/react'
+
+it('polls active every 5s, idle at 30s and suspends in hidden tabs; reloads on config change', async()=>{
+ vi.useFakeTimers();
+ let hidden=false;
+ const hiddenSpy=vi.spyOn(document,'hidden','get').mockImplementation(()=>hidden);
+ let result=progress;
+ const fetchSpy=vi.fn(async()=>new Response(JSON.stringify({enabled:true,progress:result}),{status:200}));
+ vi.stubGlobal('fetch',fetchSpy);
+ const props={projectId:id,photos:[],paused:false,watermarkEnabled:true};
+ try {
+  const {rerender}=render(<PhotoProcessingProgress {...props} watermarkSignature="v1"/>);
+  await act(async()=>{});expect(fetchSpy).toHaveBeenCalledTimes(1);
+  result={...progress,completed:500,failed:0,waiting:0,queued:0,processing:0};
+  await act(async()=>{await vi.advanceTimersByTimeAsync(5000)});expect(fetchSpy).toHaveBeenCalledTimes(2);
+  await act(async()=>{await vi.advanceTimersByTimeAsync(29_000)});expect(fetchSpy).toHaveBeenCalledTimes(2);
+  hidden=true;await act(async()=>document.dispatchEvent(new Event('visibilitychange')));
+  await act(async()=>{await vi.advanceTimersByTimeAsync(60_000)});expect(fetchSpy).toHaveBeenCalledTimes(2);
+  hidden=false;await act(async()=>document.dispatchEvent(new Event('visibilitychange')));expect(fetchSpy).toHaveBeenCalledTimes(3);
+  result={...progress,generation:'g2'};
+  rerender(<PhotoProcessingProgress {...props} watermarkSignature="v2"/>);await act(async()=>{});expect(fetchSpy).toHaveBeenCalledTimes(4);
+  expect(screen.getByText(/Estimating remaining time/)).toBeTruthy();
+  rerender(<PhotoProcessingProgress {...props} watermarkEnabled={false} watermarkSignature="v3"/>);
+  await act(async()=>{await vi.advanceTimersByTimeAsync(60_000)});expect(fetchSpy).toHaveBeenCalledTimes(4);
+ } finally {cleanup();hiddenSpy.mockRestore();vi.useRealTimers();vi.unstubAllGlobals()}
+});
+
+it('never polls when initially disabled or when endpoint reports disabled',async()=>{
+ vi.useFakeTimers();
+ const fetchSpy=vi.fn(async()=>new Response(JSON.stringify({enabled:false}),{status:200}));vi.stubGlobal('fetch',fetchSpy);
+ try {
+  const {rerender}=render(<PhotoProcessingProgress projectId={id} photos={[]} paused={false} watermarkEnabled={false} watermarkSignature="v1"/>);
+  await act(async()=>{await vi.advanceTimersByTimeAsync(60_000)});expect(fetchSpy).not.toHaveBeenCalled();
+  rerender(<PhotoProcessingProgress projectId={id} photos={[]} paused={false} watermarkEnabled watermarkSignature="v2"/>);await act(async()=>{});expect(fetchSpy).toHaveBeenCalledTimes(1);
+  await act(async()=>{await vi.advanceTimersByTimeAsync(60_000)});expect(fetchSpy).toHaveBeenCalledTimes(1);
+ } finally {cleanup();vi.useRealTimers();vi.unstubAllGlobals()}
+});
+
+it('renders one compact combined count for both queues and removes waiting-source overlap',async()=>{
+ const p={...progress,total:10,completed:0,waiting:2,queued:7,processing:1,failed:0};
+ vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({enabled:true,progress:p}),{status:200})));
+ render(<PhotoProcessingProgress projectId={id} paused={false} watermarkEnabled watermarkSignature="v1" photos={[
+  {id:'1',projectId:id,processingState:'uploaded'},
+  {id:'2',projectId:id,processingState:'processing'},
+  {id:'3',projectId:id,processingState:'processing',displayFileId:'existing-display'},
+ ]}/>);
+ await waitFor(()=>expect(screen.getByText('Processing 11 photos')).toBeTruthy());
+ expect(screen.getAllByRole('status')).toHaveLength(1);
+ expect(screen.queryByRole('progressbar')).toBeNull();
+ expect(screen.queryByText(/Watermark processing/)).toBeNull();
+ cleanup();vi.unstubAllGlobals();
+});
