@@ -42,7 +42,7 @@ async function describeOriginal(file: string, raw: boolean) {
 
 // No DB mutations in the scratch callback. Even release/cleanup must succeed
 // before publication. A lost ACK is replayed with the same conditional keys.
-async function stage(job: Job, root: string, signal: AbortSignal) {
+async function stage(client: Client, job: Job, root: string, signal: AbortSignal) {
   const s = job.session
   const bucket = s.source_bucket_name, key = s.source_object_key, sourceBytes = Number(s.file_size_bytes)
   const raw = /\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$/i.test(s.file_name)
@@ -56,7 +56,7 @@ async function stage(job: Job, root: string, signal: AbortSignal) {
     throw new InvalidInput('Invalid direct source')
   const base = s.project_id + '/' + s.target_photo_id + '/'
   return withR2MediaScratch({
-    root, budget: createMediaScratchBudget(), jobId: s.id, bucket, key, sourceBytes, outputBytes,
+    root, budget: createMediaScratchBudget(client), jobId: s.id, bucket, key, sourceBytes, outputBytes,
     read: streamR2ScratchObject, signal,
     async process(file, ws) {
       const info = await describeOriginal(file, raw)
@@ -105,7 +105,7 @@ export async function processDirectUploadSession(client: Client, root: string, s
   const s = job.session
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(240000)])
   try {
-    const outputs = await stage(job, root, signal)
+    const outputs = await stage(client, job, root, signal)
     signal.throwIfAborted()
     const plan = publishNewUpload(s, s.target_photo_id)
       ? webPublishPlan(s.upload_category, publishStrategy(job.preferences)) : 'manual'
@@ -133,13 +133,13 @@ export async function runMediaWorker(signal: AbortSignal, once = false, requeste
     if (!(await client.query('select pg_try_advisory_lock(734992145::bigint) as ok')).rows[0].ok) return 'busy'
     sharp.concurrency(1)
     sharp.cache(false)
-    await recoverMediaScratch(root, createMediaScratchBudget())
+    await recoverMediaScratch(root, createMediaScratchBudget(client))
     let watermarkTurn = false
     const enabled = process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true'
     while (!stop.aborted) {
       const fs = await statfs(root)
       const pressure = Number(fs.bavail)*Number(fs.bsize) < MEDIA_SCRATCH_FREE_FLOOR + OUTPUT + MIB ||
-        (await createMediaScratchBudget().list()).length > 0
+        (await createMediaScratchBudget(client).list()).length > 0
       let result = pressure ? 'pressure' : 'idle'
       if (!pressure) {
         const first = enabled && watermarkTurn && !requested

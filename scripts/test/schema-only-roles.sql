@@ -1,0 +1,12 @@
+CREATE ROLE snapflare_restore_owner NOLOGIN NOINHERIT;
+CREATE ROLE anon;
+CREATE ROLE authenticated;
+CREATE ROLE service_role;
+CREATE ROLE supabase_admin;
+CREATE ROLE snapflare_bridge_login NOINHERIT LOGIN;
+CREATE ROLE snapflare_blink_worker NOINHERIT LOGIN;
+CREATE ROLE snapflare_photo_actions NOINHERIT LOGIN;
+GRANT anon TO snapflare_bridge_login;
+CREATE DATABASE snapflare_final OWNER snapflare_restore_owner TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER icu LOCALE 'en_US.UTF-8' ICU_LOCALE 'en-US';
+REVOKE ALL ON DATABASE snapflare_final FROM public;
+GRANT CONNECT ON DATABASE snapflare_final TO snapflare_bridge_login,snapflare_blink_worker,snapflare_photo_actions;

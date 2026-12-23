@@ -197,3 +197,22 @@ cannot be safely decoded fail the job. No implicit downgrade of resolution.
   env, previous release and data. A code rollback is not a storage rollback;
   see [GC guardrails](media-gc.md). Do not downgrade into destructive overwrite
   or image proxy behavior.
+
+## 2026-12-23 maintenance-preflight acceptance (no production writes)
+
+- The complete 28-table Germany PostgreSQL 17 schema-only export was restored on
+  an isolated local cluster and the public catalog (owners, ACL, constraints,
+  RLS) compared before migrations 01–11, after rollback 11–01, and after reapply.
+  The catalog comparisons and full-schema worker/AI synthetic fixtures passed.
+  Run `PG_BIN=/path/to/pg17/bin bash scripts/test/rehearse-schema-only.sh /absolute/path/to/trusted-schema-only.dump`.
+  The private export and credentials must never be committed. A fresh live
+  catalog/drained-upload check, backup, roles and grants still precede application.
+- To limit the 10-connection German cluster, share the media peer's serialized
+  client for scratch reservations and bound the web AI peer pool to one connection.
+  Full-schema fixtures and 139 unit, 17 UI, and TypeScript checks passed after
+  these changes. This does not substitute for production concurrency observation.
+- A dedicated randomly named synthetic 24×16 JPEG in the configured R2 bucket
+  passed signed PUT, checksum/HEAD/metadata, duplicate conditional PUT (412),
+  signed GET SHA, mismatched ETag DELETE (412), matching ETag DELETE and HEAD 404.
+  Only this synthetic object was touched; no user data was read or removed.
+  Keep actual GC in dry-run until the operator explicitly enables it.

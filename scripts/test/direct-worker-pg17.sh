@@ -18,11 +18,11 @@ CREATE ROLE anon NOLOGIN;
 GRANT CREATE ON SCHEMA public TO snapflare_restore_owner;
 SET ROLE snapflare_restore_owner;
 CREATE TABLE projects(id uuid PRIMARY KEY,visual_settings jsonb,project_assets jsonb);
-CREATE TABLE admin_users(id uuid PRIMARY KEY);
+CREATE TABLE admin_users(id uuid PRIMARY KEY,username text NOT NULL,password text NOT NULL);
 CREATE TABLE project_folders(id uuid PRIMARY KEY);
 CREATE TABLE photos(global_photo_id text PRIMARY KEY,upload_source text,folder_id uuid,project_id uuid REFERENCES projects(id),metadata jsonb DEFAULT '{}',is_published boolean DEFAULT false,original_file_id uuid,retouched_file_id uuid,updated_at timestamptz);
 CREATE TABLE photo_files(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),photo_id text REFERENCES photos(global_photo_id),branch_type text,version_no int,variant_type smallint DEFAULT 1,file_name text,original_file_name text,storage_provider text,bucket_name text,object_key text,mime_type text,file_size_bytes bigint,width int,height int,checksum_sha256 text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now(),processing_meta jsonb DEFAULT '{}',exif jsonb,UNIQUE(photo_id,branch_type,version_no,variant_type),UNIQUE(storage_provider,bucket_name,object_key));
-CREATE TABLE photo_file_copies(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),storage_key text,photo_file_id uuid REFERENCES photo_files(id));
+CREATE TABLE photo_file_copies(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),storage_key text,storage_provider text NOT NULL,photo_file_id uuid REFERENCES photo_files(id));
 CREATE TABLE project_events(id uuid PRIMARY KEY,project_id uuid,actor text,action text,photo_id text,file_name text);
 \i supabase/migrations/20260513033000_upload_sessions_direct_to_r2.sql
 ALTER TABLE upload_sessions ADD COLUMN upload_source text, ADD COLUMN customer_public_consent boolean;

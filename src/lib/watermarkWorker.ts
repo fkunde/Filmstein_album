@@ -69,7 +69,7 @@ export async function processWatermark(client:Client,root:string,shutdown:AbortS
     if (!key.startsWith(photo+'display/')) throw new Error('Only same-photo displays are allowed')
     const prefix=photo+'client-preview/'+job.generation
     const saved=await withR2MediaScratch({
-      root,budget:createMediaScratchBudget(),jobId:job.job_id,bucket:source.bucket,key,sourceBytes:Number(source.bytes),
+      root,budget:createMediaScratchBudget(client),jobId:job.job_id,bucket:source.bucket,key,sourceBytes:Number(source.bytes),
       outputBytes:64*1024*1024,read:streamR2ScratchObject,signal,
       async process(file,ws){
         code='render_failed'

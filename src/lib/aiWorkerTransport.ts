@@ -1,7 +1,7 @@
 import 'server-only'
 import {createHash, randomUUID} from 'node:crypto'
 import {isAbsolute} from 'node:path'
-import {Client} from 'pg'
+import {Pool,type PoolClient} from 'pg'
 import {S3Client,GetObjectCommand,HeadObjectCommand,PutObjectCommand} from '@aws-sdk/client-s3'
 import {getSignedUrl} from '@aws-sdk/s3-request-presigner'
 import type {PhotoJob} from './photoJobQueue'
@@ -30,21 +30,27 @@ export function identity(key:string,name:unknown,engine:unknown){
   check(key && typeof name==='string' && name.trim() && name.length<=128 && typeof engine==='string' && engine.trim() && engine.length<=128)
   return hash([key,name,engine])
 }
-export async function aiDB<T>(fn:(client:Client)=>Promise<T>){
+export async function aiDB<T>(fn:(client:PoolClient)=>Promise<T>){
   const host=process.env.SNAPFLARE_MEDIA_DB_SOCKET_DIR,database=process.env.SNAPFLARE_MEDIA_DB_NAME
   const port=Number(process.env.SNAPFLARE_MEDIA_DB_PORT || 5432)
   check(process.env.SNAPFLARE_DATABASE_MODE==='postgres' && process.env.SNAPFLARE_RETOUCH_DISABLED!=='1' &&
     host && isAbsolute(host) && database && /^[a-zA-Z0-9_]+$/.test(database) && Number.isInteger(port) && port>0 && port<65536)
-  const db=new Client({host,database,port,user:'snapflare_ai_api',connectionTimeoutMillis:3000,
-    statement_timeout:8000,query_timeout:10000,application_name:'snapflare-ai'})
+  // One bounded peer pool even when Next bundles multiple handlers separately.
+  const runtime=globalThis as typeof globalThis & {snapflareAiPeer?: {target:string;pool:Pool}}
+  const target=JSON.stringify([host,database,port])
+  runtime.snapflareAiPeer ??= {target,pool:new Pool({host,database,port,user:'snapflare_ai_api',
+    max:1,allowExitOnIdle:true,idleTimeoutMillis:10000,connectionTimeoutMillis:3000,
+    statement_timeout:8000,query_timeout:10000,application_name:'snapflare-ai'})}
+  check(runtime.snapflareAiPeer.target===target)
+  const db=await runtime.snapflareAiPeer.pool.connect()
+  let discard=false
   try {
-    await db.connect()
     await db.query('BEGIN')
     const result=await fn(db)
     await db.query('COMMIT')
     return result
-  } catch(e){await db.query('ROLLBACK').catch(()=>{});throw e}
-  finally {await db.end()}
+  } catch(e){await db.query('ROLLBACK').catch(()=>{discard=true});throw e}
+  finally {db.release(discard)}
 }
 function bucket(){
   const name=process.env.R2_BUCKET_NAME
@@ -131,7 +137,7 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
   fields(body,['workerName','engineVersion','leaseId','retouchedPhotos','cullDecisions','failedPhotoIds','deferredPhotoIds'])
   const lease=body.leaseId
   check(typeof lease==='string')
-  const read=async(db:Client):Promise<Task[]> => (await db.query('SELECT snapflare_ai.batch($1,$2) AS task',[lease,worker])).rows.map(x=>x.task)
+  const read=async(db:PoolClient):Promise<Task[]> => (await db.query('SELECT snapflare_ai.batch($1,$2) AS task',[lease,worker])).rows.map(x=>x.task)
   const tasks=await aiDB(read)
   check(tasks.length>0)
   const ids=new Set(tasks.map(t=>t.spec.photoId))

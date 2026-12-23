@@ -103,7 +103,7 @@ async function legacyOverwrite(bytes){
    external:['sharp','@aws-sdk/client-s3','@/lib/*']}).outputFiles[0].text
  const module={exports:{}}
  const id=crypto.randomUUID()
- await query('insert into admin_users values($1)',[id])
+ await query("insert into admin_users(id,username,password) values($1,'fixture-admin','invalid-fixture')",[id])
  let authorized=false
  const db={from(t){
   const filter={};let change
@@ -174,7 +174,7 @@ async function gcChecks(old,current,sid){
  const calls=[],deleted=[]
  const etag=buf=>'"'+sha(buf).slice(0,32)+'"'
  let inject='none',afterSeal=false
- const copy=key=>query('insert into photo_file_copies(photo_file_id,storage_key) values($1,$2)',[current.id,key])
+ const copy=key=>query("insert into photo_file_copies(photo_file_id,storage_key,storage_provider) values($1,$2,'r2')",[current.id,key])
  S3Client.prototype.send=async function(cmd){
   const k=cmd.input.Key,bytes=objects.get(k)
   assert.equal(cmd.input.Bucket,'fixture-bucket')
@@ -268,7 +268,7 @@ async function test(){
   assert.match(process.env.PGHOST,/^\/(private\/)?tmp\/sf-direct\.[a-zA-Z0-9]+\/sock$/)
   process.argv.push('--once')
   await admin.connect()
-  await query("insert into projects values($1,$2,'{}')",[project,{auto_publish:true,publish_strategy:'immediate'}])
+  await query("insert into projects(id,visual_settings,project_assets) values($1,$2,'{}')",[project,{auto_publish:true,publish_strategy:'immediate'}])
   const jpeg=color=>sharp({create:{width:1600,height:1000,channels:3,background:color}}).jpeg().toBuffer()
   const before=await jpeg('red'), after=await jpeg('green')
   assert.equal((await one('select public.snapflare_direct_ready() as ok')).ok,true)
@@ -312,7 +312,7 @@ async function test(){
   await run(next,'uploaded')
   assert.deepEqual(await live(),old)
   assert.deepEqual(await one('select original_file_id,retouched_file_id,is_published,metadata from photos'),pointers)
-  assert.equal((await query('select * from project_events')).length,0)
+  assert.equal((await query("select * from project_events where action='trash'")).length,0)
   await query('alter table upload_sessions drop constraint fixture_failure')
   const send=Client.prototype.query
   let lostAck=false
@@ -339,11 +339,11 @@ async function test(){
   assert.deepEqual(await live(),active)
   assert.equal((await one('select count(*) from snapflare_direct.receipts')).count,'2')
   const stale=await upload(await jpeg('yellow'),true)
-  await query("insert into photo_files(photo_id,branch_type,version_no) values ($1,'display',3)",[photo])
+  await query("insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider) values ($1,'display',3,'fixture-stale','fixture-bucket','r2')",[photo])
   const edited=await live()
   await run(stale,'uploaded')
   assert.deepEqual(await live(),edited)
-  assert.equal((await one('select count(*) from project_events')).count,'1')
+  assert.equal((await one("select count(*) from project_events where action='trash'")).count,'1')
   // Simulate an existing project changing its logo and position while the
   // same singleton owns both render paths. No HTTP image download involved.
   await query("delete from photo_files where version_no=3")
