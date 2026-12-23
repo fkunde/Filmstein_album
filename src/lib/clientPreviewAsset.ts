@@ -50,12 +50,13 @@ export async function buildWatermarkedClientPreviewStream(params: {
   // immutable local source and logo. Never accept dimensions from a client.
   sourceDimensions?: { width: number; height: number }
   overlayReuse?: WatermarkOverlayReuse
+  maxInputPixels?: number
 }) {
   const mode = params.mode ?? 'preview'
-  const normalizedSource = sharp(params.sourceBuffer, params.sourceDimensions ? {limitInputPixels:48_000_000} : {}).rotate()
-  const baseMeta = params.sourceDimensions ?? await normalizedSource.metadata()
-  const width = baseMeta.width || 1600
-  const height = baseMeta.height || 1200
+  const normalizedSource = sharp(params.sourceBuffer, {limitInputPixels:params.maxInputPixels??48_000_000}).rotate()
+  const meta = params.sourceDimensions ? undefined : await normalizedSource.metadata()
+  const width = params.sourceDimensions?.width ?? meta?.autoOrient?.width ?? meta?.width ?? 1600
+  const height = params.sourceDimensions?.height ?? meta?.autoOrient?.height ?? meta?.height ?? 1200
   const scale = clampWatermarkScale(Number(params.watermark.scale ?? 1))
   const opacity = clampWatermarkOpacity(Number(params.watermark.opacity ?? 1))
   const fallbackLogoMeta = params.logoAspectRatio && params.logoAspectRatio > 0
@@ -98,6 +99,7 @@ export async function buildWatermarkedClientPreview(params: {
   logoAspectRatio?: number
   watermark: WatermarkSettings
   mode?: 'preview' | 'download'
+  maxInputPixels?: number
 }) {
   const pipeline=await buildWatermarkedClientPreviewStream(params)
   return Buffer.from(await pipeline.toBuffer())

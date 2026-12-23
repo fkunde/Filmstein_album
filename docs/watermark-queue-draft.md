@@ -97,3 +97,17 @@ availability without decoding or compositing, and GET fails closed on failure.
 Both modes, including non-watermark, enforce published/share/password/folder
 access before storage; the legacy client-safe download forwarding accepts
 only share cookies and never forwards them to R2.
+
+### Interim web resource protection
+
+Legacy on-demand watermarked GETs are single-flight across a web process
+(no waiting requests); remote/local compressed input is bounded to 12MiB,
+Sharp to 24M input pixels, logo to 5MiB/8M pixels, and libvips cache disabled
+for that render. Unknown distinct-large metadata and oversized images return
+503 with `X-Large-Render-State: resource-limit`, while competing requests
+get `busy`/Retry-After. Legacy large output is not retained in the web
+memory cache. A true large request never falls back to smaller display bytes.
+Known same-HD originals instead use the already-current generated HD key.
+Non-watermarked responses stream their authorized source without whole-file
+buffers. This is a conservative compatibility guard, not a hard native-memory
+isolation boundary; large jobs above the limit require the capped media worker.

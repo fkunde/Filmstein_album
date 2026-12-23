@@ -12,6 +12,9 @@ import { createClient } from '@supabase/supabase-js'
 import sharp from 'sharp'
 import { getLatestVersionFiles, type PhotoFileRow } from '@/lib/photoVersions'
 import fs from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { Readable } from 'node:stream'
+import { hasLargeImage } from '@/lib/displayPolicy'
 import { buildLegacyCopyFromPhotoFile, isPhotoFileCopyRow, resolveCopyPublicUrl, selectReadableCopy } from '@/lib/photoFileCopies'
 import type { PhotoFileCopyRow } from '@/lib/photoFileCopies'
 import { buildWatermarkedClientPreview } from '@/lib/clientPreviewAsset'
@@ -46,6 +49,54 @@ const watermarkLogoInflightCache = new Map<string, Promise<{ buffer: Buffer | nu
 const originalCopyFailureCache = new Map<string, OriginalCopyFailureEntry>()
 const CACHE_TTL_MS = 1000 * 60 * 10
 const ORIGINAL_COPY_FAILURE_TTL_MS = 1000 * 60 * 30
+// Interim legacy route safety guard. Production queued HD doesn't enter this
+// path. Distinct oversized watermark renders are deferred to the capped media
+// worker once available; never decode an 8k/120MiB source in the web process.
+const WEB_RENDER_MAX_BYTES=12*1024*1024
+const WEB_RENDER_MAX_PIXELS=24_000_000
+let webRenderBusy=false
+async function boundedResponseBuffer(response:Response,limit:number) {
+  const size=Number(response.headers.get('content-length')||0)
+  if (size>limit) {await response.body?.cancel().catch(()=>undefined);throw new Error('Image exceeds web render byte limit')}
+  if (!response.body) throw new Error('Missing image body')
+  const reader=response.body.getReader(), chunks:Buffer[]=[]
+  let total=0
+  try {
+    for(;;){
+      const next=await reader.read()
+      if(next.done)break
+      total+=next.value.byteLength
+      if(total>limit)throw new Error('Image exceeds web render byte limit')
+      chunks.push(Buffer.from(next.value))
+    }
+    if(size>0&&total!==size)throw new Error('Truncated image response')
+    return Buffer.concat(chunks,total)
+  } finally {await reader.cancel().catch(()=>undefined);reader.releaseLock()}
+}
+async function boundedLocalBuffer(file:string) {
+  const stat=await fs.stat(file)
+  if(!stat.isFile()||stat.size>WEB_RENDER_MAX_BYTES)throw new Error('Image exceeds web render byte limit')
+  return boundedResponseBuffer(new Response(Readable.toWeb(createReadStream(file)) as ReadableStream<Uint8Array>,{headers:{'Content-Length':String(stat.size)}}),WEB_RENDER_MAX_BYTES)
+}
+function sizeOf(file?:PhotoFileRow) {
+  const read=(n:unknown)=>{const v=Number(n);return Number.isSafeInteger(v)&&v>0?v:undefined}
+  return {width:read(file?.width),height:read(file?.height),bytes:read((file as {file_size_bytes?:unknown}|undefined)?.file_size_bytes)}
+}
+function provenSameHd(version:NonNullable<ReturnType<typeof getLatestVersionFiles>>) {
+  const full=sizeOf(version.byBranch.original),display=sizeOf(version.byBranch.display)
+  return [full.width,full.height,full.bytes,display.width,display.height,display.bytes].every(Boolean)
+    && !hasLargeImage({full,display})
+}
+function canRenderInWeb(version:NonNullable<ReturnType<typeof getLatestVersionFiles>>,mode:'preview'|'download') {
+  const selected=mode==='download'?version.byBranch.original:version.byBranch.display
+  const size=sizeOf(selected)
+  // Metadata may be absent on old displays; actual byte/pixel limits still
+  // enforce those. Legacy large requires known dimensions and exact size.
+  if(mode==='download'&&(!size.width||!size.height||!size.bytes))return false
+  return Boolean(selected) && (size.bytes??0)<=WEB_RENDER_MAX_BYTES &&
+    (size.width??0)*(size.height??0)<=WEB_RENDER_MAX_PIXELS
+}
+
 
 function msSince(startedAt: number) {
   return Date.now() - startedAt
@@ -138,8 +189,8 @@ async function getNormalizedWatermarkLogoBuffer(input: {
       return { buffer: null, cacheHit: false, status: logoRes.status }
     }
 
-    const rawBuffer = Buffer.from(await logoRes.arrayBuffer())
-    const normalized = sharp(rawBuffer).rotate().ensureAlpha().resize({ width: 1200, withoutEnlargement: true })
+    const rawBuffer = await boundedResponseBuffer(logoRes,5*1024*1024)
+    const normalized = sharp(rawBuffer,{limitInputPixels:8_000_000}).rotate().ensureAlpha().resize({ width: 1200, withoutEnlargement: true })
     const metadata = await normalized.metadata()
     const normalizedBuffer = await normalized
       .png({ compressionLevel: 6, adaptiveFiltering: false })
@@ -237,7 +288,7 @@ async function readFromHolderProxy(url: string) {
   const readStartedAt = Date.now()
   const res = await fetch(url)
   if (!res.ok) return { buffer: null as Buffer | null, sourceReadMs: Date.now() - readStartedAt }
-  return { buffer: Buffer.from(await res.arrayBuffer()), sourceReadMs: Date.now() - readStartedAt }
+  return { buffer: await boundedResponseBuffer(res,WEB_RENDER_MAX_BYTES), sourceReadMs: Date.now() - readStartedAt }
 }
 
 async function loadPreferredImageSource(params: {
@@ -267,7 +318,7 @@ async function loadPreferredImageSource(params: {
     if (selectedDisplayCopy?.storage_provider === 'local' && selectedDisplayCopy.storage_key) {
       try {
         const readStartedAt = Date.now()
-        const buffer = await fs.readFile(selectedDisplayCopy.storage_key)
+        const buffer = await boundedLocalBuffer(selectedDisplayCopy.storage_key)
         return { buffer, sourceKey: selectedDisplayCopy.storage_key, sourceType: 'display-local' as const, fallbackMessage: null, timing: { sourceSelectMs, sourceReadMs: Date.now() - readStartedAt }, debug: { hasOriginalBranch: Boolean(params.latestVersion.byBranch.original), originalCopyCount: 0, selectedOriginalCopy: null, originalReadFailure: null } }
       } catch {
         const holderProxyUrl = buildHolderProxyRenderUrl({ holderPublicBaseUrl: params.holderPublicBaseUrl, currentRequestOrigin: params.currentRequestOrigin, photoId: params.photoId, mode: 'preview' })
@@ -285,7 +336,7 @@ async function loadPreferredImageSource(params: {
     const readStartedAt = Date.now()
     const res = await fetch(displayUrl)
     if (!res.ok) return { buffer: null, sourceKey: displayUrl, sourceType: 'display' as const, fallbackMessage: 'Failed to fetch display preview', timing: { sourceSelectMs, sourceReadMs: Date.now() - readStartedAt }, debug: { hasOriginalBranch: Boolean(params.latestVersion.byBranch.original), originalCopyCount: 0, selectedOriginalCopy: null, originalReadFailure: null } }
-    return { buffer: Buffer.from(await res.arrayBuffer()), sourceKey: displayUrl, sourceType: 'display' as const, fallbackMessage: null, timing: { sourceSelectMs, sourceReadMs: Date.now() - readStartedAt }, debug: { hasOriginalBranch: Boolean(params.latestVersion.byBranch.original), originalCopyCount: 0, selectedOriginalCopy: null, originalReadFailure: null } }
+    return { buffer: await boundedResponseBuffer(res,WEB_RENDER_MAX_BYTES), sourceKey: displayUrl, sourceType: 'display' as const, fallbackMessage: null, timing: { sourceSelectMs, sourceReadMs: Date.now() - readStartedAt }, debug: { hasOriginalBranch: Boolean(params.latestVersion.byBranch.original), originalCopyCount: 0, selectedOriginalCopy: null, originalReadFailure: null } }
   }
 
   const originalFile = params.latestVersion.byBranch.original
@@ -311,7 +362,7 @@ async function loadPreferredImageSource(params: {
     if (candidateCopy.storage_provider === 'local' && candidateCopy.storage_key) {
       try {
         const readStartedAt = Date.now()
-        const buffer = await fs.readFile(candidateCopy.storage_key)
+        const buffer = await boundedLocalBuffer(candidateCopy.storage_key)
         return { buffer, sourceKey: candidateCopy.storage_key, sourceType: 'local-original' as const, fallbackMessage: null, timing: { sourceSelectMs: msSince(selectionStartedAt), sourceReadMs: msSince(readStartedAt) }, debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: attemptedOriginalCopyDebug, originalReadFailure: null } }
       } catch (error) {
         const holderProxyUrl = buildHolderProxyRenderUrl({ holderPublicBaseUrl: params.holderPublicBaseUrl, currentRequestOrigin: params.currentRequestOrigin, photoId: params.photoId, mode: 'download' })
@@ -341,7 +392,7 @@ async function loadPreferredImageSource(params: {
       const readStartedAt = Date.now()
       const res = await fetch(originalUrl)
       if (res.ok) {
-        return { buffer: Buffer.from(await res.arrayBuffer()), sourceKey: originalUrl, sourceType: 'remote-original' as const, fallbackMessage: null, timing: { sourceSelectMs: msSince(selectionStartedAt), sourceReadMs: msSince(readStartedAt) }, debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: attemptedOriginalCopyDebug, originalReadFailure: null } }
+        return { buffer: await boundedResponseBuffer(res,WEB_RENDER_MAX_BYTES), sourceKey: originalUrl, sourceType: 'remote-original' as const, fallbackMessage: null, timing: { sourceSelectMs: msSince(selectionStartedAt), sourceReadMs: msSince(readStartedAt) }, debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: attemptedOriginalCopyDebug, originalReadFailure: null } }
       }
       originalReadFailure = `remote original fetch failed (${res.status})`
       if (res.status === 404 || res.status === 410) {
@@ -372,57 +423,7 @@ async function loadPreferredImageSource(params: {
       }
     : null)
 
-  const displayFile = params.latestVersion.byBranch.display
-  if (displayFile) {
-    const selectedDisplayCopy = selectReadableCopy(displayFile.file_copies?.length ? displayFile.file_copies : [buildLegacyCopyFromPhotoFile(displayFile)].filter(isPhotoFileCopyRow)).copy
-    if (selectedDisplayCopy?.storage_provider === 'local' && selectedDisplayCopy.storage_key) {
-      try {
-        const readStartedAt = Date.now()
-        const buffer = await fs.readFile(selectedDisplayCopy.storage_key)
-        return {
-          buffer,
-          sourceKey: selectedDisplayCopy.storage_key,
-          sourceType: 'display-fallback' as const,
-          fallbackMessage: 'High-resolution original unavailable, using highest available display version',
-          timing: { sourceSelectMs, sourceReadMs: Date.now() - readStartedAt },
-          debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: originalCopyDebug, originalReadFailure },
-        }
-      } catch {
-        const holderProxyUrl = buildHolderProxyRenderUrl({ holderPublicBaseUrl: params.holderPublicBaseUrl, currentRequestOrigin: params.currentRequestOrigin, photoId: params.photoId, mode: 'preview' })
-        if (holderProxyUrl) {
-          const proxied = await readFromHolderProxy(holderProxyUrl)
-          if (proxied.buffer) {
-            return {
-              buffer: proxied.buffer,
-              sourceKey: holderProxyUrl,
-              sourceType: 'display-holder-proxy' as const,
-              fallbackMessage: 'High-resolution original unavailable, using highest available display version',
-              timing: { sourceSelectMs, sourceReadMs: proxied.sourceReadMs },
-              debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: originalCopyDebug, originalReadFailure },
-            }
-          }
-        }
-        // continue to url fallback
-      }
-    }
-    const displayUrl = resolveCopyPublicUrl(selectedDisplayCopy)
-    if (displayUrl) {
-      const readStartedAt = Date.now()
-      const res = await fetch(displayUrl)
-      if (res.ok) {
-        return {
-          buffer: Buffer.from(await res.arrayBuffer()),
-          sourceKey: displayUrl,
-          sourceType: 'display-fallback' as const,
-          fallbackMessage: 'High-resolution original unavailable, using highest available display version',
-          timing: { sourceSelectMs, sourceReadMs: Date.now() - readStartedAt },
-          debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: originalCopyDebug, originalReadFailure },
-        }
-      }
-    }
-  }
-
-  return { buffer: null, sourceKey: '', sourceType: 'none' as const, fallbackMessage: 'High-resolution original unavailable, current preview is the highest available quality', timing: { sourceSelectMs, sourceReadMs: 0 }, debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: originalCopyDebug, originalReadFailure } }
+  return { buffer: null, sourceKey: '', sourceType: 'none' as const, fallbackMessage: 'Large original unavailable', timing: { sourceSelectMs, sourceReadMs: 0 }, debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: originalCopyDebug, originalReadFailure } }
 }
 
 async function hasPreferredImageSource(params: {
@@ -448,21 +449,49 @@ async function hasPreferredImageSource(params: {
     return head(resolveCopyPublicUrl(copy))
   }
   const copies=(file:PhotoFileRow)=>file.file_copies?.length ? file.file_copies : [buildLegacyCopyFromPhotoFile(file)].filter(isPhotoFileCopyRow)
-  if (params.mode==='download' && branch.original) {
-    for (const copy of orderReadableCopies(copies(branch.original)).filter(x=>!getCachedOriginalCopyFailure(x))) {
+  if (params.mode==='download') {
+    if(branch.original)for (const copy of orderReadableCopies(copies(branch.original)).filter(x=>!getCachedOriginalCopyFailure(x))) {
       if (await available(copy,'download')) return true
     }
+    return false
   }
   return branch.display ? available(selectReadableCopy(copies(branch.display)).copy,'preview') : false
+}
+
+async function streamUnwatermarked(params:{
+  mode:'preview'|'download',disposition:'inline'|'attachment',photoId:string,
+  latestVersion: NonNullable<ReturnType<typeof getLatestVersionFiles>>, request:NextRequest
+}) {
+  const file=params.mode==='download'?params.latestVersion.byBranch.original:params.latestVersion.byBranch.display
+  if(!file)return null
+  const copies=file.file_copies?.length?file.file_copies:[buildLegacyCopyFromPhotoFile(file)].filter(isPhotoFileCopyRow)
+  const ordered=params.mode==='download'?orderReadableCopies(copies):[selectReadableCopy(copies).copy].filter(isPhotoFileCopyRow)
+  const headers={'Content-Type':'image/jpeg','Content-Disposition':`${params.disposition}; filename*=UTF-8''${encodeURIComponent(params.photoId+'-'+params.mode+'.jpg')}`,'Cache-Control':'private, no-store','X-Watermark-Cache':'BYPASS'}
+  for(const copy of ordered) {
+    try {
+      if(copy.storage_provider==='local'&&copy.storage_key){
+        const info=await fs.stat(copy.storage_key)
+        if(info.isFile())return new Response(Readable.toWeb(createReadStream(copy.storage_key,{signal:params.request.signal})) as ReadableStream<Uint8Array>,{headers:{...headers,'Content-Length':String(info.size)}})
+      }
+      const url=resolveCopyPublicUrl(copy)
+      if(!url)continue
+      const result=await fetch(url,{signal:params.request.signal})
+      if(!result.ok||!result.body){await result.body?.cancel().catch(()=>undefined);continue}
+      const length=result.headers.get('content-length')
+      return new Response(result.body,{headers:{...headers,...(length?{'Content-Length':length}:{})}})
+    }catch{ /* Try next authorized original copy. Never use display as large. */ }
+  }
+  return null
 }
 
 async function buildClientImage(request: NextRequest, context: RouteContext, headOnly = false) {
   const requestStartedAt = Date.now()
   const debugEnabled = isDebugEnabled(request)
+  let releaseWebRender:(()=>void)|undefined
   try {
     const { id } = await context.params
     const supabase = getSupabaseAdmin()
-    const mode = request.nextUrl.searchParams.get('mode') === 'download' ? 'download' : 'preview'
+    let mode:'preview'|'download' = request.nextUrl.searchParams.get('mode') === 'download' ? 'download' : 'preview'
     const disposition = request.nextUrl.searchParams.get('disposition') === 'attachment' ? 'attachment' : 'inline'
 
     const { data: photoRow, error: photoError } = await supabase
@@ -509,6 +538,28 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       const access=extractFolderShareAccessConfig(folder)
       if (access.access_mode==='hidden' || (access.access_mode==='password_protected' &&
         (!access.password_hash || !isFolderShareAccessGranted(request,project,photoRow.folder_id,access.password_hash)))) return forbidden()
+    }
+
+    let selectedVersion:ReturnType<typeof getLatestVersionFiles>|undefined
+    const loadFiles=async()=>{
+      if(selectedVersion!==undefined)return selectedVersion
+      const { data: fileRows, error: fileError } = await supabase
+      .from('photo_files')
+      .select('id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at, file_size_bytes, width, height, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)')
+      .is("processing_meta->>bin_id",null)
+      .eq('photo_id', id)
+      .order('version_no', { ascending: false })
+      .order('created_at', { ascending: false })
+
+
+      if(fileError)throw new Error('Photo metadata unavailable')
+      selectedVersion=getLatestVersionFiles((fileRows??[]) as PhotoFileRow[])
+      return selectedVersion
+    }
+    if(mode==='download'){
+      const version=await loadFiles()
+      if(!version)return new Response(null,{status:404,headers:{'Cache-Control':'private, no-store'}})
+      if(provenSameHd(version))mode='preview'
     }
 
     if (mode === 'preview' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true') {
@@ -569,18 +620,13 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       holderPublicBaseUrl = typeof holderNodeRow?.public_base_url === 'string' ? holderNodeRow.public_base_url.replace(/\/+$/, '') : null
     }
 
-    const { data: fileRows, error: fileError } = await supabase
-      .from('photo_files')
-      .select('id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at, file_size_bytes, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)')
-      .is("processing_meta->>bin_id",null)
-      .eq('photo_id', id)
-      .order('version_no', { ascending: false })
-      .order('created_at', { ascending: false })
+    const latestVersion=await loadFiles()
+    if(!latestVersion)return new Response(null,{status:404,headers:{'Cache-Control':'private, no-store'}})
 
-    if (fileError) return Response.json({ error: fileError.message }, { status: 500 })
-
-    const latestVersion = getLatestVersionFiles((fileRows ?? []) as PhotoFileRow[])
-    if (!latestVersion) return Response.json({ error: 'No file found' }, { status: 404 })
+    // Fail before allocating/decoding a legacy full-size render which cannot
+    // fit a conservative web budget. Large preparation moves to the media
+    // worker; no silent resolution downgrade on this path.
+    if(watermarkEnabled&&!canRenderInWeb(latestVersion,mode))return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'5','X-Large-Render-State':'resource-limit'}})
 
     // Metadata-only preflight for legacy preview/full-size. A successful HEAD
     // verifies available source and logo metadata, not the success of future
@@ -599,6 +645,14 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       }
       return new Response(null,{headers:{'Content-Type':'image/jpeg','Cache-Control':'private, no-store'}})
     }
+    if(!watermarkEnabled) {
+      return (await streamUnwatermarked({mode,disposition,photoId:id,latestVersion,request}))
+        ?? new Response(null,{status:404,headers:{'Cache-Control':'private, no-store'}})
+    }
+    if(webRenderBusy)return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'3','X-Large-Render-State':'busy'}})
+    webRenderBusy=true;releaseWebRender=()=>{webRenderBusy=false}
+    // Avoid libvips retaining decoded image memory after this single render.
+    sharp.cache(false);sharp.concurrency(1)
     const source = await loadPreferredImageSource({ mode, photoId: id, latestVersion, currentRequestOrigin: resolvePublicRequestOrigin(request), holderPublicBaseUrl })
     const debugSourceMeta = Buffer.from(JSON.stringify(source.debug ?? {})).toString('base64url')
     if (!source.buffer) {
@@ -637,7 +691,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       sourceKey: source.sourceKey,
     })
 
-    const cached = watermarkedImageCache.get(cacheKey)
+    const cached = mode==='preview'?watermarkedImageCache.get(cacheKey):undefined
     if (cached && cached.expiresAt > Date.now()) {
       return new Response(headOnly ? null : new Uint8Array(cached.buffer), {
         headers: {
@@ -645,32 +699,6 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
           'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(cached.filename)}`,
           'Cache-Control': 'private, no-store',
           'X-Watermark-Cache': 'HIT',
-          'X-Image-Source': source.sourceType,
-          'X-Debug-Source-Meta': debugSourceMeta,
-          ...buildDebugHeaders(debugEnabled, {
-            'X-Debug-Preview-Path': 'client-render',
-            'X-Debug-Preview-Source-Url': source.sourceKey,
-            'X-Debug-Render-Mode': mode,
-            'X-Debug-Image-Source': source.sourceType,
-            'X-Debug-Watermark-Version': watermarkVersionSignature,
-            'X-Debug-Source-Select-Ms': source.timing?.sourceSelectMs,
-            'X-Debug-Source-Read-Ms': source.timing?.sourceReadMs,
-            'X-Debug-Watermark-Fetch-Ms': 0,
-            'X-Debug-Composite-Ms': 0,
-            'X-Debug-Total-Ms': msSince(requestStartedAt),
-          }),
-          ...(source.fallbackMessage ? { 'X-Image-Fallback': source.fallbackMessage } : {}),
-        },
-      })
-    }
-
-    if (!watermarkEnabled) {
-      return new Response(headOnly ? null : new Uint8Array(sourceBuffer), {
-        headers: {
-          'Content-Type': 'image/jpeg',
-          'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(`${id}-${mode}.jpg`)}`,
-          'Cache-Control': 'private, no-store',
-          'X-Watermark-Cache': 'BYPASS',
           'X-Image-Source': source.sourceType,
           'X-Debug-Source-Meta': debugSourceMeta,
           ...buildDebugHeaders(debugEnabled, {
@@ -724,6 +752,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         logoAspectRatio: logoResult.aspectRatio,
         watermark,
         mode,
+        maxInputPixels:WEB_RENDER_MAX_PIXELS,
       })
     } catch {
       return buildBypassResponse()
@@ -748,7 +777,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     }
 
     const filename = `${photoRow.global_photo_id}-${mode === 'download' ? 'watermarked-large' : 'watermarked-preview'}.jpg`
-    watermarkedImageCache.set(cacheKey, {
+    if(mode==='preview')watermarkedImageCache.set(cacheKey, {
       buffer: outputBuffer,
       contentType: 'image/jpeg',
       filename,
@@ -781,7 +810,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     })
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : 'Server error' }, { status: 500 })
-  }
+  } finally {releaseWebRender?.()}
 }
 
 export async function GET(request: NextRequest, context: RouteContext) {

@@ -8,17 +8,17 @@ const sign=vi.hoisted(()=>vi.fn())
 vi.mock('@/lib/watermarkProgressPg',()=>({requestCurrentPreview:queue,readReadyWatermarkPreviews:ready}))
 vi.mock('@/lib/r2/client',()=>({r2:{send:r2send}}))
 vi.mock('@aws-sdk/s3-request-presigner',()=>({getSignedUrl:sign}))
-const state=vi.hoisted(()=>({enabled:true,logo:'https://fixture.invalid/logo.png' as string|undefined,logoStatus:404,sourceCalls:0,logoCalls:0,projectExists:true,paused:false,published:true,folderId:null as string|null,folderMode:'public',methods:[] as string[],logoBytes:new Uint8Array(0) as Uint8Array}))
+const state=vi.hoisted(()=>({enabled:true,logo:'https://fixture.invalid/logo.png' as string|undefined,logoStatus:404,sourceCalls:0,logoCalls:0,projectExists:true,paused:false,published:true,folderId:null as string|null,folderMode:'public',methods:[] as string[],original:null as null|{id:string;width:number;height:number;file_size_bytes:number},display:{id:'display',width:4000,height:2600,file_size_bytes:1000},logoBytes:new Uint8Array(0) as Uint8Array}))
 vi.mock('@/lib/supabase/server',()=>({supabase:{from:(table:string)=>{
  const result=()=>table==='photos'?{data:{global_photo_id:'photo',project_id:'project',is_published:state.published,folder_id:state.folderId},error:null}:table==='projects'?{data:state.projectExists?{project_assets:state.logo?{watermark_logo:{url:state.logo}}:{},visual_settings:{watermark:{enabled:state.enabled},share_access:{paused:state.paused}}}:null,error:null}:table==='project_folders'?{data:{access_mode:state.folderMode},error:null}:table==='photo_files'?{data:[{id:'display',photo_id:'photo',branch_type:'display',version_no:1,object_key:'fixture'}],error:null}:{data:null,error:null}
  const chain:any={select:()=>chain,is:()=>chain,eq:()=>chain,order:()=>chain,maybeSingle:async()=>result(),then:(resolve:any,reject:any)=>Promise.resolve(result()).then(resolve,reject)};return chain
 }}}))
-vi.mock('@/lib/photoVersions',()=>({getLatestVersionFiles:()=>({versionNo:1,byBranch:{display:{id:'display'}}})}))
+vi.mock('@/lib/photoVersions',()=>({getLatestVersionFiles:()=>({versionNo:1,byBranch:{display:state.display,...(state.original?{original:state.original}:{})}})}))
 vi.mock('@/lib/photoFileCopies',()=>({buildLegacyCopyFromPhotoFile:()=>({storage_provider:'r2',storage_key:'fixture'}),isPhotoFileCopyRow:()=>true,selectReadableCopy:()=>({copy:{storage_provider:'r2',storage_key:'fixture'}}),resolveCopyPublicUrl:()=> 'https://fixture.invalid/source.jpg'}))
 import {GET,HEAD} from '../../app/api/photos/[id]/client-render/route'
 const context={params:Promise.resolve({id:'photo'})}
 beforeEach(()=>{
- state.enabled=true;state.logo='https://fixture.invalid/logo.png';state.logoStatus=404;state.sourceCalls=state.logoCalls=0;state.projectExists=true;state.paused=false;state.published=true;state.folderId=null;state.folderMode='public';state.methods=[]
+ state.enabled=true;state.logo='https://fixture.invalid/logo.png';state.logoStatus=404;state.sourceCalls=state.logoCalls=0;state.projectExists=true;state.paused=false;state.published=true;state.folderId=null;state.folderMode='public';state.methods=[];state.original=null;state.display={id:'display',width:4000,height:2600,file_size_bytes:1000}
  queue.mockReset();ready.mockReset();r2send.mockReset();sign.mockReset()
  vi.stubEnv('SNAPFLARE_POSTGREST_SOCKET','/fixture/private.sock')
  vi.stubGlobal('fetch',async(url:string,init?:RequestInit)=>{
@@ -118,4 +118,37 @@ it('paused share, hidden folder and missing password deny all client-render vari
  }
  expect(queue).not.toHaveBeenCalled();expect(ready).not.toHaveBeenCalled()
  expect(r2send).not.toHaveBeenCalled();expect(state.sourceCalls+state.logoCalls).toBe(0)
+})
+
+it('known same resolution/size large request resolves to current HD without original render',async()=>{
+ queueMode();state.original={id:'original',width:4000,height:2600,file_size_bytes:1000}
+ ready.mockResolvedValue(new Map([['photo',queuedKey]]))
+ r2send.mockResolvedValueOnce({ContentLength:3,ContentType:'image/jpeg'})
+ const res=await HEAD(new NextRequest('https://fixture.invalid/api/photos/photo/client-render?mode=download&disposition=attachment'),context)
+ expect(res.status).toBe(200);expect(r2send.mock.calls[0][0].input.Key).toBe(queuedKey)
+ expect(queue).not.toHaveBeenCalled();expect(state.sourceCalls+state.logoCalls).toBe(0)
+})
+it('large exceeding legacy web pixel/byte budget returns resource-limit before any source or logo read',async()=>{
+ state.original={id:'original',width:8000,height:6000,file_size_bytes:30*1024*1024}
+ const url='https://fixture.invalid/api/photos/photo/client-render?mode=download&disposition=attachment'
+ for(const method of [GET,HEAD]){
+  const res=await method(new NextRequest(url),context)
+  expect(res.status).toBe(503);expect(res.headers.get('x-large-render-state')).toBe('resource-limit')
+ }
+ expect(state.sourceCalls+state.logoCalls).toBe(0)
+})
+it('one legacy web renderer in flight and concurrent client requests fail before source read',async()=>{
+ let signalStart!:()=>void,release!:()=>void
+ const started=new Promise<void>(r=>{signalStart=r}), unblock=new Promise<void>(r=>{release=r})
+ vi.stubGlobal('fetch',async(url:string)=>{
+   if(String(url).includes('source.jpg')){state.sourceCalls++;signalStart();await unblock;return new Response('fixture')}
+   return new Response(null,{status:404})
+ })
+ const req=()=>new NextRequest('https://fixture.invalid/api/photos/photo/client-render?mode=preview')
+ const first=GET(req(),context)
+ await started
+ const second=await GET(req(),context)
+ expect(second.status).toBe(503);expect(second.headers.get('x-large-render-state')).toBe('busy')
+ expect(state.sourceCalls).toBe(1)
+ release();expect((await first).status).toBe(503)
 })
