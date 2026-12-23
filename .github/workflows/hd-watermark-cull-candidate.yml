@@ -55,6 +55,6 @@ jobs:
       - name: Synthetic Mac worker pipeline regressions
         run: |
           set -euo pipefail
-          for test in tests/python/test_display_jpeg_policy.py tests/python/test_worker_bounded.py tests/python/test_worker_combined_pipeline.py tests/python/test_worker_incremental.py tests/python/test_worker_real_culler.py tests/python/test_worker_throughput.py tests/python/test_worker_resource_budget.py; do
+          for test in tests/python/test_display_jpeg_policy.py tests/python/test_worker_bounded.py tests/python/test_worker_combined_pipeline.py tests/python/test_worker_incremental.py tests/python/test_worker_real_culler.py tests/python/test_worker_throughput.py tests/python/test_worker_resource_budget.py tests/python/test_worker_cull_cache.py; do
             /usr/bin/python3 "$test"
           done
