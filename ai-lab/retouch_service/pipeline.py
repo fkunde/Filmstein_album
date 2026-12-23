@@ -6,6 +6,7 @@ only touches `retouch_v3/` or this adapter — the HTTP API contract stays 100% 
 from __future__ import annotations
 
 import io
+from contextlib import nullcontext
 import threading
 import time
 from dataclasses import dataclass, field
@@ -165,7 +166,7 @@ class RetouchEngineAdapter:
                 self._sessions[session_id] = sess
             return sess
 
-    def process_bytes(self, image_bytes: bytes, opts: RetouchRequestOptions | None = None) -> RetouchResult:
+    def process_bytes(self, image_bytes: bytes, opts: RetouchRequestOptions | None = None, *, sync_turn: Any = None) -> RetouchResult:
         opts = opts or RetouchRequestOptions()
         t0 = time.perf_counter()
         rgb_u8, exif_meta = decode_bytes_to_srgb(image_bytes, max_edge=opts.max_edge)
@@ -194,10 +195,13 @@ class RetouchEngineAdapter:
         )
         t2 = time.perf_counter()
 
-        if opts.session_id:
-            sess = self._get_session(opts.session_id)
-            with self._lock:
-                params = sess.sync_params(rgb_u8, params, timestamp=opts.timestamp)
+        # Multiple independent retouches can decode/analyze/render concurrently,
+        # but SceneSyncSession must observe the original claim order.
+        with sync_turn if sync_turn is not None else nullcontext():
+            if opts.session_id:
+                sess = self._get_session(opts.session_id)
+                with self._lock:
+                    params = sess.sync_params(rgb_u8, params, timestamp=opts.timestamp)
         t3 = time.perf_counter()
 
         crop_saved = params.get("crop")

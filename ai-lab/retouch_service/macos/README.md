@@ -48,3 +48,26 @@ No installer invokes `--once` (which can claim a real job); the offline
 self-check contains no API call. GUI functionality and claim behavior use the
 same committed worker; live credentials and a synthetic authorized cloud
 album are a separate end-to-end test requiring explicit Start.
+
+## Throughput and resource panel
+
+- **下批领取** (1–12, default 3) is the pure-retouch server lease size. First
+  claim uses the legacy 3-item format; subsequent claims negotiate with
+  `capabilities.retouchBatchSizeMax`. An unsupported or rejecting backend
+  stays at the legacy size for this session.
+- **本机精修并发** (1–4, default 1) caps parallel full-resolution originals,
+  also bounded by installed RAM (8 GiB per slot). Decode/analyze/render/upload
+  can overlap, but scene-sync always runs in original claim order. Burst,
+  cull, and mixed work remain serial. OpenCV native threads are bounded when
+  parallel. Actual batch size/concurrency is displayed.
+- Both dropdowns write an atomic local file with only numeric
+  `retouchBatchSize` and `retouchConcurrency`; worker reloads before every
+  claim, so adjustment applies to the next batch without interrupting
+  active photos. No credential is stored with throughput settings.
+- Engine CPU is **100%=one logical core**; RAM is process-tree RSS (shared
+  pages may count more than once). Host CPU is **0–100% across all cores**;
+  host available memory is an approximate free + inactive/reclaimable
+  count. Samples are lightweight Darwin counters every 2 seconds.
+- Advertised lease deadlines guard starting new work and R2/control I/O.
+  If active rendering exceeds it, the normal backend lease recovery wins.
+  Increase local concurrency one step at a time; large images consume RAM.
