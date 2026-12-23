@@ -1,4 +1,6 @@
-export type DownloadVariant = 'original' | 'retouched-original' | 'current' | 'client-original'
+import {hasLargeImage} from './displayPolicy.ts'
+
+export type DownloadVariant = 'original' | 'retouched-original' | 'current' | 'client-original' | 'large'
 
 export type DownloadFileCandidate = {
   id: string
@@ -11,7 +13,13 @@ export type DownloadFileCandidate = {
   storage_provider?: string | null
   bucket_name?: string | null
   mime_type?: string | null
-  file_size_bytes?: number | null
+  file_size_bytes?: number | string | null
+  size?: number | string | null
+  width?: number | null
+  height?: number | null
+  derived_from?: string | null
+  upload_session_id?: string | null
+  processing_meta?: unknown
   created_at?: string | null
 }
 
@@ -35,6 +43,60 @@ function pickNewestByCreatedAt<T extends DownloadFileCandidate>(rows: T[]): T | 
   })[0]
 }
 
+function rowSize(row?:DownloadFileCandidate|null){
+  return {width:Number(row?.width)||undefined,height:Number(row?.height)||undefined,
+    bytes:Number(row?.file_size_bytes??row?.size)||undefined}
+}
+function provenance(row:DownloadFileCandidate){
+  const metadata=row.processing_meta&&typeof row.processing_meta==='object'?row.processing_meta as Record<string,unknown>:{}
+  return {derived:row.derived_from??metadata.derived_from,session:row.upload_session_id??metadata.session_id}
+}
+export function cameraOverwriteSessionId(row:DownloadFileCandidate):string|null {
+  const {derived,session}=provenance(row)
+  // Never label a materialized edit as the camera original, even if the
+  // original branch is the only one still live.
+  return !derived&&normalizeVersionNo(row)>1&&typeof session==='string'&&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session)?session:null
+}
+
+export type CameraOverwriteReceipt = {
+  id:string;project_id:string;target_photo_id:string|null;result_photo_id:string|null;
+  result_original_file_id:string|null;classification:string|null;upload_category:string|null;
+  upload_decision:string|null;upload_source:string|null;status:string|null
+}
+export function verifyCameraOverwrite(file:DownloadFileCandidate,projectId:string,receipt?:CameraOverwriteReceipt):boolean{
+  return Boolean(receipt&&receipt.id===cameraOverwriteSessionId(file)&&receipt.project_id===projectId&&
+    receipt.target_photo_id===file.photo_id&&receipt.result_photo_id===file.photo_id&&
+    receipt.result_original_file_id===file.id&&receipt.classification==='duplicate_original'&&
+    receipt.upload_category==='overwrite-original'&&receipt.upload_decision==='overwrite'&&
+    receipt.upload_source==='admin'&&receipt.status==='completed')
+}
+
+const RAW_EXTENSION=/\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$/i
+export function sourceDownloadName(file:DownloadFileCandidate,photoId:string){
+  const keyName=file.object_key?.split('/').pop()
+  if(file.branch_type==='raw'){
+    // A verified RAW row is never a JPEG, even if a legacy filename is
+    // missing or mislabeled. Preserve its actual recorded native suffix.
+    const real=[file.original_file_name,file.file_name,keyName].find(name=>name&&RAW_EXTENSION.test(name))
+    return real||`${photoId}.raw`
+  }
+  return file.original_file_name||file.file_name||keyName||`${photoId}.jpg`
+}
+
+/** Earliest *live* source only. If that first version contains no source, never
+ * silently fall forward to a different edit. Prefer camera JPEG when present;
+ * a RAW-only first version keeps its RAW bytes/filename. */
+export function firstCameraCandidate<T extends DownloadFileCandidate>(rows:T[]):StrictDownloadResolution<T>|null{
+  if(!rows.length)return null
+  const versionNo=Math.min(...rows.map(normalizeVersionNo))
+  const first=rows.filter(row=>normalizeVersionNo(row)===versionNo)
+  const file=pickNewestByCreatedAt(first.filter(row=>row.branch_type==='original'))
+    ??pickNewestByCreatedAt(first.filter(row=>row.branch_type==='raw'))
+  if(!file||provenance(file).derived)return null
+  return {file,versionNo,branch:file.branch_type||'original'}
+}
+
 /**
  * Strictly selects the requested file variant without silently falling back to
  * another version or branch (e.g. never returns v2 AI display when v1 original
@@ -43,6 +105,7 @@ function pickNewestByCreatedAt<T extends DownloadFileCandidate>(rows: T[]): T | 
 export function selectStrictDownloadFile<T extends DownloadFileCandidate>(
   rows: T[],
   variant: DownloadVariant,
+  verifiedCameraOverwrites?:ReadonlySet<string>,
 ): StrictDownloadResolution<T> | null {
   if (!rows.length) return null
 
@@ -71,8 +134,17 @@ export function selectStrictDownloadFile<T extends DownloadFileCandidate>(
   )
 
   if (variant === 'original') {
-    if (!firstOriginal) return null
-    return { file: firstOriginal, versionNo: firstVersionNo, branch: firstOriginal.branch_type || 'original' }
+    const source=firstCameraCandidate(rows)
+    if(!source || (source.versionNo!==1&&!verifiedCameraOverwrites?.has(source.file.id)))return null
+    return source
+  }
+
+  if(variant==='large'){
+    // Large is the currently selected photographic version, not RAW or an
+    // older original. Missing/unknown size information cannot prove a large.
+    const full=pickNewestByCreatedAt(latestRows.filter(row=>row.branch_type==='original'))
+    if(!full||!latestDisplay||!hasLargeImage({display:rowSize(latestDisplay),full:rowSize(full)}))return null
+    return {file:full,versionNo:latestVersionNo,branch:'original'}
   }
 
   if (variant === 'current') {

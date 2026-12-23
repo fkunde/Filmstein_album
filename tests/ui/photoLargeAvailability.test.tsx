@@ -23,5 +23,14 @@ it('admin keeps camera original even without separate large edit',()=>{
  const download=vi.fn(async()=>{})
  render(<PhotoDownloads client={false} photo={photo(hd)} download={download}/>)
  expect(screen.getByRole('button',{name:/Download camera original/})).toBeTruthy()
- expect(screen.queryByRole('button',{name:/Download large edit/})).toBeNull()
+ expect(screen.queryByRole('button',{name:/Download large image/})).toBeNull()
+})
+
+it('management large is an explicit current version option, not camera original',()=>{
+ const download=vi.fn(async()=>{})
+ const unedited={...photo({...hd,width:6000}),retouchedOriginalUrl:'original.jpg'}
+ render(<PhotoDownloads client={false} photo={unedited} download={download}/>)
+ fireEvent.click(screen.getByRole('button',{name:/Download large image/}))
+ fireEvent.click(screen.getByRole('button',{name:/Download camera original/}))
+ expect(download.mock.calls).toEqual([['large'],['original']])
 })

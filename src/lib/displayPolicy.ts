@@ -23,3 +23,9 @@ export function hasLargeImage(sizes?: {display: ImageSize; full: ImageSize}): bo
   return ((full.bytes ?? 0) > HD_MAX_BYTES || edge(full) > HD_MAX_EDGE)
     && (full.bytes ?? 0) !== (display.bytes ?? 0) && Boolean(display.bytes)
 }
+
+/** Batch options are based on selected photos only, never unselected album
+ * contents. Older responses without the authoritative flag use size metadata. */
+export function hasSelectedLargeImage(photos:readonly {id:string;hasLargeImage?:boolean;sizes?:{display:ImageSize;full:ImageSize}}[],selectedIds:ReadonlySet<string>){
+  return photos.some(photo=>selectedIds.has(photo.id)&&(photo.hasLargeImage??hasLargeImage(photo.sizes)))
+}

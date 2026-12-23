@@ -370,7 +370,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
     }
   }
 
-  const openDownload = async (variant: "current" | "retouched-original" | "original" | "client-display" | "client-original") => {
+  const openDownload = async (variant: "current" | "large" | "retouched-original" | "original" | "client-display" | "client-original") => {
     const url = clientDownloadMode
       ? `/api/photos/${photo.id}/client-render?mode=${variant === 'client-display' ? 'preview' : 'download'}&disposition=attachment&v=${imageRevision}&wv=${encodeURIComponent(watermarkVersionSignature)}`
       : `/api/photos/${photo.id}/download?variant=${variant}`;

@@ -60,3 +60,19 @@ export async function readReadyWatermarkPreviews(entries: readonly {projectId:st
   }
   return result
 }
+
+/** Server-only, read-only management batch lookup. Caller MUST first verify
+ * each photo's project access; this intentionally does not require public
+ * publication and is never used in a client-safe request. */
+export async function readReadyManagementWatermarkPreviews(entries:readonly {projectId:string;photoId:string;signature:string;sourceFileId:string}[]){
+  const result=new Map<string,string>()
+  for(let i=0;i<entries.length;i+=50){
+    const rows=entries.slice(i,i+50)
+    if(rows.some(x=>x.signature.length>4096))throw Error('Invalid watermark signature')
+    const query=await database().query(
+      'select x.photo_id, snapflare_watermark.admin_current_preview(x.project_id::uuid,x.photo_id,x.signature,x.source_file_id::uuid) as key from jsonb_to_recordset($1::jsonb) as x(project_id text,photo_id text,signature text,source_file_id text)',
+      [JSON.stringify(rows.map(x=>({project_id:x.projectId,photo_id:x.photoId,signature:x.signature,source_file_id:x.sourceFileId})))])
+    for(const row of query.rows)if(typeof row.key==='string')result.set(row.photo_id,row.key)
+  }
+  return result
+}

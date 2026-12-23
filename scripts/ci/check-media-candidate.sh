@@ -16,7 +16,7 @@ for suite in deploy migration; do
 done
 python3 -m unittest discover -s tests/python -p 'test_worker*.py'
 python3 ai-lab/retouch_service/test_service.py
-for suite in upload-race media-scratch media-scratch-process watermark-queue direct-worker; do
+for suite in upload-race media-scratch media-scratch-process watermark-queue admin-watermark-preview direct-worker; do
   echo "PG17: $suite"
   bash "scripts/test/$suite-pg17.sh"
 done

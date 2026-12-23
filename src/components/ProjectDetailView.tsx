@@ -1,7 +1,7 @@
 "use client";
 
 import {publishStrategy} from "@/lib/publishStrategy"
-import {hasLargeImage} from "@/lib/displayPolicy"
+import {hasSelectedLargeImage} from "@/lib/displayPolicy"
 import {downloadPhotoZip} from "@/lib/browserBulkDownload"
 import { useTranslator } from "@/i18n/client";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
@@ -217,6 +217,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   useEffect(() => () => bulkDownloadAbort.current?.abort(), [projectId]);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [downloadChoiceOpen, setDownloadChoiceOpen] = useState(false);
+  const [includeWatermark,setIncludeWatermark]=useState(false);
   const [batchMoreOpen, setBatchMoreOpen] = useState(false);
   const [deleteFoldersConfirmOpen, setDeleteFoldersConfirmOpen] = useState(false);
   const [deletingFolders, setDeletingFolders] = useState(false);
@@ -951,7 +952,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     bulkDownloadAbort.current = controller;
     setDownloadingBatch(true);
     try {
-      const result = await downloadPhotoZip({photoIds:Array.from(selectedPhotoIds),variant},controller.signal);
+      const result = await downloadPhotoZip({photoIds:Array.from(selectedPhotoIds),variant,includeWatermark:variant!=='original'&&includeWatermark},controller.signal);
       toast({variant:"success",title:tr(result==='saved'?"Download completed":"Download started")});
       setDownloadChoiceOpen(false);
     } catch (error) {
@@ -2128,7 +2129,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 ) : null}
 
                 <button type="button" className="inline-flex min-h-9 items-center gap-1 rounded-sm px-2 text-[13px] hover:bg-white/15" disabled={downloadingBatch}
-                  onClick={() => {setBatchMoreOpen(false); setDownloadChoiceOpen(true)}}>
+                  onClick={() => {setBatchMoreOpen(false); setIncludeWatermark(false); setDownloadChoiceOpen(true)}}>
                   <Download size={15} className="hidden sm:block" />{tr("Download")}
                 </button>
                 <div className="relative">
@@ -2857,9 +2858,13 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
           <div className="sf-dialog-in w-full max-w-md rounded-2xl border border-border bg-card p-5 shadow-2xl">
             <h3 className="text-base font-semibold text-foreground">{tr("Batch Download")}</h3>
 
+            <label className="mt-3 flex items-start gap-2 text-sm text-foreground">
+              <input type="checkbox" className="mt-0.5 accent-primary" checked={includeWatermark} onChange={e=>setIncludeWatermark(e.target.checked)} disabled={downloadingBatch}/>
+              <span>{tr("Include watermark")}<span className="block text-xs text-muted-foreground">{tr("Camera originals are never watermarked.")}</span></span>
+            </label>
             <div className="mt-4 grid gap-2">
               <Button type="button" onClick={() => void handleBatchDownload('preview')} disabled={downloadingBatch}>{tr("Download HD")}</Button>
-              {photos.some(photo=>selectedPhotoIds.has(photo.id)&&(photo.hasLargeImage??hasLargeImage(photo.sizes)))&&<Button type="button" variant="outline" onClick={() => void handleBatchDownload('full')} disabled={downloadingBatch}>{tr("Download large image")}</Button>}
+              {hasSelectedLargeImage(photos,selectedPhotoIds)&&<Button type="button" variant="outline" onClick={() => void handleBatchDownload('full')} disabled={downloadingBatch}>{tr("Download large image")}</Button>}
               <Button type="button" variant="outline" onClick={() => void handleBatchDownload('original')} disabled={downloadingBatch}>{tr("Download camera original")}</Button>
               <Button type="button" variant="ghost" onClick={() => {if(downloadingBatch)bulkDownloadAbort.current?.abort();else setDownloadChoiceOpen(false)}}>{tr("Cancel")}</Button>
             </div>

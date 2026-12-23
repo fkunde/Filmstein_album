@@ -1,5 +1,5 @@
 import { MAX_BULK_FILES, planZip, readableChunks, zipChunks, type ZipEntry } from './streamingZip'
-export type BulkRequest = {photoIds:string[];clientSafe?:boolean;variant?:'preview'|'full'|'original'}
+export type BulkRequest = {photoIds:string[];clientSafe?:boolean;includeWatermark?:boolean;variant?:'preview'|'full'|'original'}
 type PlanItem=ZipEntry&{photoId:string;fileId:string}
 type DownloadPlan={entries:PlanItem[];directAvailable:boolean;totalBytes:number}
 type LinkItem=PlanItem&{url:string}

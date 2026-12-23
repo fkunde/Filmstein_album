@@ -80,6 +80,7 @@ const PhotoCard = ({
   const openDownload = async (
     variantName:
       | "current"
+      | "large"
       | "retouched-original"
       | "original"
       | "client-display"

@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import sharp from 'sharp'
-import {HD_MAX_BYTES, fitsHd, hasLargeImage} from '../src/lib/displayPolicy.ts'
+import {HD_MAX_BYTES, fitsHd, hasLargeImage,hasSelectedLargeImage} from '../src/lib/displayPolicy.ts'
 import {encodeDisplayJpeg} from '../src/lib/displayJpeg.ts'
 import {reuseMatchingJpeg} from '../src/lib/jpegReuse.ts'
 import {renderScratchDisplay} from '../src/lib/mediaScratchRender.ts'
@@ -55,4 +55,13 @@ test('4000px exact and below reuse entropy; same-size oversized inputs are recom
   assert.equal(await reuseMatchingJpeg(long,await sharp(long).metadata(),'4000'),null)
   assert.deepEqual(await dims(await encodeDisplayJpeg(long,'4000')),[4000,333])
  }finally{await rm(dir,{recursive:true})}
+})
+
+test('bulk availability checks only selected authoritative large flags or known sizes',()=>{
+ const photos=[{id:'large',hasLargeImage:true},{id:'small',hasLargeImage:false},{id:'unknown'},
+  {id:'same-res-large',sizes:{full:{width:4000,height:2000,bytes:HD_MAX_BYTES+1},display:{width:4000,height:2000,bytes:1000}}}]
+ assert.equal(hasSelectedLargeImage(photos,new Set(['small','unknown'])),false)
+ assert.equal(hasSelectedLargeImage(photos,new Set(['small','large'])),true)
+ assert.equal(hasSelectedLargeImage(photos,new Set(['small','same-res-large'])),true)
+ assert.equal(hasSelectedLargeImage(photos,new Set()),false)
 })
