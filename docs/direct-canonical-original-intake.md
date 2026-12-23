@@ -101,3 +101,29 @@ changed during either test.
 - User-facing speed measurement compares direct output phases and total
   transmitted bytes; no claimed improvement until end-to-end measurement.
 
+
+
+## Isolated production canary gate
+
+Keep `SNAPFLARE_R2_DIRECT_CANONICAL=disabled`. Only on an explicit
+operator-approved synthetic test, set the server-side (never NEXT_PUBLIC)
+`SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID` to the canonical lowercase
+UUIDv4 of a brand-new private synthetic project created through
+`POST /api/projects`. Do not reuse a customer album or set the global flag
+during the test. The gate requires an exact project match, valid UUIDv4,
+client opt-in and normal authentication/project management permission. It
+does not bypass the scoped RPC. Empty/malformed/mismatched values fail closed
+to the legacy transport; existing authorized bound sessions remain immutable
+on retries with the gate removed. Remove the test-project setting once the
+synthetic verification has finished, keeping the global flag disabled until
+approval of the entire gate.
+
+Use synthetic JPEGs only. Poll the session to completion, compare exact
+receipt/canonical ledger and registered source keys, provider SHA and
+downloaded SHA, compare old client behavior, and ensure the stage GC never
+selects the final key. Cleanup only the exact disposable project using its
+normal authorized delete API after verifying every referenced storage key
+belongs to that project and no other references exist. Verify deletion and
+HEAD of the exact objects, never perform a broad R2 prefix delete. Keep
+the immutable provenance ledger; never remove a failed/unregistered source
+automatically. Do not copy tokens or presigned URLs into logs.

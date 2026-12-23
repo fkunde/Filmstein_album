@@ -27,7 +27,14 @@ export async function POST(req: Request) {
       ? body.displayPreset
       : '4000'
     const uploadDecision = body?.uploadDecision === 'overwrite' || body?.uploadDecision === 'skip' ? body.uploadDecision : null
-    const canonicalRequested = body?.directCanonicalOriginal === true && process.env.SNAPFLARE_R2_DIRECT_CANONICAL === 'enabled'
+    // Server-only canary gates one exact project without enabling all capable clients.
+    // The usual authentication and project-management permission checks still apply.
+    const canonicalTestProject = process.env.SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID
+    const canonicalCanary = typeof canonicalTestProject === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(canonicalTestProject)
+      && projectId === canonicalTestProject
+    const canonicalRequested = body?.directCanonicalOriginal === true
+      && (process.env.SNAPFLARE_R2_DIRECT_CANONICAL === 'enabled' || canonicalCanary)
     if(canonicalRequested && !/^[a-f0-9]{64}$/.test(checksumSha256))
       return Response.json({success:false,error:'Invalid original checksum'},{status:400})
     const requestId = typeof body?.requestId === 'string' ? body.requestId.trim().toLowerCase() : ''

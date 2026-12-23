@@ -1,8 +1,8 @@
 import {beforeEach,expect,it,vi} from 'vitest'
 import {S3Client} from '@aws-sdk/client-s3'
-const s=vi.hoisted(()=>({row:null as any,head:null as null|{bytes:number;checksum?:string},requestedHeads:[] as any[],binds:0,loseBind:false}))
+const s=vi.hoisted(()=>({row:null as any,head:null as null|{bytes:number;checksum?:string},requestedHeads:[] as any[],binds:0,loseBind:false,canManageProject:true}))
 vi.mock('@/lib/auth/session',()=>({requireAdminApiAuth:async()=>({id:'admin-test',username:'fixture'})}))
-vi.mock('@/lib/auth/projectPermissions',()=>({getProjectPermissionContext:async()=>({exists:true,canManageProject:true})}))
+vi.mock('@/lib/auth/projectPermissions',()=>({getProjectPermissionContext:async()=>({exists:true,canManageProject:s.canManageProject})}))
 vi.mock('@/lib/uploadClaimReadiness',()=>({uploadClaimsReady:async()=>true}))
 vi.mock('@/lib/uploadDirect',()=>({
  analyzeUploadMetadata:async()=>({classification:'new_original',reason:'no matching rule'}),
@@ -48,7 +48,7 @@ import {POST as complete} from '../../app/api/upload/direct/complete/route'
 const P='00000000-0000-4000-8000-000000000001', SID='00000000-0000-4000-8000-000000000002', sha='a'.repeat(64),b64=Buffer.from(sha,'hex').toString('base64')
 const body={projectId:P,requestId:SID,fileName:'test.jpg',mimeType:'image/jpeg',fileSizeBytes:123,checksumSha256:sha}
 const req=(value:unknown)=>new Request('http://local.test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value)})
-beforeEach(()=>{s.row=null;s.head=null;s.requestedHeads=[];s.binds=0;s.loseBind=false;vi.stubEnv('R2_BUCKET_NAME','fixture-bucket');vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL','disabled')})
+beforeEach(()=>{s.row=null;s.head=null;s.requestedHeads=[];s.binds=0;s.loseBind=false;s.canManageProject=true;vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID','');vi.stubEnv('R2_BUCKET_NAME','fixture-bucket');vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL','disabled')})
 it('disabled feature and legacy clients use legacy staging',async()=>{
  let res=await init(req({...body,directCanonicalOriginal:true}));expect(res.status).toBe(200)
  expect((await res.json()).data.headers).toEqual({'Content-Type':'image/jpeg'})
@@ -101,4 +101,28 @@ it('lost canonical binding response does not fall back to mutable staging, same 
  const retry=await init(req({...body,directCanonicalOriginal:true}));expect(retry.status).toBe(200)
  expect((await retry.json()).data.headers).toMatchObject({'If-None-Match':'*','x-amz-checksum-sha256':b64})
  expect(s.binds).toBe(2)
+})
+
+it('canary enables capability only for exact valid project UUID, never without project permission',async()=>{
+ const requested={...body,directCanonicalOriginal:true}
+ for(const testId of ['', 'invalid-id', P.toUpperCase().replace('0001','000A'), '00000000-0000-4000-8000-000000000003', P+',other']){
+  s.row=null;vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID',testId)
+  const res=await init(req(requested));expect(res.status).toBe(200)
+  expect((await res.json()).data.headers).toEqual({'Content-Type':'image/jpeg'})
+ }
+ expect(s.binds).toBe(0)
+ vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID',P)
+ s.row=null;s.canManageProject=false
+ expect((await init(req(requested))).status).toBe(403)
+ expect(s.row).toBeNull();expect(s.binds).toBe(0)
+ s.canManageProject=true
+ const res=await init(req(requested));expect(res.status).toBe(200)
+ expect((await res.json()).data.headers).toMatchObject({'If-None-Match':'*','x-amz-checksum-sha256':b64})
+ expect(s.binds).toBe(1)
+ vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID','')
+ const retry=await init(req(requested));expect(retry.status).toBe(200)
+ expect((await retry.json()).data.headers).toMatchObject({'If-None-Match':'*','x-amz-checksum-sha256':b64})
+ s.row=null;vi.stubEnv('SNAPFLARE_R2_DIRECT_CANONICAL_TEST_PROJECT_ID',P)
+ const legacy=await init(req(body));expect(legacy.status).toBe(200)
+ expect((await legacy.json()).data.headers).toEqual({'Content-Type':'image/jpeg'})
 })
