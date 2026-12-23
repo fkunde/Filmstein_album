@@ -24,7 +24,7 @@ export async function POST(req: Request) {
     if(!permission.exists)return Response.json({success:false,error:'Project not found'},{status:404})
     if(!permission.canManageProject)return Response.json({success:false,error:'Forbidden'},{status:403})
     const matches=await prefetchUploadChecksums(projectId,items.map(item=>item.checksumSha256))
-    const results=await analyzeUploadBatch(items,item=>analyzeUploadMetadata({projectId,...item,...(matches?.has(item.checksumSha256) ? {prefetchedDuplicate:matches.get(item.checksumSha256)} : {})}))
+    const results=await analyzeUploadBatch(items,item=>analyzeUploadMetadata({projectId,...item,...(matches !== null ? {prefetchedDuplicate:matches.get(item.checksumSha256) ?? null} : {})}))
     return Response.json({success:true,results})
   } catch {return Response.json({success:false,error:'Analysis unavailable'},{status:500})}
 }

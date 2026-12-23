@@ -9,7 +9,7 @@ export async function runDirectUpload(t:UploadTransport):Promise<'queued'|'dupli
     for(let n=0;n<3;n++) {
       try {
         last=await fn()
-        const retryable=last.status>=500 || last.status===429 || (initializing && last.body?.code==='SESSION_INITIALIZING')
+        const retryable=last.status>=500 || last.status===429 || (initializing && ['SESSION_INITIALIZING','EXACT_UPLOAD_PENDING'].includes(last.body?.code ?? ''))
         if(!retryable || n===2) return last
       } catch(error) { if(n===2) throw error }
       await t.sleep(250*(n+1))
