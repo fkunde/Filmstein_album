@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ListFilter, Check, ChevronDown, Copy, ChevronRight, KeyRound, Laptop, Loader2, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
 import { useTranslator } from "@/i18n/client";
 import { useToast } from "@/components/ui/ToastProvider";
+import { AI_SCOPED_REFRESH_LIMIT, idsLeavingAiQueue } from "@/lib/aiProgressRefresh";
 import { DEFAULT_AI_RETOUCH_CONFIG, uploadActions } from "@/lib/aiRetouchConfig";
 import type { Photo, ProjectAiRetouchConfig } from "@/data/mockData";
 
@@ -91,7 +92,7 @@ export default function AiRetouchPanel({
   groupName: string;
   strategy: import("@/lib/publishStrategy").PublishStrategy;
   onPending: (ids: string[]) => void;
-  onRefresh: () => Promise<void> | void;
+  onRefresh: (ids?: string[], signal?: AbortSignal) => Promise<void> | void;
   openTriggerRef?: React.MutableRefObject<((mode?: Mode) => void) | null>;
   canManageWorkerKey?: boolean;
   onOnlineChange?: (online: boolean) => void;
@@ -110,6 +111,8 @@ export default function AiRetouchPanel({
   const [keyBusy, setKeyBusy] = useState(false);
   const [copiedField, setCopiedField] = useState<string>("");
   const pendingCount = useRef(0);
+  const previousPending = useRef<string[]>([]);
+  const pendingRefresh = useRef(new Map<string, number>());
   const [stats, setStats] = useState<Stats | null>(null);
   const [jobs, setJobs] = useState<QueueJob[]>([]);
   const [jobLimit, setJobLimit] = useState(50);
@@ -185,7 +188,7 @@ export default function AiRetouchPanel({
         setStats(data.stats);
         setConfig(data.config);
       }
-      return { pending: Number(data.stats.pending), online: data.serviceHealth?.online === true, paused: data.serviceHealth?.disabled === true };
+      return { pending: Number(data.stats.pending), pendingIds: Array.isArray(data.pendingIds) ? data.pendingIds.filter((x: unknown): x is string => typeof x === "string") as string[] : [], online: data.serviceHealth?.online === true, paused: data.serviceHealth?.disabled === true };
     },
     [endpoint, tr, onPending, onOnlineChange, open, tab],
   );
@@ -201,13 +204,41 @@ export default function AiRetouchPanel({
       try {
         const latest = await read(controller.signal, progressOnly);
         if (!latest) return;
-        if (latest.pending < pendingCount.current && !latest.pending) {
-          void onRefresh();
-          if (open && progressOnly) await read(controller.signal);
+        if (controller.signal.aborted) return;
+        const prior = previousPending.current;
+        for (const id of latest.pendingIds) pendingRefresh.current.delete(id);
+        for (const id of idsLeavingAiQueue(prior, latest.pendingIds)) {
+          if (!pendingRefresh.current.has(id)) pendingRefresh.current.set(id, 0);
+        }
+        previousPending.current = latest.pendingIds;
+        const reachedZero = latest.pending < pendingCount.current && !latest.pending;
+        pendingCount.current = latest.pending;
+        if (!document.hidden) {
+          const batch = [...pendingRefresh.current.keys()].slice(0, AI_SCOPED_REFRESH_LIMIT);
+          if (batch.length) {
+            // One scoped request per visible polling cycle; no whole-album
+            // reload for each result, and retry a failed metadata fetch twice.
+            try {
+              await onRefresh(batch, controller.signal);
+              for (const id of batch) pendingRefresh.current.delete(id);
+            } catch {
+              if (controller.signal.aborted) return;
+              for (const id of batch) {
+                const attempts = (pendingRefresh.current.get(id) ?? 0) + 1;
+                if (attempts >= 3) pendingRefresh.current.delete(id);
+                else pendingRefresh.current.set(id, attempts);
+              }
+            }
+          } else if (reachedZero && !prior.length) {
+            // Preserve the single final fallback for a run that began and
+            // ended before its pending IDs were ever visible in a poll.
+            await onRefresh(undefined, controller.signal);
+          }
+          if (reachedZero && open && progressOnly) await read(controller.signal);
         }
         if (controller.signal.aborted) return;
-        pendingCount.current = latest.pending;
-        timer = setTimeout(() => void sync(true), open && latest.pending && latest.online ? 5000 : 15000);
+        const active = latest.pending > 0 && latest.online;
+        timer = setTimeout(() => void sync(true), active || pendingRefresh.current.size ? 5000 : 15000);
       } catch {
         if (!controller.signal.aborted) {
           setOnline(false);
