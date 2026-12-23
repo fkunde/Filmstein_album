@@ -12,3 +12,9 @@ SELECT count(*) AS duplicate_photo_groups FROM (SELECT project_id, matched_photo
 ```
 
 Both must be zero; investigate live writers and stuck sessions, never blindly delete. The migration fails if either changes before index creation. Rollback after freezing writers: `DROP INDEX IF EXISTS public.upload_sessions_active_project_checksum_uq; DROP INDEX IF EXISTS public.upload_sessions_active_project_match_uq; DROP INDEX IF EXISTS public.photo_files_active_checksum_idx; DROP INDEX IF EXISTS public.photo_files_active_original_name_idx;` This removes guards, so parallel transport must be disabled first. Prior backups and recovery are required.
+
+## Atomic claim candidate
+
+`20261223020000_upload_atomic_claim.sql` follows the first migration. It installs an invoker-rights trigger taking a project/checksum transaction advisory lock, checking active sessions **before** checking existing non-binned photo files, then allowing the original insert only if neither exists. It does not grant any role access. If the inserting role cannot read the required tables, inserts fail closed. Rollback, with writers frozen: `DROP TRIGGER IF EXISTS snapflare_guard_upload_claim_v1 ON public.upload_sessions; DROP FUNCTION IF EXISTS public.snapflare_guard_upload_claim_v1();` then use the first migration's rollback only after disabling parallel transport.
+
+This is not yet a full cross-entry-point proof: the legacy direct upload route and any writer that inserts photo files outside upload sessions must be brought under the same claim protocol. Do not enable five-way upload or deploy until legacy writer coordination, correct API error mapping, and route-level recovery tests pass. No permanent completed-session checksum reservation is used, so an actually deleted/binned asset is not blocked forever solely by history.

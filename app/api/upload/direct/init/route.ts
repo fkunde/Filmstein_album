@@ -145,6 +145,7 @@ export async function POST(req: Request) {
 
     if (insertError || !insertedSession) {
       if (insertError?.code === '23505') {
+        if(insertError.message === 'checksum already exists') return Response.json({success:false,code:'EXACT_DUPLICATE'},{status:409})
         if(requestId) {
           const {data: same}=await supabase.from('upload_sessions').select('id,created_by_admin_user_id').eq('id',requestId).maybeSingle()
           if(same?.created_by_admin_user_id===auth.id) return Response.json({success:false,code:'SESSION_INITIALIZING',error:'Upload session is initializing'}, {status:409})
