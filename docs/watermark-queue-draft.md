@@ -1,12 +1,24 @@
 # Watermark queue — isolated candidate, not deployment-ready
 
-This work is disabled by default. Do not apply either migration or enable the
-feature in production yet. Existing-album initialization has only an isolated SQL test and is not wired to an authorized API. Rendering,
-consumer-priority routing, single-worker supervision, crash recovery and
-reference-checked object cleanup have not been integrated. Existing previews
-with copies require manual review; no legacy object is automatically deleted.
-The progress view reports database counts for the current generation, not an
-estimate. A missing target is reported as uninitialized, never as completed.
+Default off; no production installation. The direct media CLI alternates
+uploads and watermark work when SNAPFLARE_WATERMARK_QUEUE_ENABLED=true.
+The API and worker both need this flag, separate peer identities and the
+same authorized R2_PUBLIC_BASE_URL. The API reads progress from PG; projects
+predating installation require an authorized initialize_existing(uuid)
+call. Uninitialized is not complete. Only same-project managed logos and
+same-photo R2 displays are accepted. Generated keys include generation,
+source-file ID and job ID. Upload and watermark share the same session lock
+and scratch budget. On a missing inline preview, client-render checks access,
+raises queue priority, shares a finite wait by photo/signature and redirects
+only to a current derivative. Timeout returns 503/no-store; no raw fallback.
+Run scripts/test/direct-worker-pg17.sh for a real Sharp+PG17 render against
+fake S3, supersession, disable, permission checks and a second idle pass.
+
+Still outstanding: existing-project bootstrap procedure, authenticated
+attachment/full-resolution coordination, UI timeout recovery, immutable
+logo uploads, and reference-checked R2 garbage collection. Old generated
+keys enter a manifest, not an automatic deletion process. Existing copies
+require manual review. Keep production off this candidate.
 
 The 060000 migration depends on 050000. The separate 070000 migration adds
 conditional publication metadata and a garbage manifest, not object deletion.

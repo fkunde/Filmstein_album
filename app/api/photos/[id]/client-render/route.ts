@@ -1,3 +1,5 @@
+import { requestCurrentPreview } from '@/lib/watermarkProgressPg'
+import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
 import { BoundedBufferCache } from '@/lib/boundedBufferCache'
 import { supabase as internalSupabase } from '@/lib/supabase/server'
 export const runtime = 'nodejs';
@@ -431,7 +433,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
 
     const { data: photoRow, error: photoError } = await supabase
       .from('photos')
-      .select('global_photo_id, project_id, is_published')
+      .select('global_photo_id, project_id, folder_id, is_published')
       .is("metadata->>bin_id",null)
       .eq('global_photo_id', id)
       .maybeSingle()
@@ -475,6 +477,29 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     } as Project)
     if (watermark.enabled && !logoUrl) return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store'}})
     const watermarkEnabled = Boolean(watermark.enabled && logoUrl)
+
+    if (mode === 'preview' && disposition === 'inline' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true') {
+      const unavailable=()=>new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'2'}})
+      const forbidden=()=>new Response(null,{status:403,headers:{'Cache-Control':'private, no-store'}})
+      const project=String(photoRow.project_id)
+      const share=extractProjectShareAccessConfig(visualSettings)
+      if (share.paused || (share.enabled && (!share.password_hash || !isProjectShareAccessGranted(request,project,share.password_hash)))) return forbidden()
+      if (photoRow.folder_id) {
+        const {data:folder,error}=await supabase.from('project_folders').select('access_mode,password_hash').eq('project_id',project).eq('id',photoRow.folder_id).maybeSingle()
+        if (error || !folder) return forbidden()
+        const access=extractFolderShareAccessConfig(folder)
+        if (access.access_mode==='hidden' || (access.access_mode==='password_protected' &&
+          (!access.password_hash || !isFolderShareAccessGranted(request,project,photoRow.folder_id,access.password_hash)))) return forbidden()
+      }
+      try {
+        const base=(process.env.R2_PUBLIC_BASE_URL || '').replace(/\/+$/,'')
+        if (!base.startsWith('https://') || !/^[a-zA-Z0-9_-]+$/.test(id)) return unavailable()
+        const key=await requestCurrentPreview(project,id,watermarkVersionSignature)
+        const prefix=project+'/'+id+'/client-preview/'
+        if (!key?.startsWith(prefix) || !/^[0-9a-f-]{36}\/[0-9a-f-]{73}\.jpg$/.test(key.slice(prefix.length))) return unavailable()
+        return new Response(null,{status:307,headers:{Location:base+'/'+key,'Cache-Control':'private, no-store'}})
+      } catch { return unavailable() }
+    }
 
     const { data: fileRows, error: fileError } = await supabase
       .from('photo_files')

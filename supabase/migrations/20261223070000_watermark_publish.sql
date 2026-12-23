@@ -35,7 +35,7 @@ BEGIN
   UPDATE snapflare_watermark.worker_slot SET job_id=NULL,lease_token=NULL,lease_until=NULL WHERE singleton=true; RETURN false;
  END IF;
  IF j.photo_id !~ '^[A-Za-z0-9_-]+$' THEN RAISE EXCEPTION 'unsupported photo identifier'; END IF;
- expected_key:=j.project_id::text||'/'||j.photo_id||'/client-preview/'||j.generation::text||'/'||j.id::text||'.jpg';
+ expected_key:=j.project_id::text||'/'||j.photo_id||'/client-preview/'||j.generation::text||'/'||j.source_file_id::text||'-'||j.id::text||'.jpg';
  IF p_key<>expected_key THEN RAISE EXCEPTION 'output key mismatch'; END IF;
  -- A retried job may previously have scheduled this key for cleanup. Remove
  -- that marker atomically before making the object current. GC must hold the
@@ -88,16 +88,31 @@ CREATE FUNCTION snapflare_watermark.track_abandoned()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,snapflare_watermark AS $$
 DECLARE configured_bucket text; v_key text;
 BEGIN
- IF NEW.status IN ('obsolete','failed') AND OLD.attempts>0 AND OLD.status IN ('processing','queued') AND OLD.photo_id ~ '^[A-Za-z0-9_-]+$' THEN
+ IF NEW.status IN ('obsolete','failed') AND OLD.source_file_id IS NOT NULL AND OLD.attempts>0 AND OLD.status IN ('processing','queued') AND OLD.photo_id ~ '^[A-Za-z0-9_-]+$' THEN
    SELECT bucket INTO configured_bucket FROM snapflare_watermark.settings WHERE singleton=true;
    IF configured_bucket IS NOT NULL THEN
-     v_key:=OLD.project_id::text||'/'||OLD.photo_id||'/client-preview/'||OLD.generation::text||'/'||OLD.id::text||'.jpg';
+     v_key:=OLD.project_id::text||'/'||OLD.photo_id||'/client-preview/'||OLD.generation::text||'/'||OLD.source_file_id::text||'-'||OLD.id::text||'.jpg';
      INSERT INTO snapflare_watermark.garbage(bucket,object_key,origin_job_id,reason) VALUES(configured_bucket,v_key,OLD.id,'abandoned_generated') ON CONFLICT(bucket,object_key) DO NOTHING;
    END IF;
  END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER snapflare_watermark_track_abandoned AFTER UPDATE OF status ON snapflare_watermark.jobs FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status) EXECUTE FUNCTION snapflare_watermark.track_abandoned();
+-- Metadata only. A preview is ready only for the current display, config and publication.
+CREATE FUNCTION snapflare_watermark.current_preview(pid uuid,photo text,signature text)
+RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,snapflare_watermark AS $$
+ SELECT j.output_key FROM targets t JOIN jobs j ON j.project_id=t.project_id AND j.generation=t.generation
+ JOIN public.photos p ON p.global_photo_id=j.photo_id AND p.project_id=t.project_id
+ JOIN public.photo_files d ON d.id=j.source_file_id AND d.branch_type='display' AND d.photo_id=p.global_photo_id
+ JOIN public.photo_files f ON f.photo_id=p.global_photo_id AND f.branch_type='client_preview' AND f.version_no=d.version_no
+ JOIN settings c ON c.singleton AND c.bucket=f.bucket_name
+ WHERE t.enabled AND t.project_id=pid AND j.photo_id=photo AND j.status='completed' AND p.is_published IS TRUE
+   AND p.metadata->>'bin_id' IS NULL AND f.processing_meta->>'bin_id' IS NULL AND d.processing_meta->>'bin_id' IS NULL
+   AND f.storage_provider='r2' AND f.object_key=j.output_key AND f.processing_meta->>'watermark_signature'=signature
+   AND f.processing_meta->>'watermark_generation'=t.generation::text
+$$;
+REVOKE ALL ON FUNCTION snapflare_watermark.current_preview(uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION snapflare_watermark.current_preview(uuid,text,text) TO snapflare_watermark_api;
 REVOKE ALL ON ALL TABLES IN SCHEMA snapflare_watermark FROM PUBLIC;
 REVOKE ALL ON FUNCTION snapflare_watermark.complete(uuid,uuid,text,text,bigint,integer,integer,text,text),snapflare_watermark.track_abandoned(),snapflare_watermark.source_info(uuid,uuid) FROM PUBLIC;
 RESET ROLE;

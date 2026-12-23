@@ -1,6 +1,8 @@
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {NextRequest} from 'next/server'
 import sharp from 'sharp'
+const queue=vi.hoisted(()=>vi.fn())
+vi.mock('@/lib/watermarkProgressPg',()=>({requestCurrentPreview:queue}))
 const state=vi.hoisted(()=>({enabled:true,logo:'https://fixture.invalid/logo.png' as string|undefined,logoStatus:404,sourceCalls:0,logoCalls:0,projectExists:true,logoBytes:new Uint8Array(0) as Uint8Array}))
 vi.mock('@/lib/supabase/server',()=>({supabase:{from:(table:string)=>{
  const result=()=>table==='photos'?{data:{global_photo_id:'photo',project_id:'project',is_published:true},error:null}:table==='projects'?{data:state.projectExists?{project_assets:state.logo?{watermark_logo:{url:state.logo}}:{},visual_settings:{watermark:{enabled:state.enabled}}}:null,error:null}:table==='photo_files'?{data:[{id:'display',photo_id:'photo',branch_type:'display',version_no:1,object_key:'fixture'}],error:null}:{data:null,error:null}
@@ -38,4 +40,19 @@ it('watermark disabled can serve normal preview; missing project is denied',asyn
  state.enabled=false;const response=await GET(new NextRequest('https://fixture.invalid/api/photos/photo/client-render'),context)
  expect(response.status).toBe(200);expect(await response.text()).toBe('private-original-bytes')
  state.projectExists=false;const missing=await GET(new NextRequest('https://fixture.invalid/api/photos/photo/client-render'),context);expect(missing.status).toBe(404)
+})
+
+it('queue mode only redirects to the matching immutable preview and never pulls the display',async()=>{
+ vi.stubEnv('SNAPFLARE_WATERMARK_QUEUE_ENABLED','true')
+ vi.stubEnv('R2_PUBLIC_BASE_URL','https://fixture.invalid')
+ const key='project/photo/client-preview/'+'a'.repeat(36)+'/'+'b'.repeat(36)+'-'+'c'.repeat(36)+'.jpg'
+ const get=()=>GET(new NextRequest('https://fixture.invalid/api/photos/photo/client-render'),context)
+ queue.mockResolvedValueOnce(null).mockResolvedValueOnce('project/photo/original/private.bin').mockResolvedValueOnce(key)
+ expect((await get()).status).toBe(503)
+ expect((await get()).status).toBe(503)
+ const response=await get()
+ expect(response.status).toBe(307)
+ expect(response.headers.get('location')).toBe('https://fixture.invalid/'+key)
+ expect(response.headers.get('cache-control')).toBe('private, no-store')
+ expect(state.sourceCalls+state.logoCalls).toBe(0)
 })

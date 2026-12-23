@@ -3,6 +3,7 @@ import { open, statfs } from 'node:fs/promises'
 import path from 'node:path'
 import { Client } from 'pg'
 import sharp from 'sharp'
+import { processWatermark } from './watermarkWorker'
 import { cameraDate } from './cameraDate'
 import { readCapture } from './captureMatch'
 import { publishNewUpload } from './uploadPolicy'
@@ -96,9 +97,6 @@ export function mediaDBClient() {
 }
 
 export async function processDirectUploadSession(client: Client, root: string, shutdown: AbortSignal, id?: string) {
-  const stat = await statfs(root)
-  if (Number(stat.bavail) * Number(stat.bsize) < MEDIA_SCRATCH_FREE_FLOOR + OUTPUT + MIB ||
-      (await createMediaScratchBudget().list()).length) return 'pressure'
   const { rows } = await client.query('select snapflare_direct.claim($1) as job', [id ?? null])
   const job: Job | null = rows[0].job
   if (!job) return 'idle'
@@ -134,8 +132,20 @@ export async function runMediaWorker(signal: AbortSignal, once = false, requeste
     sharp.concurrency(1)
     sharp.cache(false)
     await recoverMediaScratch(root, createMediaScratchBudget())
+    let watermarkTurn = false
+    const enabled = process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true'
     while (!stop.aborted) {
-      const result = await processDirectUploadSession(client, root, stop, requested)
+      const fs = await statfs(root)
+      const pressure = Number(fs.bavail)*Number(fs.bsize) < MEDIA_SCRATCH_FREE_FLOOR + OUTPUT + MIB ||
+        (await createMediaScratchBudget().list()).length > 0
+      let result = pressure ? 'pressure' : 'idle'
+      if (!pressure) {
+        const first = enabled && watermarkTurn && !requested
+        if (first) result = await processWatermark(client, root, stop)
+        if (result === 'idle') result = await processDirectUploadSession(client, root, stop, requested)
+        if (result === 'idle' && enabled && !first && !requested) result = await processWatermark(client, root, stop)
+        watermarkTurn = !watermarkTurn
+      }
       if (once) return result
       if (result !== 'completed') await new Promise(resolve => setTimeout(resolve, result === 'pressure' ? 10000 : 2000))
     }
