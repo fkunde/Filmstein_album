@@ -8,7 +8,27 @@ export async function POST(req: Request) {
   }
 
   try {
-    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>
+    // Reject image payloads before parsing; Content-Length may be absent or false.
+    const reader = req.body?.getReader()
+    const chunks: Uint8Array[] = []
+    let size = 0
+    if (reader) for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > 16 * 1024) {
+        await reader.cancel().catch(() => {})
+        return Response.json({ success: false, error: 'Worker metadata too large' }, { status: 413 })
+      }
+      chunks.push(value)
+    }
+    let body: Record<string, unknown>
+    try { body = size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {} }
+    catch { return Response.json({ success: false, error: 'Invalid metadata' }, { status: 400 }) }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => k !== 'workerName' && k !== 'engineVersion') ||
+      (body.workerName !== undefined && (typeof body.workerName !== 'string' || body.workerName.length > 128)) ||
+      (body.engineVersion !== undefined && (typeof body.engineVersion !== 'string' || body.engineVersion.length > 128)))
+      return Response.json({ success: false, error: 'Invalid metadata' }, { status: 400 })
     const workerName = typeof body.workerName === 'string' && body.workerName.trim() ? body.workerName.trim() : 'Mac Worker'
     const engineVersion = typeof body.engineVersion === 'string' && body.engineVersion.trim() ? body.engineVersion.trim() : 'v5.1.2'
 
