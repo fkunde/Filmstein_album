@@ -16,7 +16,7 @@ Or run without flags for interactive Terminal prompt (with optional save to ~/.s
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
 from threading import Condition
@@ -29,6 +29,8 @@ import os
 import platform
 import socket
 import signal
+import subprocess
+import re
 import sys
 import time
 import tempfile
@@ -45,7 +47,7 @@ from .r2_url_policy import require_signed_r2_url
 DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
 
 MAX_RETOUCH_BATCH = 12
-MAX_RETOUCH_CONCURRENCY = 4
+MAX_RETOUCH_CONCURRENCY = 6
 LEGACY_RETOUCH_BATCH = 3
 
 class LeaseDeadlineError(RuntimeError):
@@ -101,9 +103,22 @@ def read_throughput_settings(path: Path | None, defaults: tuple[int, int]) -> tu
     return defaults
 
 
+def mac_free_bytes() -> int | None:
+    """Use free + speculative pages only; inactive may be expensive to reclaim."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=1.0, check=True).stdout
+        size = int(re.search(r"page size of (\d+) bytes", output).group(1))
+        pages = sum(int(re.search(rf"^Pages {name}:\s*(\d+)\.", output, re.M).group(1)) for name in ("free", "speculative"))
+        return size * pages
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
 def effective_retouch_concurrency(requested: int) -> int:
-    # Reserve ~8 GiB installed RAM per full-resolution retouch slot. Never
-    # expand beyond 4 even if the UI requests more; default retains legacy1.
+    # Reserve ~8 GiB installed RAM per slot; free-page guard is intentionally
+    # conservative for full-size originals and competing creative apps.
     requested = max(1, min(int(requested), MAX_RETOUCH_CONCURRENCY))
     try:
         physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
@@ -112,6 +127,13 @@ def effective_retouch_concurrency(requested: int) -> int:
     except (ValueError, OSError):
         # If capacity cannot be measured, retain at most 2 requested slots.
         requested = min(requested, 2)
+    free = mac_free_bytes()
+    if free is None:
+        requested = min(requested, 4)
+    else:
+        gib = free / 1024**3
+        max_free_slots = 1 if gib < 2 else 2 if gib < 4 else 4 if gib < 10 else 6
+        requested = min(requested, max_free_slots)
     return int(requested)
 
 
@@ -350,6 +372,69 @@ def completion_metadata(result: dict[str, Any], worker: str) -> dict[str, Any]:
     return {**result, "workerName": worker, "engineVersion": ENGINE_VERSION, "cullDecisions": compact}
 
 
+class PartialResultReporter:
+    """Serialize compact result commits; send after 2 seconds or 4 outcomes.
+
+    Never downgrade to all-at-once after a possibly successful partial write.
+    A lost acknowledgement must be safely retried using the identical body.
+    """
+    def __init__(self, job, server, key, worker):
+        self.job, self.server, self.key, self.worker = job, server, key, worker
+        self.deadline = lease_deadline(job)
+        self.pending = []
+        self.first_at = None
+        self.failed = False
+        self.committed = 0
+
+    def add(self, pid, result):
+        if self.failed:
+            return
+        self.pending.append((pid, result))
+        if self.first_at is None:
+            self.first_at = time.monotonic()
+        self.flush_if_due()
+
+    def timeout(self):
+        if self.first_at is None or self.failed:
+            return None
+        return max(0.0, 2.0 - (time.monotonic() - self.first_at))
+
+    def flush_if_due(self, force=False):
+        if self.failed or not self.pending:
+            return
+        if not force and len(self.pending) < 4 and self.timeout() > 0:
+            return
+        chunk = self.pending[:]
+        payload = completion_metadata({
+            "leaseId": self.job["leaseId"], "retouchedPhotos": [r for _,r in chunk if r is not None],
+            "failedPhotoIds": sorted(pid for pid,r in chunk if r is None),
+            "cullDecisions": [], "deferredPhotoIds": [], "partial": True,
+        }, self.worker)
+        try:
+            code, response = _send_metadata(f"{self.server}/api/retouch-worker/complete", self.key,
+                                            payload, deadline=self.deadline)
+            if code != 200 or not response.get("success"):
+                raise RuntimeError(f"HTTP {code}")
+        except Exception as exc:
+            self.failed = True
+            print(f"[{_ts()}] ⚠️ 增量结果提交失败 ({type(exc).__name__})，不再继续领取；剩余由租约恢复。", flush=True)
+            return
+        self.pending.clear()
+        self.first_at = None
+        self.committed += len(chunk)
+        print(f"[{_ts()}] ✅ 增量入库 {len(chunk)} 张（本批累计 {self.committed} 张）", flush=True)
+
+
+def supports_partial_retouch(response):
+    caps = response.get("capabilities")
+    return isinstance(caps, dict) and caps.get("partialRetouchComplete") is True
+
+
+def pure_retouch_job(job):
+    return bool(job.get("retouch") and not job.get("cull") and job.get("items") and
+                all(item.get("action") == "retouch" for item in job["items"]))
+
+
 def process_claimed_job(
     job: dict[str, Any],
     server_url: str,
@@ -358,6 +443,8 @@ def process_claimed_job(
     get_landmarker: Any,
     worker_name: str = "Mac Worker",
     retouch_concurrency: int = 1,
+    reporter: PartialResultReporter | None = None,
+    prefetch=None,
 ) -> dict[str, Any]:
     """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
     lease_id = str(job["leaseId"])
@@ -527,11 +614,43 @@ def process_claimed_job(
                 else:
                     retouched_photos.append(result)
 
-        if parallelism == 1:
+        if reporter is not None:
+            # Advance independent local slots; report network-complete outcomes
+            # without waiting for an earlier slow image. The SceneSync gate still
+            # observes claim order. Do not retain decoded pixels in the reporter.
+            outcomes = {}
+            in_flight = {}
+            next_index = 0
+            prefetched = False
+            with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="snapflare-retouch") as pool:
+                while in_flight or next_index < len(retouch_targets):
+                    if reporter.failed:
+                        # Complete current active I/O gracefully, but do not
+                        # initiate any more work on a broken lease connection.
+                        if not in_flight:
+                            break
+                    else:
+                        while len(in_flight) < parallelism and next_index < len(retouch_targets):
+                            future = pool.submit(retouch_one, (next_index, retouch_targets[next_index]))
+                            in_flight[future] = next_index
+                            next_index += 1
+                    if not in_flight:
+                        break
+                    if prefetch and not prefetched and not reporter.failed and len(retouch_targets)-len(outcomes) <= parallelism:
+                        prefetched = bool(prefetch())
+                    finished, _ = wait(in_flight, timeout=reporter.timeout(), return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        index = in_flight.pop(future)
+                        outcome = future.result()
+                        outcomes[index] = outcome
+                        reporter.add(*outcome)
+                    reporter.flush_if_due()
+            reporter.flush_if_due(force=True)
+            collect(outcomes[index] for index in sorted(outcomes))
+        elif parallelism == 1:
             collect(map(retouch_one, enumerate(retouch_targets)))
         else:
-            # At most parallelism originals/results exist in memory, and map
-            # emits outcomes in claim order even when network completes out of order.
+            # Legacy backend requires complete outcomes for every lease item.
             with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="snapflare-retouch") as pool:
                 collect(pool.map(retouch_one, enumerate(retouch_targets)))
 
@@ -596,8 +715,8 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Claim and process at most one batch, then exit")
     parser.add_argument("--retouch-batch-size", type=int, choices=range(1, MAX_RETOUCH_BATCH + 1), default=3,
                         metavar="1..12", help="Requested server retouch claim size when supported")
-    parser.add_argument("--retouch-concurrency", type=int, choices=range(1, MAX_RETOUCH_CONCURRENCY + 1), default=1,
-                        metavar="1..4", help="Maximum concurrent pure-retouch items on this Mac")
+    parser.add_argument("--retouch-concurrency", type=int, choices=range(1, MAX_RETOUCH_CONCURRENCY + 1), default=4,
+                        metavar="1..6", help="Maximum concurrent pure-retouch items on this Mac")
     parser.add_argument("--throughput-settings", type=Path, default=None,
                         help="Optional local atomic JSON containing only batch size and concurrency (read each claim)")
     parser.add_argument("--yunet", type=Path, default=Path(os.environ.get("YUNET_PATH", str(default_yunet))))
@@ -652,6 +771,14 @@ def main() -> None:
     last_claim_size = LEGACY_RETOUCH_BATCH
     last_concurrency = 1
     original_cv_threads: int | None = None
+    prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snapflare-claim")
+    prefetched_future = None
+
+    def claim(size):
+        body = {"workerName": args.name, "engineVersion": ENGINE_VERSION}
+        if size != LEGACY_RETOUCH_BATCH:
+            body["retouchBatchSize"] = size
+        return _http_json(claim_url, worker_key, body, timeout=30.0)
 
     def request_graceful_stop(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
@@ -661,7 +788,7 @@ def main() -> None:
     # leave without pulling another lease. Ctrl+C retains its existing semantics.
     previous_sigterm_handler = signal.signal(signal.SIGTERM, request_graceful_stop)
     try:
-        while not stop_requested:
+        while not stop_requested or prefetched_future is not None:
             requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
             claim_size = LEGACY_RETOUCH_BATCH if capability_rejected else negotiated_retouch_batch(capability_response, requested_batch)
             concurrency = effective_retouch_concurrency(requested_parallel)
@@ -677,13 +804,16 @@ def main() -> None:
                 last_claim_size = claim_size
                 print(f"  服务端精修每批请求调整为 {claim_size} 张", flush=True)
             try:
-                claim_body = {"workerName": args.name, "engineVersion": ENGINE_VERSION}
-                if claim_size != LEGACY_RETOUCH_BATCH:
-                    claim_body["retouchBatchSize"] = claim_size
-                code, res = _http_json(claim_url, worker_key, claim_body, timeout=30.0)
+                if prefetched_future is not None:
+                    future, actual_size = prefetched_future
+                    prefetched_future = None
+                    code, res = future.result()
+                else:
+                    actual_size = claim_size
+                    code, res = claim(actual_size)
                 # New release advertised capability may disappear after server
                 # rollback. Revert to legacy only after explicit validation rejection.
-                if claim_size != LEGACY_RETOUCH_BATCH and code in (400, 422):
+                if actual_size != LEGACY_RETOUCH_BATCH and code in (400, 422):
                     capability_response = {}
                     capability_rejected = True
                     continue
@@ -730,14 +860,39 @@ def main() -> None:
                 continue
 
             t_batch = time.perf_counter()
+            reporter = (PartialResultReporter(job, server_url, worker_key, args.name.strip())
+                        if supports_partial_retouch(res) and pure_retouch_job(job) else None)
+            def prefetch_next():
+                nonlocal prefetched_future
+                if args.once or stop_requested or reporter is None or prefetched_future is not None:
+                    return
+                next_requested, _ = read_throughput_settings(args.throughput_settings, throughput_defaults)
+                max_size = negotiated_retouch_batch(res, next_requested)
+                remaining = len(job["items"]) - reporter.committed
+                headroom = max_size - remaining
+                # The durable server also enforces its own outstanding cap.
+                # Avoid one-photo chatter; let a nearly full batch drain.
+                if headroom >= max(2, max_size // 2):
+                    prefetched_future = (prefetch_pool.submit(claim, headroom), headroom)
+                    print(f"  剩余 {remaining} 张，后台预取下一批最多 {headroom} 张", flush=True)
+                    return True
+                return False
+
             completion = process_claimed_job(
                 job=job,
                 server_url=server_url,
                 worker_key=worker_key,
                 adapter=adapter,
                 get_landmarker=get_landmarker, worker_name=args.name.strip(),
-                retouch_concurrency=concurrency,
+                retouch_concurrency=concurrency, reporter=reporter, prefetch=prefetch_next,
             )
+            if reporter is not None:
+                if reporter.failed:
+                    break
+                print(f"[{_ts()}] ✅ 批次完成 ({time.perf_counter()-t_batch:.1f}s) | 增量结果入库 {reporter.committed} 张", flush=True)
+                if args.once or (stop_requested and prefetched_future is None):
+                    break
+                continue
             completion = completion_metadata(completion, args.name.strip())
 
             try:
@@ -770,6 +925,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        prefetch_pool.shutdown(wait=True, cancel_futures=True)
         signal.signal(signal.SIGTERM, previous_sigterm_handler)
         print(f"\n[{_ts()}] 已安全停止 Mac 修图引擎。", flush=True)
 

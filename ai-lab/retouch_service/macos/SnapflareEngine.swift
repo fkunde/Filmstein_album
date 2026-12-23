@@ -80,9 +80,9 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let batchSaved=UserDefaults.standard.integer(forKey:"retouchBatchSize")
         let jobsSaved=UserDefaults.standard.integer(forKey:"retouchConcurrency")
         batchSize.addItems(withTitles:(1...12).map(String.init))
-        concurrency.addItems(withTitles:(1...4).map(String.init))
+        concurrency.addItems(withTitles:(1...6).map(String.init))
         batchSize.selectItem(withTitle:String((1...12).contains(batchSaved) ? batchSaved : 3))
-        concurrency.selectItem(withTitle:String((1...4).contains(jobsSaved) ? jobsSaved : 1))
+        concurrency.selectItem(withTitle:String((1...6).contains(jobsSaved) ? jobsSaved : 4))
         for menu in [batchSize,concurrency] {menu.target=self; menu.action=#selector(throughputChanged)}
         let throughput=NSStackView(views:[NSTextField(labelWithString:"下批领取"),batchSize,
             NSTextField(labelWithString:"张"),NSTextField(labelWithString:"本机精修并发"),concurrency,
@@ -144,7 +144,7 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let sampled=localMetrics.sample(root:getpid())
             guard (initial.engineRSS ?? 0)>0,initial.hostTotal>0,(initial.hostAvailable ?? 0)>0,
                   (sampled.engineCPU ?? 0)>20,sampled.hostCPU != nil,
-                  batchSize.numberOfItems==12,concurrency.numberOfItems==4 else { exit(4) }
+                  batchSize.numberOfItems==12,concurrency.numberOfItems==6 else { exit(4) }
             print("Native UI initialized idle. Synthetic secure paste, Cmd+V, bounded settings and real CPU/RSS/host sampling passed. No clipboard access or worker started.")
             exit(0)
         }
@@ -158,7 +158,7 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func saveThroughput() -> Bool {
         guard let batch=Int(batchSize.titleOfSelectedItem ?? ""),
             let jobs=Int(concurrency.titleOfSelectedItem ?? ""),
-            (1...12).contains(batch),(1...4).contains(jobs) else{return false}
+            (1...12).contains(batch),(1...6).contains(jobs) else{return false}
         do {
             // No credentials, paths or photo data are stored here. Atomic
             // rename means the running worker never sees a partial JSON file.
