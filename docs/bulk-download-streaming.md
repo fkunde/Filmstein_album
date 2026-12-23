@@ -60,3 +60,19 @@ Candidate tests: small actual ZIP independently read by Python, sparse
 limits, watermark readiness, abort/truncation, browser direct/fallback/native
 and cancellation. Real production network, browser saver and nginx/Cloudflare
 path require controlled acceptance with a synthetic authorized download.
+
+## Production component acceptance (2026-12-23)
+
+Before deployment, a dedicated random 168-byte synthetic R2 object was
+conditionally created. Signed HEAD returned the exact size/ETag, signed GET
+with Origin `https://snapflare.filmstein.com` returned HTTP 200, exact SHA-256
+and byte length, ACAO `*` and exposed `ETag`. Diagnostic OPTIONS returned
+204 with GET/HEAD/PUT allowed. The actual GET uses no custom request headers;
+Content-Length is CORS-safelisted. Only that synthetic object was conditionally
+deleted using its ETag (204), followed by signed HEAD 404. No customer files
+or bucket settings were changed. Read-only nginx inspection confirmed both
+vhosts use HTTP/1.1 upstream, 300-second proxy read/send timeout and no
+`proxy_ignore_headers`, so upstream `X-Accel-Buffering:no` can disable default
+proxy buffering. This is component/configuration acceptance, not a live 10 GiB
+archive or browser Save-As test. Verify full archive transfer and edge timeouts
+after deployment; the earlier logical ZIP64 test is independent evidence.
