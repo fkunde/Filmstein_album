@@ -23,7 +23,7 @@ export type UploadSessionRow = {
   mime_type: string | null
   file_size_bytes: number
   checksum_sha256: string
-  display_preset: 'original' | '6000' | '4000'
+  display_preset: 'original' | '6000' | '4000' | '1600'
   upload_category: string | null
   upload_decision: 'skip' | 'overwrite' | null
   upload_source: UploadSource

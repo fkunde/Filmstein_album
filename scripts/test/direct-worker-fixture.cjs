@@ -63,12 +63,12 @@ function completionRoute(){
 const query=async (sql,params=[]) => (await admin.query(sql,params)).rows
 const one=async (...args) => (await query(...args))[0]
 const project=crypto.randomUUID(), photo='GP-1234567890AB'
-async function upload(bytes,replace=false,checksum=sha(bytes)){
+async function upload(bytes,replace=false,checksum=sha(bytes),preset='4000'){
   const id=crypto.randomUUID(), key='uploads/'+project+'/'+id+'/test.jpg'
   objects.set(key,bytes)
   if(!replace) await query('insert into photos(global_photo_id,project_id,metadata) values ($1,$2,$3)',[photo,project,{pending_upload:{session_id:id,status:'uploading'}}])
-  await query(`insert into upload_sessions(id,project_id,target_photo_id,file_name,file_size_bytes,checksum_sha256,upload_source,classification,upload_decision,upload_category,matched_photo_id,source_object_key,source_bucket_name)
-  values($1,$2,$3,'test.jpg',$4,$5,'admin',$6,$7,$8,$9,$10,'fixture-bucket')`,[id,project,photo,bytes.length,checksum,replace?'duplicate_original':'new_original',replace?'overwrite':null,replace?'overwrite-original':'publish-immediate',replace?photo:null,key])
+  await query(`insert into upload_sessions(id,project_id,target_photo_id,file_name,file_size_bytes,checksum_sha256,upload_source,classification,upload_decision,upload_category,matched_photo_id,source_object_key,source_bucket_name,display_preset)
+  values($1,$2,$3,'test.jpg',$4,$5,'admin',$6,$7,$8,$9,$10,'fixture-bucket',$11)`,[id,project,photo,bytes.length,checksum,replace?'duplicate_original':'new_original',replace?'overwrite':null,replace?'overwrite-original':'publish-immediate',replace?photo:null,key,preset])
   const route=completionRoute(),n=reads
   for(let i=0;i<2;i++){
     const response=await route(new Request('http://fixture.invalid/api/upload/direct/complete',{method:'POST',body:JSON.stringify({sessionId:id})}))
@@ -215,6 +215,40 @@ async function test(){
   await run(stale,'idle')
   assert.equal((await one('select snapflare_watermark.progress($1) as p',[project])).p.enabled,false)
   assert.equal(await lookup(current.processing_meta.watermark_signature),null)
+  // Real ingestion and publication: entropy retained, private metadata stripped,
+  // raw asset remains byte-identical. Includes one progressive source.
+  let finalDisplay
+  for(const width of [1600,4000,6000]){
+    const source=await sharp({create:{width,height:600,channels:3,background:'#4974cd'}})
+      .withExif({IFD0:{Artist:'private-fixture'}}).jpeg({quality:97,progressive:width===4000}).toBuffer()
+    assert.ok(source.includes('private-fixture'))
+    const id=await upload(source,true,sha(source),String(width))
+    await run(id,'completed')
+    const files=await live()
+    const original=files.find(f=>f.branch_type==='original'),display=files.find(f=>f.branch_type==='display')
+    assert.notEqual(original.object_key,display.object_key)
+    assert.deepEqual(objects.get(original.object_key),source)
+    finalDisplay=objects.get(display.object_key)
+    assert.ok(!finalDisplay.includes('private-fixture'))
+    const scan=Buffer.from([255,218])
+    assert.deepEqual(finalDisplay.subarray(finalDisplay.indexOf(scan)),source.subarray(source.indexOf(scan)))
+    assert.equal((await sharp(finalDisplay).metadata()).width,width)
+    assert.equal((await sharp(objects.get(files.find(f=>f.branch_type==='thumb').object_key)).metadata()).width,400)
+  }
+  await query('update projects set visual_settings=$1 where id=$2',[settings('bottom-left'),project])
+  await run(stale,'completed')
+  const preview=await lookup(wm.processing_meta.watermark_signature)
+  assert.ok(preview && objects.has(preview))
+  assert.notDeepEqual(objects.get(preview),finalDisplay)
+  await query("update projects set visual_settings='{}' where id=$1",[project])
+  const rotated=await sharp({create:{width:1600,height:800,channels:3,background:'#fed123'}})
+    .withMetadata({orientation:6}).jpeg().toBuffer()
+  await run(await upload(rotated,true,sha(rotated),'1600'),'completed')
+  const rotatedAssets=await live()
+  const rotatedMeta=await sharp(objects.get(rotatedAssets.find(x=>x.branch_type==='display').object_key)).metadata()
+  assert.equal(rotatedMeta.width,800);assert.equal(rotatedMeta.height,1600);assert.ok(!rotatedMeta.exif)
+  assert.deepEqual(objects.get(rotatedAssets.find(x=>x.branch_type==='original').object_key),rotated)
+  console.log('PASS matching JPEG entropy 1600/4000/6000; EXIF privacy, original, thumb, watermark and rotation')
   await requester.end()
   console.log('PASS same worker watermark publish, no repeat render, latest version, disable, GC manifest')
   console.log('PASS real CLI + PG17 + Sharp; fake S3; successful initial, failed PUT, rollback, replay, replacement, checksum retry cap, cleanup',{reads,replay})

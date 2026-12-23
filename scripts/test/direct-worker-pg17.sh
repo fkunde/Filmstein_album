@@ -33,6 +33,7 @@ for migration in supabase/migrations/202612230[1-8]0000*.sql; do "${P[@]}" -f "$
 "${P[@]}" -f supabase/rollback/20261223080000_direct_media_worker.sql
 "${P[@]}" -f supabase/migrations/20261223080000_direct_media_worker.sql
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223090000_ai_worker_publish.sql; done
+for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223100000_upload_display_1600.sql; done
 node scripts/build-media-worker.mjs
 env -i USER="$(id -un)" PATH="$PATH" PGHOST="$PGHOST" PGPORT="$PGPORT" PGDATABASE=postgres SNAPFLARE_MEDIA_WORKER=enabled SNAPFLARE_DATABASE_MODE=postgres SNAPFLARE_MEDIA_DB_SOCKET_DIR="$PGHOST" SNAPFLARE_MEDIA_DB_PORT="$PGPORT" SNAPFLARE_MEDIA_DB_NAME=postgres SNAPFLARE_MEDIA_SCRATCH_ROOT="$D/scratch" R2_BUCKET_NAME=fixture-bucket R2_ACCOUNT_ID=fake R2_ACCESS_KEY_ID=fake R2_SECRET_ACCESS_KEY=fake node scripts/test/direct-worker-fixture.cjs
 env -i USER="$(id -un)" PATH="$PATH" PGHOST="$PGHOST" PGPORT="$PGPORT" PGDATABASE=postgres SNAPFLARE_MEDIA_WORKER=enabled SNAPFLARE_DATABASE_MODE=postgres SNAPFLARE_MEDIA_DB_SOCKET_DIR="$PGHOST" SNAPFLARE_MEDIA_DB_PORT="$PGPORT" SNAPFLARE_MEDIA_DB_NAME=postgres SNAPFLARE_MEDIA_SCRATCH_ROOT="$D/scratch" R2_BUCKET_NAME=fixture-bucket R2_ACCOUNT_ID=fake R2_ACCESS_KEY_ID=fake R2_SECRET_ACCESS_KEY=fake SNAPFLARE_PHOTO_JOBS_DIR="$D/ai" SNAPFLARE_WORKER_KEY=fixture-key node scripts/test/ai-worker-fixture.cjs

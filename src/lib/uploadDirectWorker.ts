@@ -52,7 +52,7 @@ async function stage(job: Job, root: string, signal: AbortSignal) {
       key !== 'uploads/' + s.project_id + '/' + s.id + '/' + s.file_name.replace(/[^a-zA-Z0-9._-]+/g, '_') ||
       !/^[a-f0-9]{64}$/.test(s.checksum_sha256) || !Number.isSafeInteger(sourceBytes) ||
       sourceBytes <= 0 || sourceBytes + outputBytes + MIB > 1024 * MIB ||
-      !['4000','6000','original'].includes(s.display_preset) || (raw && s.matched_photo_id))
+      !['1600','4000','6000','original'].includes(s.display_preset) || (raw && s.matched_photo_id))
     throw new InvalidInput('Invalid direct source')
   const base = s.project_id + '/' + s.target_photo_id + '/'
   return withR2MediaScratch({
@@ -73,7 +73,7 @@ async function stage(job: Job, root: string, signal: AbortSignal) {
           root, file: image.path, key: base + branch + '/' + id + '.jpg', expectedPrefix: base + branch,
           bytes: image.bytes, checksumSha256: image.checksumSha256, store, signal,
         })
-        return { ...saved, width: image.width, height: image.height }
+        return { ...saved, encodes: image.encodes, width: image.width, height: image.height }
       }
       const thumb = await persist(await renderScratchThumb(file, ws, signal), 'thumb', s.id)
       // Retouch uploads keep original dimensions. Never expose the original

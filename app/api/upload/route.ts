@@ -112,7 +112,7 @@ async function buildThumb(buffer: Buffer) {
   return first.length <= 100 * 1024 ? first : encode(52)
 }
 
-async function buildDisplay(buffer: Buffer, preset: 'original' | '6000' | '4000') {
+async function buildDisplay(buffer: Buffer, preset: 'original' | '6000' | '4000' | '1600') {
   return encodeDisplayJpeg(buffer, preset)
 }
 
@@ -404,7 +404,7 @@ export async function POST(req: Request) {
     const uploadCategory = formData.get('uploadCategory') as string | null;
     const overwriteOriginal = uploadCategory === 'overwrite-original';
     const displayPreset =
-      displayPresetRaw === 'original' || displayPresetRaw === '6000' || displayPresetRaw === '4000'
+      displayPresetRaw === 'original' || displayPresetRaw === '6000' || displayPresetRaw === '4000' || displayPresetRaw === '1600'
         ? displayPresetRaw
         : '4000';
 
@@ -716,12 +716,12 @@ export async function POST(req: Request) {
     if (uploadKind === 'image') {
       const isRetouchUpload = uploadCategory === 'retouch' || (hasSystemPhotoIdPrefix && targetPhotoId !== null) || (targetPhotoId !== null && (looksLikeRetouchFile(file.name) || extractVersionNoFromFileName(file.name) !== null));
       const thumbBuffer = await buildThumb(originalBuffer);
-      const displayBuffer = isRetouchUpload ? originalBuffer : await buildDisplay(originalBuffer, displayPreset);
+      const displayBuffer = await buildDisplay(originalBuffer, isRetouchUpload ? 'original' : displayPreset);
       const thumbMeta = await getImageMetadata(thumbBuffer);
       const displayMeta = await getImageMetadata(displayBuffer);
       const safeName = sanitizeFileName(file.name.replace(/\.[^.]+$/, ''));
       const versionedBaseName = `${safeName}_v${nextVersionNo}`;
-      const displayExt = isRetouchUpload ? (path.extname(file.name) || '.bin') : '.jpg';
+      const displayExt = '.jpg';
       const displayFileName = `${versionedBaseName}${displayExt}`;
       const thumbKey = `${baseKey}/thumb/${versionedBaseName}.jpg`;
       const displayKey = `${baseKey}/display/${displayFileName}`;
@@ -736,7 +736,7 @@ export async function POST(req: Request) {
       displayUrl = await uploadToR2({
         key: displayKey,
         body: displayBuffer,
-        contentType: isRetouchUpload ? (file.type || 'application/octet-stream') : 'image/jpeg',
+        contentType: 'image/jpeg',
       });
       createdStoredAssets.push({ storage_provider: 'r2', bucket_name: process.env.R2_BUCKET_NAME!, object_key: displayUrl });
 
@@ -781,13 +781,13 @@ export async function POST(req: Request) {
           storage_provider: 'r2',
           bucket_name: process.env.R2_BUCKET_NAME!,
           object_key: displayUrl,
-          mime_type: isRetouchUpload ? (file.type || null) : 'image/jpeg',
+          mime_type: 'image/jpeg',
           file_size_bytes: displayBuffer.length,
           width: displayMeta.width,
           height: displayMeta.height,
-          checksum_sha256: isRetouchUpload ? originalInsert.checksum_sha256 : sha256(displayBuffer),
+          checksum_sha256: sha256(displayBuffer),
           exif: displayMeta.exif,
-          processing_meta: isRetouchUpload ? { derived_from: 'original', preset: 'retouch-direct-display', reused_original_buffer: true } : { derived_from: 'original', preset: displayPreset },
+          processing_meta: { derived_from: 'original', preset: isRetouchUpload ? 'original' : displayPreset },
           created_by: null,
         }])
         .select('id')

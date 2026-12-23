@@ -20,7 +20,7 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
     const mimeType = typeof body?.mimeType === 'string' && body.mimeType.trim() ? body.mimeType.trim() : 'application/octet-stream'
     const fileSizeBytes = Number(body?.fileSizeBytes)
     const checksumSha256 = typeof body?.checksumSha256 === 'string' ? body.checksumSha256.trim().toLowerCase() : ''
-    const displayPreset = body?.displayPreset === 'original' || body?.displayPreset === '6000' || body?.displayPreset === '4000'
+    const displayPreset = body?.displayPreset === 'original' || body?.displayPreset === '6000' || body?.displayPreset === '4000' || body?.displayPreset === '1600'
       ? body.displayPreset
       : '4000'
 

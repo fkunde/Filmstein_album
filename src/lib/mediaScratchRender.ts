@@ -1,3 +1,4 @@
+import {reuseMatchingJpeg,type DisplayPreset} from './jpegReuse.ts'
 import {createHash} from 'node:crypto'
 import {createReadStream} from 'node:fs'
 import {stat} from 'node:fs/promises'
@@ -20,21 +21,26 @@ async function metadata(source:string){
  return meta as sharp.Metadata & {width:number;height:number}
 }
 /** Streams outputs into the already-reserved workspace; no full output Buffer. */
-export async function renderScratchDisplay(source:string,sourceBytes:number,preset:'original'|'6000'|'4000',ws:ScratchWorkspace,signal?:AbortSignal):Promise<RenderedScratchImage>{
+export async function renderScratchDisplay(source:string,sourceBytes:number,preset:DisplayPreset,ws:ScratchWorkspace,signal?:AbortSignal):Promise<RenderedScratchImage>{
  const meta=await metadata(source),q=selectDisplayQuality(preset,sourceBytes,meta.width,meta.height),edge=preset==='original'?Math.max(meta.width,meta.height):Number(preset)
+ // A matching original may exceed 1 MiB. Keep within the reserved output budget.
+ const reused=sourceBytes<=120*1024*1024?await reuseMatchingJpeg(source,meta,preset,signal):null
+ if(reused)return describe(await ws.writeOutput(reused,signal),0)
  const encode=(quality:number)=>{
   let stream=sharp(source,{limitInputPixels:MAX_INPUT_PIXELS}).rotate()
   if(preset!=='original')stream=stream.resize({width:edge,height:edge,fit:'inside',withoutEnlargement:true})
   return stream.jpeg({quality,mozjpeg:true})
  }
- let file=await ws.writeOutput(encode(q),signal),size=(await stat(file)).size,encodes=1
+ let file=await ws.writeOutput(encode(q),signal),encodes=1
+ const size=(await stat(file)).size
  if(size>1024*1024){file=await ws.writeOutput(encode(Math.max(50,q-12)),signal);encodes++}
  return describe(file,encodes)
 }
 export async function renderScratchThumb(source:string,ws:ScratchWorkspace,signal?:AbortSignal):Promise<RenderedScratchImage>{
  await metadata(source)
  const encode=(quality:number)=>sharp(source,{limitInputPixels:MAX_INPUT_PIXELS}).rotate().resize({width:400,height:400,fit:'inside',withoutEnlargement:true}).jpeg({quality,mozjpeg:false})
- let file=await ws.writeOutput(encode(76),signal),size=(await stat(file)).size,encodes=1
+ let file=await ws.writeOutput(encode(76),signal),encodes=1
+ const size=(await stat(file)).size
  if(size>100*1024){file=await ws.writeOutput(encode(52),signal);encodes++}
  return describe(file,encodes)
 }

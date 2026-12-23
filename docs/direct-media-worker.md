@@ -76,8 +76,8 @@ Linux release packaging, live grants, or a full production schema.
    the same release as Web. Keep the canonical web environment unchanged.
 3. Before any release, verify actual Linux memory and disk pressure, worker
    restart on deploy/rollback, customer consent and all exposure paths,
-   and downstream Blink/AI handoff. The old in-process enqueue hooks were
-   removed with the encoder; this branch is not ready for automated AI.
+   and downstream Blink/AI handoff. The new AI outbox requires migration 09
+   and the matching Mac worker (see ai-lab/retouch_service/README.md).
 4. To back out, freeze writers again. Preserve receipts, versions and all
    R2 objects. The reverse 080000 script refuses rollback with work/receipts;
    reconcile them first. Never restore an older snapshot over later writes.
@@ -103,3 +103,23 @@ injected dropped reply **after** real SQL commit was reconciled via receipt.
 This is not a real disk-fill test. Failed/abandoned R2 staging cleanup still
 requires a reference-aware reconciler. The original, prior retouches and old
 registered files must never be treated as disposable staging.
+
+## Matching JPEG and deployment order
+
+After the 01–08 media migrations and 09 private AI outbox, while uploads are drained,
+apply `psql -X -v ON_ERROR_STOP=1 -f supabase/migrations/20261223100000_upload_display_1600.sql`.
+Check the upload_sessions_display_preset_check constraint and test 1600, 4000 and
+6000 from direct init through completion, before enabling new clients. The matching
+rollback under supabase/rollback refuses to drop 1600 support while those sessions exist.
+Do not delete history to force a downgrade. Older clients default to 4000 as before.
+
+A JPEG with the exact selected long edge, three sRGB channels, no color profile
+or Adobe transform, and orientation 1 or absent can retain its compressed scans
+(including progressive scans) even above 1 MiB. Source label does not grant access.
+The direct worker only considers inputs through 120 MiB inside its 128 MiB output
+reservation. The full original is always stored separately. Display is a new object
+with APP, comments and trailing data removed. A nontrivial orientation, profile,
+unknown marker structure, mismatched edge or original-size/retouch mode goes through
+Sharp with autorotation instead. The direct worker still creates the thumb and
+publishes the display through the regular watermark and permission paths. Files that
+cannot be safely decoded fail the job. No implicit downgrade of resolution.

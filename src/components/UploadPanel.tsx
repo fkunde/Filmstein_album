@@ -136,7 +136,7 @@ const UploadPanelContent = ({delivery, initialFiles,
 }: Omit<UploadPanelProps, "open">) => {
   const tr = useTranslator();
   const [files, setFiles] = useState<UploadFile[]>([]);
-  const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000">("4000");
+  const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000" | "1600">("4000");
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFolderId, setSelectedFolderId] = useState<string>(initialFolderId ?? "");
   const [showNewFolder, setShowNewFolder] = useState(false);
@@ -567,7 +567,7 @@ const UploadPanelContent = ({delivery, initialFiles,
           <details className="pt-2 text-sm"><summary className="cursor-pointer">{tr("More settings")}</summary>
             <label className="mt-3 flex items-center justify-between gap-2">{tr("Display version")}
               <select className="rounded-md border p-2" value={displayPreset} onChange={e=>setDisplayPreset(e.target.value as typeof displayPreset)}>
-                <option value="original">{tr("Original")}</option><option value="6000">{tr("Max edge 6000px")}</option><option value="4000">{tr("Max edge 4000px")}</option>
+                <option value="original">{tr("Original")}</option><option value="6000">{tr("Max edge 6000px")}</option><option value="4000">{tr("Max edge 4000px")}</option><option value="1600">{tr("Max edge 1600px")}</option>
               </select>
             </label>
           </details>
