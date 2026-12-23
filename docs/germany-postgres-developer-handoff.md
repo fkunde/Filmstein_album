@@ -140,3 +140,9 @@ and the explicit per-job partial completion capability before testing the
 new Mac worker. See `docs/ai-worker-r2-isolation-draft.md` and
 `docs/direct-canonical-original-intake.md`. Do not roll back an active
 canonical binding or restore over newer writes.
+
+Migration `20261223160000_watermark_progress_origin.sql` marks per-job
+progress origin and exposes a nested album-only projection from the existing
+progress function. Existing jobs conservatively stay album work; AI-only
+invalidation never suppresses previously pending album work. Apply before
+releasing Web; top-level counts and the media worker remain unchanged.
