@@ -165,9 +165,8 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.currentDirectoryURL=resources
         p.arguments=check ? [resources.appendingPathComponent("self_check.py").path] :
             ["-m","retouch_service.worker","--no-saved","--no-save"]
-        var environment=ProcessInfo.processInfo.environment
-        environment.removeValue(forKey:"SNAPFLARE_WORKER_KEY")
-        environment.removeValue(forKey:"SNAPFLARE_SERVER_URL")
+        let allowed = Set(["HOME","PATH","TMPDIR","LANG","LC_ALL","LC_CTYPE","SSL_CERT_FILE","SSL_CERT_DIR"])
+        var environment=ProcessInfo.processInfo.environment.filter { allowed.contains($0.key) }
         environment["PYTHONPATH"]=resources.appendingPathComponent("ai-lab").path
         environment["PYTHONUNBUFFERED"]="1";environment["PYTHONDONTWRITEBYTECODE"]="1"
         environment["YUNET_PATH"]=resources.appendingPathComponent("ai-lab/retouch_service/models/yunet.onnx").path
@@ -199,7 +198,7 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if line.contains("已成功连上云相册") || line.contains("批次完成") {status.stringValue="已连接 · 等待或处理任务"}
                 else if line.contains("连接云端失败") || line.contains("云端返回异常") {status.stringValue="连接异常 · 自动重连"}
                 else if line.contains("密钥验证失败") {status.stringValue="密钥验证失败"}
-                else if line.contains("开始处理") || line.contains("开始修图") || line.contains("精修") {status.stringValue="已连接 · 正在处理"}
+                else if line.contains("领到批次") || line.contains("开始处理") || line.contains("开始修图") || line.contains("精修") {status.stringValue="已连接 · 正在处理"}
             }
         }
         if buffered.count>16000 {buffered=""}

@@ -515,6 +515,7 @@ def main() -> None:
                     timeout=30.0,
                 )
             except Exception as exc:
+                connected_announced = False
                 consecutive_errors += 1
                 wait_s = min(15.0, 3.0 * consecutive_errors)
                 print(f"[{_ts()}] 连接云端失败（{type(exc).__name__}），{wait_s:.0f}s 后自动重连...", flush=True)
@@ -530,6 +531,7 @@ def main() -> None:
                 sys.exit(1)
 
             if code != 200 or not res.get("success"):
+                connected_announced = False
                 consecutive_errors += 1
                 wait_s = min(15.0, 3.0 * consecutive_errors)
                 print(
