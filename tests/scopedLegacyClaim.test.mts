@@ -18,7 +18,7 @@ test('private bridge signs scoped legacy claims only for session insert; normal 
  Object.assign(process.env,{SNAPFLARE_DATABASE_MODE:'postgres',SNAPFLARE_POSTGREST_SOCKET:socket,SNAPFLARE_BLINK_DB_SOCKET_DIR:'/tmp',SNAPFLARE_ACTION_DB_SOCKET_DIR:'/tmp',SNAPFLARE_POSTGREST_JWT_SECRET:secret})
  delete process.env.SUPABASE_SERVICE_ROLE_KEY
  try {
-  const {supabase,createScopedLegacyClaimClient}=await import('../src/lib/supabase/server.ts')
+  const {supabase,createScopedLegacyClaimClient,createScopedCanonicalIntakeClient}=await import('../src/lib/supabase/server.ts')
   const scope={projectId:'project-fixture',checksum:'hash-fixture',photoId:'photo-fixture'}
   const scoped=createScopedLegacyClaimClient(scope)
   const a=await scoped.from('upload_sessions').insert([{id:'fixture'}]).select('id').single();assert.equal(a.error,null)
@@ -29,5 +29,13 @@ test('private bridge signs scoped legacy claims only for session insert; normal 
   const c=await overwrite.from('upload_sessions').insert([{id:'fixture'}]).select('id').single()
   assert.equal(c.error,null);assert.equal(seen[2].sf_legacy_claim,undefined)
   assert.deepEqual(seen[2].sf_direct_overwrite,seen[0].sf_legacy_claim)
+  const canonicalScope={projectId:'project-fixture',sessionId:'session-fixture',actorId:'actor-fixture'}
+  const canonical=createScopedCanonicalIntakeClient(canonicalScope)
+  const bound=await canonical.rpc('snapflare_prepare_canonical_original',{sid:canonicalScope.sessionId,pid:canonicalScope.projectId,actor:canonicalScope.actorId})
+  assert.equal(bound.error,null)
+  assert.deepEqual(seen[3].sf_canonical_intake,{project_id:canonicalScope.projectId,session_id:canonicalScope.sessionId,actor_id:canonicalScope.actorId})
+  const blockedCanonical=await canonical.from('upload_sessions').insert([{id:'fixture'}]);assert.ok(blockedCanonical.error)
+  assert.equal(seen.length,4)
+  const normal=await supabase.rpc('snapflare_prepare_canonical_original',{sid:'fixture',pid:'fixture',actor:'fixture'});assert.equal(normal.error,null);assert.equal(seen[4].sf_canonical_intake,undefined)
  } finally {await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));await unlink(socket).catch(()=>{});await rmdir(dir)}
 })

@@ -101,14 +101,16 @@ const formatSpeed = (bytesPerSecond: number): string => {
   return `${(bytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s`;
 };
 
-const putFileToSignedUrl = (url: string, file: File, contentType: string, onProgress: (progress: number, loadedBytes: number, totalBytes: number) => void) =>
+const putFileToSignedUrl = (url: string, file: File, contentType: string, onProgress: (progress: number, loadedBytes: number, totalBytes: number) => void, headers?:Record<string,string>) =>
   new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
     xhr.timeout = 120000;
     xhr.ontimeout = () => reject(new Error("R2 upload timed out"));
     xhr.onabort = () => reject(new Error("R2 upload canceled"));
-    xhr.setRequestHeader("Content-Type", contentType || "application/octet-stream");
+    xhr.setRequestHeader("Content-Type", headers?.["Content-Type"] || contentType || "application/octet-stream");
+    if(headers?.["If-None-Match"])xhr.setRequestHeader("If-None-Match",headers["If-None-Match"]);
+    if(headers?.["x-amz-checksum-sha256"])xhr.setRequestHeader("x-amz-checksum-sha256",headers["x-amz-checksum-sha256"]);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
         onProgress(Math.max(1, Math.min(99, Math.round((event.loaded / event.total) * 100))), event.loaded, event.total);
@@ -361,7 +363,7 @@ const UploadPanelContent = ({delivery, initialFiles,
     try {
       const newPhoto=file.nameDecision!=="version" && file.classification!=="retouch_upload";
       const requestBody = {
-        requestId:file.id, projectId,
+        requestId:file.id, projectId, directCanonicalOriginal:true,
         folderId:newPhoto ? selectedFolderId || null : null,
         fileName:file._raw.name, mimeType:file._raw.type || "application/octet-stream",
         fileSizeBytes:file._raw.size, checksumSha256:file.checksumSha256, displayPreset,
@@ -378,14 +380,14 @@ const UploadPanelContent = ({delivery, initialFiles,
       uploadProgressRef.current[file.id]={lastLoaded:0,lastAt:uploadStartedAt};
       const result=await runDirectUpload({
         init:()=>postJson("/api/upload/direct/init",requestBody),
-        put:async url=>{
+        put:async (url,headers)=>{
           setStatus(file.id,"Uploading",0,"Uploading original to R2…",{uploadStartedAt,uploadedBytes:0,uploadSpeedBps:0});
           await putFileToSignedUrl(url,file._raw!,file._raw!.type || "application/octet-stream",(progress,loadedBytes)=>{
             const now=Date.now(), prev=uploadProgressRef.current[file.id] || {lastLoaded:0,lastAt:now};
             const instantBps=(Math.max(0,loadedBytes-prev.lastLoaded)/Math.max(1,now-prev.lastAt))*1000;
             uploadProgressRef.current[file.id]={lastLoaded:loadedBytes,lastAt:now};
             setStatus(file.id,"Uploading",progress,"Uploading original to R2…",{uploadedBytes:loadedBytes,uploadSpeedBps:instantBps,uploadStartedAt});
-          });
+          },headers);
         },
         complete:async sessionId=>{
           setStatus(file.id,"Uploading",100,"Original reached R2. Confirming durable queue…",{uploadedBytes:file._raw!.size,uploadSpeedBps:0,sessionId});

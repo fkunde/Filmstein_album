@@ -1,4 +1,8 @@
 import 'server-only'
+import {HeadObjectCommand} from '@aws-sdk/client-s3'
+import {r2} from '@/lib/r2/client'
+import {canonicalOriginalKey} from './r2CanonicalOriginal'
+import {confirmCanonicalOriginal,verifyLocalOriginal} from './mediaCanonicalOriginal'
 import { open, statfs } from 'node:fs/promises'
 import path from 'node:path'
 import { Client } from 'pg'
@@ -47,22 +51,31 @@ async function stage(client: Client, job: Job, root: string, signal: AbortSignal
   const bucket = s.source_bucket_name, key = s.source_object_key, sourceBytes = Number(s.file_size_bytes)
   const raw = /\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$/i.test(s.file_name)
   const outputBytes = raw ? 0 : OUTPUT
+  const finalOriginalKey=canonicalOriginalKey(s.project_id,s.target_photo_id??'',s.file_name,job.originalKey)
+  const canonical=key===finalOriginalKey
   if (!bucket || bucket !== process.env.R2_BUCKET_NAME || !key || !s.target_photo_id ||
       !/^[A-Za-z0-9_-]+$/.test(s.target_photo_id) ||
-      key !== 'uploads/' + s.project_id + '/' + s.id + '/' + s.file_name.replace(/[^a-zA-Z0-9._-]+/g, '_') ||
+      (!canonical && key !== 'uploads/' + s.project_id + '/' + s.id + '/' + s.file_name.replace(/[^a-zA-Z0-9._-]+/g, '_')) ||
       !/^[a-f0-9]{64}$/.test(s.checksum_sha256) || !Number.isSafeInteger(sourceBytes) ||
       sourceBytes <= 0 || sourceBytes + outputBytes + MIB > 1024 * MIB ||
       !['1600','4000','6000','original'].includes(s.display_preset) || (raw && s.matched_photo_id))
     throw new InvalidInput('Invalid direct source')
+  if(canonical && !(await client.query('select snapflare_direct.assert_canonical_source($1,$2) as ok',[s.id,job.lease])).rows[0]?.ok)
+    throw new InvalidInput('Canonical source not durably bound')
   const base = s.project_id + '/' + s.target_photo_id + '/'
   return withR2MediaScratch({
     root, budget: createMediaScratchBudget(client), jobId: s.id, bucket, key, sourceBytes, outputBytes,
     read: streamR2ScratchObject, signal,
-    async process(file, ws) {
+    async process(file, ws, source) {
       const info = await describeOriginal(file, raw)
       const branch = raw ? 'raw' : 'original'
-      const original = await publishScratchOriginal({
-        root, file, expectedPrefix: base + branch, key: base + branch + '/' + job.originalKey + '.bin',
+      const original = canonical ? await confirmCanonicalOriginal({
+        key,bytes:sourceBytes,checksumSha256:s.checksum_sha256,sourceEtag:source.etag,
+      },async()=>{const h=await r2.send(new HeadObjectCommand({Bucket:bucket,Key:key,ChecksumMode:'ENABLED'}),{abortSignal:signal})
+        return {bytes:h.ContentLength,sha256:h.ChecksumSHA256,etag:h.ETag}},
+        ()=>verifyLocalOriginal(file,sourceBytes,s.checksum_sha256,signal),signal)
+      : await publishScratchOriginal({
+        root, file, expectedPrefix: base + branch, key: finalOriginalKey,
         bytes: sourceBytes, checksumSha256: s.checksum_sha256,
         store: configuredScratchObjectStore('application/octet-stream'), signal,
       })

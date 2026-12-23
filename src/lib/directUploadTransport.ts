@@ -1,5 +1,5 @@
-export type JsonReply = {ok:boolean; status:number; body: {success?:boolean; code?:string; error?:string; data?:{sessionId?:string;status?:string;uploadUrl?:string;needsComplete?:boolean}} | null}
-export type UploadTransport = { init:()=>Promise<JsonReply>; put:(url:string)=>Promise<void>; complete:(sessionId:string)=>Promise<JsonReply>; sleep:(ms:number)=>Promise<void> }
+export type JsonReply = {ok:boolean; status:number; body: {success?:boolean; code?:string; error?:string; data?:{sessionId?:string;status?:string;uploadUrl?:string;needsComplete?:boolean;headers?:Record<string,string>}} | null}
+export type UploadTransport = { init:()=>Promise<JsonReply>; put:(url:string,headers?:Record<string,string>)=>Promise<void>; complete:(sessionId:string)=>Promise<JsonReply>; sleep:(ms:number)=>Promise<void> }
 const acknowledged = (status: unknown) => status === 'uploaded' || status === 'processing' || status === 'completed'
 
 /** A bounded replay uses one stable requestId; it never creates another logical upload. */
@@ -25,7 +25,7 @@ export async function runDirectUpload(t:UploadTransport):Promise<'queued'|'dupli
   for(let n=0;n<2 && !init.body.data.needsComplete;n++) {
     const url=init.body.data.uploadUrl
     if(!url) throw new Error('Missing upload URL')
-    try { await t.put(url); break }
+    try { await t.put(url,init.body.data.headers); break }
     catch(error) {
       if(n===1) throw error
       init=await request(t.init,true)
