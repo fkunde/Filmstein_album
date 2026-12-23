@@ -73,6 +73,25 @@ BEGIN
  END IF;
  RETURN NEW;
 END $$;
+-- Called only after project-level authorization. Initialize an existing project
+-- without changing the project's settings or triggering unrelated update hooks.
+CREATE FUNCTION snapflare_watermark.initialize_existing(p_project uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,snapflare_watermark AS $$
+DECLARE v_config jsonb; v_enabled boolean; photo record;
+BEGIN
+ SELECT jsonb_build_object('watermark',COALESCE(p.visual_settings->'watermark','{}'::jsonb),'logo',COALESCE(p.project_assets->'watermark_logo','{}'::jsonb))
+ INTO v_config FROM public.projects p WHERE p.id=p_project FOR UPDATE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ IF EXISTS(SELECT 1 FROM snapflare_watermark.targets WHERE project_id=p_project) THEN RETURN false; END IF;
+ v_enabled:=COALESCE((v_config->'watermark'->>'enabled')::boolean,false);
+ INSERT INTO snapflare_watermark.targets(project_id,generation,config,enabled) VALUES(p_project,gen_random_uuid(),v_config,v_enabled);
+ IF v_enabled THEN
+   FOR photo IN SELECT p.global_photo_id FROM public.photos p WHERE p.project_id=p_project AND (p.metadata->>'bin_id') IS NULL LOOP
+     PERFORM snapflare_watermark.sync_photo(p_project,photo.global_photo_id);
+   END LOOP;
+ END IF;
+ RETURN true;
+END $$;
 CREATE FUNCTION snapflare_watermark.photo_changed()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,snapflare_watermark AS $$
 BEGIN
@@ -170,7 +189,7 @@ CREATE TRIGGER snapflare_watermark_project_changed AFTER INSERT OR UPDATE OF vis
 CREATE TRIGGER snapflare_watermark_photo_changed AFTER INSERT OR UPDATE OF metadata,project_id ON public.photos FOR EACH ROW EXECUTE FUNCTION snapflare_watermark.photo_changed();
 CREATE TRIGGER snapflare_watermark_display_changed AFTER INSERT OR UPDATE OR DELETE ON public.photo_files FOR EACH ROW EXECUTE FUNCTION snapflare_watermark.display_changed();
 GRANT USAGE ON SCHEMA snapflare_watermark TO snapflare_watermark_api,snapflare_media_worker;
-GRANT EXECUTE ON FUNCTION snapflare_watermark.progress(uuid),snapflare_watermark.prioritize(uuid,text),snapflare_watermark.retry_failed(uuid,text) TO snapflare_watermark_api;
+GRANT EXECUTE ON FUNCTION snapflare_watermark.progress(uuid),snapflare_watermark.prioritize(uuid,text),snapflare_watermark.retry_failed(uuid,text),snapflare_watermark.initialize_existing(uuid) TO snapflare_watermark_api;
 GRANT EXECUTE ON FUNCTION snapflare_watermark.claim(),snapflare_watermark.fail(uuid,uuid,text),snapflare_watermark.recover_expired() TO snapflare_media_worker;
 DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO snapflare_watermark_api',current_database()); END $$;
 COMMIT;

@@ -1,7 +1,7 @@
 # Watermark queue — isolated candidate, not deployment-ready
 
 This work is disabled by default. Do not apply either migration or enable the
-feature in production yet. Existing albums need a safe bootstrap; rendering,
+feature in production yet. Existing-album initialization has only an isolated SQL test and is not wired to an authorized API. Rendering,
 consumer-priority routing, single-worker supervision, crash recovery and
 reference-checked object cleanup have not been integrated. Existing previews
 with copies require manual review; no legacy object is automatically deleted.
