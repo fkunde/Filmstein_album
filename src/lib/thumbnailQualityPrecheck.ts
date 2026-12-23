@@ -5,7 +5,7 @@ const MAX_PIXELS=MAX_EDGE*MAX_EDGE
 const TILES=4
 
 export type ThumbnailQualityPrecheck = {
-  version:1
+  version:2
   source:'thumb-jpeg-400'
   advisoryOnly:true
   exposure:'nearly_black'|'nearly_white'|'none'
@@ -79,11 +79,14 @@ export function measureThumbnailQuality(rgb:Uint8Array,width:number,height:numbe
   const laplacianVariance=variance(sum,sumSq,n)
   let maxTile=0
   for(let i=0;i<tileCount.length;i++)maxTile=Math.max(maxTile,variance(tileSum[i],tileSumSq[i],tileCount[i]))
+  // Version 2 in-sample calibration: one visibly whole-frame blurred test
+  // thumbnail measured 42/202.5, while the next lowest global variance was
+  // 110.7 with sharply detailed regions. Retain the conservative margin.
   // Advisory only. Low-texture backgrounds and intended selective focus are
   // not camera blur; require enough tonal range and low detail in *every* tile.
   const detail=exposure!=='none'||Math.min(width,height)<128||p99-p01<20?'not_evaluated'
-    :laplacianVariance<3&&maxTile<8?'very_low_detail':'none'
-  return {version:1,source:'thumb-jpeg-400',advisoryOnly:true,exposure,detail,
+    :laplacianVariance<60&&maxTile<250?'very_low_detail':'none'
+  return {version:2,source:'thumb-jpeg-400',advisoryOnly:true,exposure,detail,
     darkClipBps:Math.round(10000*dark/count),lightClipBps:Math.round(10000*light/count),
     p01,p50,p99,laplacianVariance:Math.round(laplacianVariance*10)/10,maxTileLaplacianVariance:Math.round(maxTile*10)/10}
 }

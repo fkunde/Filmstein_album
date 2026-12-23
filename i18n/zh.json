@@ -1268,5 +1268,14 @@
   "Matching upload is still in progress": "相同照片仍在上传，请稍后重试",
   "Large image is being prepared. Try again shortly.": "大图正在后台准备，请稍后重试。",
   "This large JPEG cannot be watermarked within the server limit. Download HD instead.": "此大图无法在服务器资源限制内添加水印，请下载高清图。",
-  "Large image is preparing or unavailable. Try again shortly or download HD.": "大图正在准备或暂时无法生成，请稍后重试或下载高清图。"
+  "Large image is preparing or unavailable. Try again shortly or download HD.": "大图正在准备或暂时无法生成，请稍后重试或下载高清图。",
+  "Photo screening": "照片筛选",
+  "Basic screening": "基础筛选",
+  "Smart screening": "智能筛选",
+  "Needs the Mac engine online.": "需要 Mac 引擎在线。",
+  "Server checks new thumbnails for extreme exposure and very low detail. Review suggestions only; photos remain visible.": "服务器检查新上传缩略图的极端曝光与极低细节。仅供人工复核，不会自动隐藏照片。",
+  "Review near-black": "复核近全黑",
+  "Review near-white": "复核近全白",
+  "Review exposure": "复核曝光",
+  "Review low detail": "复核低细节"
 }

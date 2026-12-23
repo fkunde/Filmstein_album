@@ -17,7 +17,7 @@ test('near blank extremes are explicit advisory only, never a rejection result',
  const white=measureThumbnailQuality(frame(252),400,400)
  assert.equal(black.exposure,'nearly_black');assert.equal(black.darkClipBps,10000)
  assert.equal(white.exposure,'nearly_white');assert.equal(white.lightClipBps,10000)
- for(const x of [black,white]){assert.equal(x.version,1);assert.equal(x.advisoryOnly,true);assert.equal(x.detail,'not_evaluated')}
+ for(const x of [black,white]){assert.equal(x.version,2);assert.equal(x.advisoryOnly,true);assert.equal(x.detail,'not_evaluated')}
 })
 test('isolated meaningful subjects and saturated colour protect low-key/high-key scenes',()=>{
  const point=(x:number,y:number)=>x>=180&&x<185&&y>=180&&y<185

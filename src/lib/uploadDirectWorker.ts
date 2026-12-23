@@ -20,6 +20,7 @@ import { configuredScratchObjectStore } from './mediaScratchPublishServer'
 import { publishScratchJpeg, publishScratchOriginal } from './mediaScratchPublish'
 import { renderScratchDisplay, renderScratchThumb, type RenderedScratchImage } from './mediaScratchRender'
 import {maybeInspectThumbnailQuality} from './thumbnailQualityPrecheck'
+import {extractProjectAiRetouchConfig} from './aiRetouchConfig'
 import {createMediaTimingReporter,timeMediaPhase,type MediaJobTiming} from './mediaWorkerTiming'
 const reportMediaTiming=createMediaTimingReporter()
 
@@ -101,7 +102,7 @@ async function stage(client: Client, job: Job, root: string, signal: AbortSignal
       const thumb = await timeMediaPhase(timing,'thumbPutHead',()=>persist(thumbImage,'thumb',s.id))
       // Optional, versioned A/B research signal. No original/HD decode or extra
       // database query. Published only with this thumb in the normal receipt.
-      const qualityPrecheck = process.env.SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK==='true'
+      const qualityPrecheck = process.env.SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK !== 'false' && s.upload_source !== 'customer_qr' && s.classification !== 'retouch_upload' && extractProjectAiRetouchConfig(job.preferences).basic_screen_on_upload === true
         ? await timeMediaPhase(timing,'thumbQualityPrecheck',()=>maybeInspectThumbnailQuality(thumbImage.path,true)) : undefined
       // A replacement retains its full-size original branch but uses the same HD
       // as every new upload. Old explicitly non-HD sessions retain their bound policy.

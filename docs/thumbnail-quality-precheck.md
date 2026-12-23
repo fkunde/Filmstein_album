@@ -1,13 +1,17 @@
-# Optional thumbnail quality calibration
+# Basic thumbnail screening (advisory review)
 
 This candidate does **not** disable AI, reject photos, set `ai_cull`, modify
 publication status, or delete anything. It produces advisory thumbnail
-measurements for a future, explicitly calibrated prefilter.
+measurements and private review tags, independent from Mac smart screening.
 
 ## Where and cost
 
-Enable only for a controlled calibration run using server-side
-`SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK=true`. The default is disabled.
+The global availability is on unless server-side
+`SNAPFLARE_THUMBNAIL_QUALITY_PRECHECK=false`. Each album must explicitly opt in
+with `visual_settings.ai_retouch.basic_screen_on_upload=true`; default is off,
+including existing albums with smart culling enabled. Settings are independent
+from Mac online state, smart culling or retouch. New smart opt-in requires the
+Mac online; existing configuration is not changed on a disconnect.
 The direct media worker already produces a maximum 400×400 JPEG thumbnail.
 The optional precheck decodes that existing derivative (not the uploaded
 original, display, R2 object again, or AI output), using bounded Sharp
@@ -21,9 +25,10 @@ Results are stored in the immutable thumbnail row, under the namespaced
 `photo_files.exif.quality_precheck` field. This is derived telemetry rather
 than camera EXIF, placed here because the existing trusted worker publication
 already passes each branch's EXIF JSON to the database in its atomic receipt.
-No new migration, database update, request, R2 fetch, cache, dependency or
-public API field is necessary. A failed or unsupported precheck is omitted;
-photo processing continues. Version=1, source=`thumb-jpeg-400`, and
+No migration, extra per-image database update/request, R2 fetch, cache,
+new dependency or public API field is necessary. Management album API exposes
+only the versioned categorical review signal; public/client payloads omit it. A failed or unsupported precheck is omitted;
+photo processing continues. Version=2, source=`thumb-jpeg-400`, and
 advisoryOnly=true are mandatory. The private server query can select the
 first-version thumb when reviewing the original's precheck; do not confuse a
 later AI-produced thumb with the original's score. Existing albums are not
@@ -35,7 +40,7 @@ A lightweight local synthetic benchmark: 32 400×400 random-noise JPEG samples,
 benchmark). This does **not** establish the German 1-core VPS overhead. The
 existing aggregate media-timing log has optional `thumbQualityPrecheck`
 phase only when enabled; compare CPU, queue time, swap and upload throughput
-against the disabled baseline before activation.
+against the disabled baseline when the user explicitly enables an album.
 
 ## Signals (not classification verdicts)
 
@@ -49,8 +54,8 @@ against the disabled baseline before activation.
 * Report clipped fractions in basis points, luma p01/p50/p99, global
   Laplacian variance and maximum of 16 tile variances. Very-low-detail is
   only an advisory hint when the image is at least 128 px on both axes,
-  non-extreme, has tonal range p99−p01 ≥20, global variance <3 and every
-  tile variance <8. A single sharp subject region prevents an automatic
+  non-extreme, has tonal range p99−p01 ≥20, global variance <60 and every
+  tile variance <250. A single sharp subject region prevents an automatic
   low-detail hint. Tiny, flat, and extreme frames are not evaluated for
   detail. No equivalent of `CULLED_BLUR` is produced.
 
@@ -80,3 +85,23 @@ precision/recall score on actual photographs.
 4. Disable at any time using the same flag, with no migration or cleanup
    required. Version future thresholds so historical calibration remains
    interpretable.
+
+## Authorized album calibration, 2026-12-23
+
+Read-only metadata identified the named test album with 106 photos. Mac queried
+only that album's current thumbnail rows and downloaded 106/106 bounded JPEG
+thumbnails straight from R2; no source/HD images, VPS media relay or photo
+mutations. Initial strict detail threshold 3/8 flagged 0/106. The 106-photo
+contact sheet (checked locally) contained one unequivocally whole-frame blurred
+frame (sample 74; global Laplacian variance 42.0 and largest tile 202.5). The
+next lowest global variance was 110.7 with localized detail (tile 591.9).
+Version 2's global <60, max tile <250 marks sample 74 alone; the other 105 were
+not obviously wholly blurred at thumbnail resolution. In-sample coarse visual
+comparison: 1 detected obvious blur, 0 observed obvious false positives, 105
+not flagged; this is calibration on the same set, not unbiased precision/recall
+or a validated autofocus measure. No whole-frame near-black/near-white positive
+was visible; several intentional dark stage/low-key frames remained unflagged.
+Exposure sensitivity is not measured on real positive examples. Partial focus
+errors, intentional motion/bokeh, subtle face blur, and moderate underexposure
+require human or smart review. Synthetic tests validate catastrophic exposure.
+No thresholds automatically hide, alter, discard or skip AI for an image.

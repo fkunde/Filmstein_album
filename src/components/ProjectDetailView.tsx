@@ -170,6 +170,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [names,setNames]=useState(defaultNames);
   const [ratingFilter,setRatingFilter]=useState("all");
   const [versionFilter,setVersionFilter]=useState("all");
+  const [basicFilter,setBasicFilter]=useState<"all"|"exposure"|"detail">("all");
   const [aiCullFilter, setAiCullFilter] = useState<AiCullFilter>("all");
   const [hiddenNames,setHiddenNames]=useState(false);
   const [reviewError,setReviewError]=useState(false);
@@ -460,10 +461,12 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const aiCullCounts = useMemo(() => countAiCullFilters(baseFilteredPhotos), [baseFilteredPhotos]);
   const hasAnyAiCullResults = aiCullCounts.best + aiCullCounts.blink + aiCullCounts.duplicate + aiCullCounts.blur > 0;
 
+  const basicCounts=useMemo(()=>({exposure:baseFilteredPhotos.filter(p=>p.basicScreen && p.basicScreen.exposure!=="none").length,
+    detail:baseFilteredPhotos.filter(p=>p.basicScreen?.detail==="very_low_detail").length}),[baseFilteredPhotos]);
   const filteredPhotos = useMemo(() => {
-    if (aiCullFilter === "all") return baseFilteredPhotos;
-    return baseFilteredPhotos.filter((p) => matchesAiCullFilter(p, aiCullFilter));
-  }, [baseFilteredPhotos, aiCullFilter]);
+    return baseFilteredPhotos.filter(p=>matchesAiCullFilter(p,aiCullFilter) && (basicFilter==="all" ||
+      (basicFilter==="exposure" ? !!p.basicScreen && p.basicScreen.exposure!=="none" : p.basicScreen?.detail==="very_low_detail")));
+  }, [baseFilteredPhotos, aiCullFilter,basicFilter]);
 
   const publishedCount = filteredPhotos.filter(p => p.isPublished).length;
   const displayPhotos = useMemo(() => {
@@ -474,7 +477,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const selectedPhotoIds = useMemo(()=>new Set(displayPhotos.filter(p=>selection.has(p.id)).map(p=>p.id)),[selection,displayPhotos]);
   if(selection.size!==selectedPhotoIds.size)setSelectedPhotoIds(selectedPhotoIds);
 
-  const filtering = !!activeClient || ratingFilter!=="all" || versionFilter!=="all" || aiCullFilter!=="all" || publishFilter !== "all" || !!searchQuery.trim() || clientMarkedFilter || colorFilter.length > 0;
+  const filtering = !!activeClient || ratingFilter!=="all" || versionFilter!=="all" || aiCullFilter!=="all" || basicFilter!=="all" || publishFilter !== "all" || !!searchQuery.trim() || clientMarkedFilter || colorFilter.length > 0;
   const childAlbums = useMemo(
     () => getChildAlbums(albumsForUi, activeAlbum),
     [activeAlbum, albumsForUi],
@@ -489,7 +492,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     setSearchQuery("");
     setClientMarkedFilter(false);
     setActiveClient("");
-    setColorFilter([]);setRatingFilter("all");setVersionFilter("all");setAiCullFilter("all");
+    setColorFilter([]);setRatingFilter("all");setVersionFilter("all");setAiCullFilter("all");setBasicFilter("all");
     setPublishFilter("all");
     anchor.current = null;
     setSelectedPhotoIds(new Set());
@@ -1772,6 +1775,12 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 })}
               </div>
 
+              {(basicCounts.exposure>0 || basicCounts.detail>0 || basicFilter!=="all") && <div className="mb-2 flex w-full flex-wrap items-center gap-1.5" role="group" aria-label={tr("Basic screening")}>
+                <span className="text-xs text-gallery-stone">{tr("Basic screening")}:</span>
+                {([["all","All",baseFilteredPhotos.length],["exposure","Review exposure",basicCounts.exposure],["detail","Review low detail",basicCounts.detail]] as const).map(([key,label,count])=><button key={key} type="button" aria-pressed={basicFilter===key}
+                  onClick={()=>setBasicFilter(key)} className={`inline-flex min-h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium ${basicFilter===key?"border-tech-blue bg-tech-blue-soft text-tech-blue":"border-gallery-line bg-gallery-surface text-gallery-stone"}`}>
+                  {tr(label)} <span className="tabular-nums">{count}</span></button>)}
+              </div>}
               {hasAnyAiCullResults || aiCullFilter !== "all" ? (
                 <div
                   className="mb-2 flex w-full flex-wrap items-center gap-1.5"
@@ -2153,9 +2162,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       role="menu"
                       className="sf-dialog-in absolute right-0 bottom-full mb-2 max-h-[60dvh] w-56 overflow-y-auto rounded-md border border-gallery-line bg-gallery-surface p-1.5 text-gallery-ink shadow-float"
                     >
-                      {aiEngineOnline && <button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
+                      {<button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
                         onClick={() => {setBatchMoreOpen(false); aiRetouchTriggerRef.current?.("screen")}}>
-                        <SlidersHorizontal size={16}/>{tr("AI culling")}
+                        <SlidersHorizontal size={16}/>{tr("Photo screening")}
                       </button>}
                 <button
                   type="button"

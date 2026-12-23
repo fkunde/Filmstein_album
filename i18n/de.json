@@ -1268,5 +1268,14 @@
   "Matching upload is still in progress": "Identischer Upload läuft noch",
   "Large image is being prepared. Try again shortly.": "Das große Bild wird vorbereitet. Bitte versuchen Sie es gleich erneut.",
   "This large JPEG cannot be watermarked within the server limit. Download HD instead.": "Dieses große JPEG kann innerhalb des Serverlimits nicht mit einem Wasserzeichen versehen werden. Bitte laden Sie die HD-Version herunter.",
-  "Large image is preparing or unavailable. Try again shortly or download HD.": "Das große Bild wird vorbereitet oder ist nicht verfügbar. Bitte versuchen Sie es erneut oder laden Sie die HD-Version herunter."
+  "Large image is preparing or unavailable. Try again shortly or download HD.": "Das große Bild wird vorbereitet oder ist nicht verfügbar. Bitte versuchen Sie es erneut oder laden Sie die HD-Version herunter.",
+  "Photo screening": "Fotoauswahl",
+  "Basic screening": "Basisprüfung",
+  "Smart screening": "Intelligente Auswahl",
+  "Needs the Mac engine online.": "Mac-Engine muss online sein.",
+  "Server checks new thumbnails for extreme exposure and very low detail. Review suggestions only; photos remain visible.": "Der Server prüft neue Vorschaubilder auf extreme Belichtung und sehr geringe Details. Nur Prüfhinweise, Fotos bleiben sichtbar.",
+  "Review near-black": "Fast schwarze Aufnahme prüfen",
+  "Review near-white": "Fast weiße Aufnahme prüfen",
+  "Review exposure": "Belichtung prüfen",
+  "Review low detail": "Geringe Details prüfen"
 }

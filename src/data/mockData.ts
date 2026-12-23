@@ -8,6 +8,7 @@ export interface ProjectAiRetouchConfig {
   enabled: boolean;
   auto_on_upload: boolean;
   cull_on_upload: boolean;
+  basic_screen_on_upload?: boolean;
   preset: string;
   intensity: number;
   enable_crop_2a: boolean;
@@ -192,6 +193,7 @@ export interface Photo {
   aiPending?: boolean;
   aiRetouch?: PhotoAiRetouchMeta;
   aiCull?: PhotoAiCullMeta;
+  basicScreen?: { exposure: "nearly_black" | "nearly_white" | "none"; detail: "very_low_detail" | "none" | "not_evaluated" };
 }
 
 export interface UploadFile {
