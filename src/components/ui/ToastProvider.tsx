@@ -1,6 +1,7 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CheckCircle2, AlertCircle, Info, X, RotateCcw } from "lucide-react";
 
 export type ToastVariant = "default" | "success" | "error" | "info";
@@ -35,8 +36,25 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 const MAX_VISIBLE_TOASTS = 3;
 
+/** Dialogs live in the browser top layer; ordinary body z-index cannot
+ * cross their backdrop. Prefer the actual focused dialog (also handles nested
+ * modals), then the last modal. */
+function activeDialog(): HTMLDialogElement | null {
+  if(typeof document === "undefined") return null;
+  try {
+    const focused = document.activeElement?.closest<HTMLDialogElement>("dialog:modal");
+    if(focused) return focused;
+    const last = Array.from(document.querySelectorAll<HTMLDialogElement>("dialog:modal")).at(-1);
+    if(last) return last;
+  } catch { /* Older DOM implementations do not support :modal. */ }
+  return document.activeElement?.closest<HTMLDialogElement>("dialog[open]") ??
+    Array.from(document.querySelectorAll<HTMLDialogElement>("dialog[open]")).at(-1) ?? null;
+}
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const [dialogTarget,setDialogTarget] = useState<HTMLDialogElement|null>(null);
+  const stackRef=useRef<HTMLDivElement>(null);
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const counter = useRef(0);
 
@@ -81,6 +99,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       };
 
       clearTimer(id);
+      setDialogTarget(activeDialog());
       setItems((prev) => {
         const filtered = prev.filter((t) => t.id !== id);
         return [...filtered.slice(-(MAX_VISIBLE_TOASTS - 1)), next];
@@ -103,13 +122,35 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  return (
-    <ToastContext.Provider value={{ toast, dismiss, dismissAll }}>
-      {children}
+  // Observe only while visible, so closing a modal restores an active toast
+  // to the page and a newly opened nested modal gets priority. The stack is
+  // portaled into the modal to avoid inert content/its backdrop.
+  useEffect(()=>{
+    if(!items.length) return;
+    const reconcile=()=>setDialogTarget(activeDialog());
+    const observer=new MutationObserver(reconcile);
+    observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["open"]});
+    document.addEventListener("focusin",reconcile);
+    return ()=>{observer.disconnect();document.removeEventListener("focusin",reconcile)};
+  },[items.length>0]);
+  useLayoutEffect(()=>{
+    const stack=stackRef.current;
+    if(!dialogTarget || !items.length || !stack) return;
+    // Manual popover is in the same modal's top layer and above its scrolling
+    // contents. Fallback remains a portal inside the dialog.
+    if(typeof stack.showPopover === "function") {
+      try { if(!stack.matches(":popover-open"))stack.showPopover(); }
+      catch { stack.removeAttribute("popover"); }
+    } else stack.removeAttribute("popover");
+    return ()=>{try { if(stack.matches(":popover-open")) stack.hidePopover(); } catch {}};
+  },[dialogTarget,items.length>0]);
+  const stack=(
       <div
+        ref={stackRef}
+        popover={dialogTarget && items.length ? "manual" : undefined}
         aria-live="polite"
         aria-atomic="false"
-        className="pointer-events-none fixed inset-x-0 top-[max(1rem,env(safe-area-inset-top))] z-[1400] flex flex-col items-center gap-2 px-3 sm:px-5"
+        className="sf-toast-stack pointer-events-none fixed inset-x-0 top-[max(1rem,env(safe-area-inset-top))] z-[1400] flex flex-col items-center gap-2 px-3 sm:px-5"
       >
         {items.map((item) => {
           const isError = item.variant === "error";
@@ -166,6 +207,11 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
           );
         })}
       </div>
+  );
+  return (
+    <ToastContext.Provider value={{ toast, dismiss, dismissAll }}>
+      {children}
+      {dialogTarget?.isConnected && items.length ? createPortal(stack,dialogTarget) : stack}
     </ToastContext.Provider>
   );
 }

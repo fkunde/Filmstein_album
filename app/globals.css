@@ -489,3 +489,6 @@
   .sf-gallery-fade { animation: sf-gallery-fade 360ms var(--ease-out-studio) both; }
   .sf-skeleton { animation: sf-shimmer 1.5s ease-in-out infinite; }
 }
+
+/* Toasts over native dialogs enter the same top layer. Reset popover UA insets. */
+.sf-toast-stack:popover-open { margin: 0; border: 0; background: transparent; bottom: auto; width: auto; max-width: none; overflow: visible; }
