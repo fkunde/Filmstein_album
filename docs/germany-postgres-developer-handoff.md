@@ -67,3 +67,45 @@ or expose PostgREST publicly. Rollback is the neighboring rollback file.
 Production verification: both readiness RPCs HTTP 200 true; actual selection
 fields query HTTP 200 empty array for the test project; no delete privilege.
 No customer photo or selection records were modified.
+
+### Production pressure test 2026-12-23 (56694a6)
+
+Actual multiple web batches, 356 acknowledged originals totaling 3,695 MiB
+(3.61 GiB), all 356 completed. No failed *accepted* upload sessions, OOM kills,
+database deadlocks or temporary database bytes. Before the bridge fix, the
+guard rejected a 308-file attempt before creating sessions; later duplicate
+attempts rejected by the active-claim guard are not counted as accepted jobs.
+Those duplicate preflight cases are covered by the follow-up candidate.
+
+Observed activity 14:29:00–14:48:14 UTC, first session 14:29:12, final session
+created 14:41:51, all originals acknowledged by the 14:42:10 sample and final
+render 14:48:11. Two lightweight probe files were joined by absolute timestamp,
+discarding the 11-second overlap; no probe restart of production services.
+VPS 1 vCPU, 954 MiB RAM. Samples for actual old 88-photo test span
+2026-12-22 21:08:36–21:17:24 UTC.
+
+| Metric | Old 88 | New 356 |
+|---|---:|---:|
+| Active sample window seconds | 528 | 1153 |
+| Photos/minute (including transfer overlap) | 10.0 | 18.5 |
+| Max simultaneous app + media cgroup MiB | 583 | 320.5 |
+| Minimum available system memory MiB | 43.6 | 110.8 |
+| Host CPU peak / mean (%) | 100 / 60.1 | 78.7 / 42.1 |
+| PG cgroup peak MiB | 85.3 | 88.9 |
+| DB transaction commits | 3518 | 10696 |
+| Tuples returned | 2405098 | 1172673 |
+| Physical block reads / cache hits | 137 / 262077 | 10 / 518991 |
+| Peak observed DB connections | 5 | 8 |
+| Cumulative swap-in/out MiB | 4066 / 3686 | 5203 / 5239 |
+| Scratch peak MiB | n/a | 25.5 |
+| Network peak RX/TX Mbit/s | 52.7 / 8.4 | 109.1 / 106.9 |
+
+The two batches differ in file count and sizes; rates are observational, not
+a controlled benchmark. App alone peaked at 142.8 MiB, worker at 180 MiB and
+65% CPU (intentional cap). Combined peak memory lower ~45%; tuples returned
+per accepted photo lower ~88%, swap-in per photo lower ~68%; absolute swap
+traffic remains substantial. Keep the CPU cap to preserve web/DB responsiveness.
+R2 remains authoritative, local scratch low and bounded. PostgreSQL not the
+primary bottleneck; avoid adding image traffic to the web process. The probe
+was stopped after the final drain; results are aggregates, no photos or
+credentials in this document.
