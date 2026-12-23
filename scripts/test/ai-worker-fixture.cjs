@@ -192,12 +192,13 @@ async function main(){
  const album=randomUUID()
  await rows('insert into projects(id,visual_settings) values($1,$2)',[album,{}])
  const photos=Array.from({length:500},(_,i)=>'GP-BURST-'+String(i).padStart(4,'0'))
- await rows("insert into photos(global_photo_id,project_id,updated_at) select pid,$1,now()+idx*interval '100 milliseconds' from unnest($2::text[]) with ordinality as x(pid,idx)",[album,photos])
- await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at)
- select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at
+ await rows("insert into photos(global_photo_id,project_id,updated_at) select pid,$1,now()+(501-idx)*interval '100 milliseconds' from unnest($2::text[]) with ordinality as x(pid,idx)",[album,photos])
+ await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at,exif)
+ select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at,
+ jsonb_build_object('captured_at',to_char(timestamp '2026-01-01 10:00:00'+regexp_replace(global_photo_id,'^.*-','')::int*interval '100 milliseconds','YYYY-MM-DD"T"HH24:MI:SS.MS')||'Z')
  from photos cross join unnest(array['original','display']) b where project_id=$1::uuid`,[album])
  await rows("update photos p set original_file_id=o.id,retouched_file_id=d.id from photo_files o,photo_files d where o.photo_id=p.global_photo_id and d.photo_id=p.global_photo_id and o.branch_type='original' and d.branch_type='display' and p.project_id=$1",[album])
- const queued=await submit(album,photos)
+ const queued=await submit(album,[...photos].reverse())
  assert.equal(queued.queued,500)
  let committed=0,pages=0
  while(committed<500){
@@ -236,8 +237,9 @@ async function main(){
  const forcedPhotos=Array.from({length:40},(_,i)=>'GP-DEFER-'+String(i).padStart(2,'0'))
  await rows('insert into projects(id,visual_settings) values($1,$2)',[forcedAlbum,{}])
  await rows("insert into photos(global_photo_id,project_id,updated_at) select pid,$1,now()+idx*interval '100 milliseconds' from unnest($2::text[]) with ordinality as x(pid,idx)",[forcedAlbum,forcedPhotos])
- await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at)
- select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at
+ await rows(`insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,created_at,exif)
+ select global_photo_id,b,1,$1::text||'/'||global_photo_id||'/'||b||'/test.jpg','fixture-bucket','r2',1600,800,updated_at,
+ jsonb_build_object('captured_at',to_char(timestamp '2026-01-01 10:00:00'+regexp_replace(global_photo_id,'^.*-','')::int*interval '100 milliseconds','YYYY-MM-DD"T"HH24:MI:SS.MS')||'Z')
  from photos cross join unnest(array['original','display']) b where project_id=$1::uuid`,[forcedAlbum])
  await rows("update photos p set original_file_id=o.id,retouched_file_id=d.id from photo_files o,photo_files d where o.photo_id=p.global_photo_id and d.photo_id=p.global_photo_id and o.branch_type='original' and d.branch_type='display' and p.project_id=$1",[forcedAlbum])
  const forcedRun=await submit(forcedAlbum,forcedPhotos)
@@ -270,6 +272,50 @@ async function main(){
  assert.equal((await progress(forcedAlbum,forcedRun.runId)).failed,0)
  assert.equal((await one("select count(*) from photos where project_id=$1 and metadata->'ai_cull' is not null",[forcedAlbum])).count,'40')
  console.log('PASS durable defer budget forces atomic finalization, rejects another tail defer, exact ACK replay; all 40 decisions survive')
+ // Durable chronological boundary: a later arrival predating a published
+ // burst gets independent quality checks, not a retroactive duplicate vote.
+ const lateAlbum=randomUUID()
+ const cullSettings={ai_retouch:{cull_on_upload:true}}
+ await rows('insert into projects(id,visual_settings) values($1,$2)',[lateAlbum,cullSettings])
+ const auto=async(pid,captured_at)=>{
+   await rows("insert into photos(global_photo_id,project_id,updated_at,upload_source) values($1,$2,now(),'admin')",[pid,lateAlbum])
+   const ids=[]
+   for(const b of ['original','display']){
+     ids.push((await one("insert into photo_files(photo_id,branch_type,version_no,object_key,bucket_name,storage_provider,width,height,exif) values($1,$2,1,$3,'fixture-bucket','r2',1600,800,$4) returning id",[pid,b,lateAlbum+'/'+pid+'/'+b+'/test.jpg',captured_at?{captured_at}:{}])).id)
+   }
+   await rows('update photos set original_file_id=$2,retouched_file_id=$3 where global_photo_id=$1',[pid,...ids])
+   await rows("insert into snapflare_ai.inbox values($1,$2)",[randomUUID(),{photoId:pid,projectId:lateAlbum,folderId:null,originalId:ids[0],displayId:ids[1],category:null,settings:cullSettings}])
+ }
+ const claimCapture=async()=>await request('claim',{...identity,captureOrderingV1:true})
+ await auto('GP-CAP-FIRST','2026-01-01T10:00:01.100Z')
+ assert.equal((await claimCapture()).job,null)
+ await new Promise(resolve=>setTimeout(resolve,3650))
+ const committedCapture=(await claimCapture()).job
+ assert.equal(committedCapture.projectId,lateAlbum)
+ assert.equal(committedCapture.items[0].timestamp,Date.parse('2026-01-01T10:00:01.100Z')/1000)
+ await request('complete',{...identity,leaseId:committedCapture.leaseId,cullDecisions:decisionsFor(committedCapture.items),retouchedPhotos:[],failedPhotoIds:[]})
+ delete global.photoQueue;delete global.retouchWorkerLeases
+ api=await entry()
+ await auto('GP-CAP-LATE','2026-01-01T10:00:00.100Z')
+ assert.equal((await claimCapture()).job,null)
+ await new Promise(resolve=>setTimeout(resolve,3650))
+ const late=(await claimCapture()).job
+ assert.equal(late.items[0].photoId,'GP-CAP-LATE')
+ assert.equal(late.items[0].timestamp,null);assert.equal(late.moreFrames,false)
+ await request('complete',{...identity,leaseId:late.leaseId,cullDecisions:decisionsFor(late.items),retouchedPhotos:[],failedPhotoIds:[]})
+ await auto('GP-CAP-UNKNOWN-1');await auto('GP-CAP-UNKNOWN-2')
+ const old=(await request('claim',identity)).job
+ assert.equal(old.items.length,1);assert.equal(old.items[0].timestamp,null);assert.equal(old.moreFrames,false)
+ await request('complete',{...identity,leaseId:old.leaseId,cullDecisions:decisionsFor(old.items),retouchedPhotos:[],failedPhotoIds:[]})
+ await auto('GP-CAP-UNKNOWN-3')
+ assert.equal((await claimCapture()).job,null)
+ await new Promise(resolve=>setTimeout(resolve,3650))
+ const modern=(await claimCapture()).job
+ assert.ok(modern.items.length>=1)
+ assert.ok(modern.items.every(x=>x.timestamp===null));assert.equal(modern.moreFrames,false)
+ await request('complete',{...identity,leaseId:modern.leaseId,cullDecisions:decisionsFor(modern.items),retouchedPhotos:[],failedPhotoIds:[]})
+ console.log('PASS authority EXIF order, durable late capture after restart, legacy unknown isolation and negotiated unknown batch')
+
 
  // Retouch-only rolling lease: 12 reserved once, immediate subset publication
  // and retry, even after losing Node in-memory state. No customer data.

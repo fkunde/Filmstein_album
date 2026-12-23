@@ -18,7 +18,7 @@ type Branch=typeof branches[number]
 type Descriptor={width:number;height:number;bytes:number;sha256:string}
 type Manifest=Record<Branch,Descriptor>
 type Spec=PhotoJob & {
-  timestamp?:number; moreFrames?:boolean; forceFinalizeTail?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
+  timestamp?:number|null; moreFrames?:boolean; forceFinalizeTail?:boolean; action:'cull'|'retouch'; engine:string; sourceId:string; objectKey:string; width:number; height:number
   preset:string; intensity:number; edge:string; keys:Record<Branch,string>; attemptKey:string
 }
 export function check(ok:unknown):asserts ok {if(!ok) throw Error('Rejected worker metadata')}
@@ -157,9 +157,9 @@ export async function publishResults(body:Record<string,unknown>,worker:string){
     // mixed lease, not only the particular frame which exceeded its defer cap.
     check(allTasks.every(t=>!t.spec.forceFinalizeTail))
     const ordered=tasks.map(t=>t.spec).filter(j=>j.action==='cull'&&!failed.has(j.photoId))
-      .sort((a,b)=>Number(a.timestamp)-Number(b.timestamp)||a.photoId.localeCompare(b.photoId))
+      .sort((a,b)=>(a.timestamp??Infinity)-(b.timestamp??Infinity)||(a.photoId<b.photoId?-1:a.photoId>b.photoId?1:0))
     check(deferredIds.length===deferred.size && ordered.length>=deferred.size &&
-      ordered.slice(-deferred.size).every(j=>j.moreFrames && deferred.has(j.photoId) && !decisions.has(j.photoId) && !edits.has(j.photoId)))
+      ordered.slice(-deferred.size).every(j=>j.moreFrames && typeof j.timestamp==='number' && deferred.has(j.photoId) && !decisions.has(j.photoId) && !edits.has(j.photoId)))
   }
   // Partial publication is restricted to pure retouch streams; combined/cull
   // streams must retain all-or-nothing burst semantics and deferred-tail checks.

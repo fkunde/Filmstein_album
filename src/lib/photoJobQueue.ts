@@ -2,12 +2,14 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ProjectAiRetouchConfig } from '../data/mockData.ts'
+import {compareCaptureOrder,type CaptureOrder} from './captureOrdering.ts'
 
 export type PhotoTarget = {
   folderId: string | null
   photoId: string
   originalId: string
   displayId: string
+  captureOrder?: CaptureOrder
 }
 
 type Actions = { cull: boolean; retouch: boolean }
@@ -51,6 +53,8 @@ export function isRetouchBatchSize(value: unknown): value is number {
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const key = (job: PhotoJob) => hash(JSON.stringify([job.projectId, job.photoId, job.originalId]))
 const manualFile = (projectId: string) => 'manual-' + hash(projectId) + '.json'
+const clock=(j:PhotoJob)=>j.cull ? j.captureOrder?.clock ?? 'legacy' : 'retouch'
+const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId,clock(j)])
 
 /** One persistent Node server. Only IDs and instructions are stored, never photo data. */
 export class PhotoJobQueue {
@@ -182,17 +186,44 @@ export class PhotoJobQueue {
     })
   }
 
+  /** Upgrade only legacy pending metadata, not photo identities or queuedAt. */
+  async hydrateCaptureOrders(orders: ReadonlyMap<string,CaptureOrder>) {
+    if(!orders.size)return
+    await this.load()
+    return this.commit(async()=>{
+      for(const job of this.jobs.values()){
+        const captureOrder=job.cull && job.captureOrder===undefined?orders.get(job.originalId):undefined
+        if(captureOrder)await this.save({...job,captureOrder})
+      }
+      for(const [projectId,runs] of this.runs){
+        let changed=false
+        const next=runs.map(run=>{
+          const jobs=run.jobs.map(job=>{
+            const captureOrder=job.cull && job.captureOrder===undefined?orders.get(job.originalId):undefined
+            if(!captureOrder)return job
+            changed=true
+            return {...job,captureOrder}
+          })
+          return {...run,jobs}
+        })
+        if(changed)await this.saveRuns(projectId,next)
+      }
+    })
+  }
   hasFollowingFrames(batch:PhotoJob[]) {
     const first=batch[0]
-    return first?.cull && this.pending(first.projectId).some(j=>j.cull && j.folderId===first.folderId &&
-      j.runId===first.runId && j.retouch===first.retouch && j.retryAt<=Date.now() && !batch.includes(j))
+    if(!first?.cull||clock(first)==='unknown')return false
+    const timestamps=batch.map(j=>j.captureOrder?.timestamp).filter((t):t is number=>typeof t==='number')
+    const last=timestamps.length?Math.max(...timestamps):null
+    return this.pending(first.projectId).some(j=>stream(j)===stream(first)&&!batch.includes(j)&&
+      (last===null ? j.retryAt<=Date.now() : typeof j.captureOrder?.timestamp==='number' &&
+       j.captureOrder.timestamp>=last && j.captureOrder.timestamp-last<=2.5))
   }
 
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
-  batch(now: number, excludeKeys?: ReadonlySet<string>, retouchBatchSize = RETOUCH_BATCH_DEFAULT, retouchOnly = false) {
+  batch(now: number, excludeKeys?: ReadonlySet<string>, retouchBatchSize = RETOUCH_BATCH_DEFAULT, retouchOnly = false, allowUnknownBatch=false) {
     const retouchLimit = isRetouchBatchSize(retouchBatchSize) ? retouchBatchSize : RETOUCH_BATCH_DEFAULT
     const pending=this.pending()
-    const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId])
     // Do not hand a later page of the same burst stream to another poller.
     const active=new Set(pending.filter(j=>j.cull && excludeKeys?.has(`${j.projectId}:${j.photoId}:${j.originalId}`)).map(stream))
     const due = pending
@@ -206,16 +237,30 @@ export class PhotoJobQueue {
     for (const j of due) {
       const id = stream(j)
       const group = groups.get(id) ?? []
-      if (group.length < (j.cull ? 14 : retouchLimit)) group.push(j)
+      group.push(j)
       groups.set(id, group)
     }
     // Alternate ready work so a large manual selection does not block live uploads.
     let fallback: PhotoJob[] = []
     for (const group of groups.values()) {
-      if (group[0].runId || !group[0].cull || group.length === 14 ||
-          now - group[0].queuedAt >= 9000 || now - group[group.length - 1].queuedAt >= 3500) {
-        if (Boolean(group[0].runId) !== this.lastWasManual) return group
-        if (!fallback.length) fallback = group
+      // FIFO determines stream fairness and the upload settling window, not
+      // the capture sequence of the actual leased frames.
+      const first=group[0],lastQueued=group[group.length-1].queuedAt
+      const limit=first.cull ? (clock(first)==='unknown'&&!allowUnknownBatch?1:14) : retouchLimit
+      if(first.runId || !first.cull || group.length>=limit ||
+          now-first.queuedAt>=9000 || now-lastQueued>=3500){
+        let ordered=first.cull ? [...group].sort(compareCaptureOrder) : group
+        if(first.cull&&(clock(first)==='absolute'||clock(first)==='wall')){
+          // An earlier captured frame temporarily backing off for a genuine
+          // failure must not be jumped by a later near-time burst page.
+          const blocking=pending.filter(j=>stream(j)===stream(first)&&j.retryAt>now)
+            .sort(compareCaptureOrder)[0]
+          if(blocking)ordered=ordered.filter(j=>compareCaptureOrder(j,blocking)<0)
+        }
+        const page=ordered.slice(0,limit)
+        if(!page.length)continue
+        if(Boolean(first.runId)!==this.lastWasManual)return page
+        if(!fallback.length)fallback=page
       }
     }
     return fallback
@@ -246,9 +291,9 @@ export class PhotoJobQueue {
     await this.saveRuns(projectId, [...retained, next])
   }
 
-  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now(), retouchBatchSize = RETOUCH_BATCH_DEFAULT, retouchOnly = false): Promise<PhotoJob[]> {
+  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now(), retouchBatchSize = RETOUCH_BATCH_DEFAULT, retouchOnly = false, allowUnknownBatch=false): Promise<PhotoJob[]> {
     await this.load()
-    const batch = this.batch(now, excludeKeys, retouchBatchSize, retouchOnly)
+    const batch = this.batch(now, excludeKeys, retouchBatchSize, retouchOnly, allowUnknownBatch)
     if (batch.length) this.lastWasManual = Boolean(batch[0].runId)
     return batch
   }

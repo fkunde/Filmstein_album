@@ -22,6 +22,7 @@ from datetime import datetime
 from threading import BoundedSemaphore, Condition, Lock, local
 import hashlib
 import io
+import math
 from binascii import b2a_base64
 import getpass
 import json
@@ -436,6 +437,31 @@ def prefetch_headroom(response, requested, remaining):
 # Combined cull/retouch leases retain a bounded, private spool of *immutable*
 # original JPEGs. TemporaryFile descriptors disappear even after a hard process
 # exit on macOS/POSIX. No file is written to application/cache or served to users.
+def cull_fingerprint_flags(items, more_frames):
+    """Time is a cheap exact prefilter; never skip enabled quality checks.
+
+    An isolated timestamp cannot pass the current <=2.5s adjacency test. For
+    unknown timestamps, grouping is forbidden. Preserve boundary candidates
+    and conservative fingerprints if the incoming capture order is not sorted.
+    """
+    timestamps = [it.get("timestamp") for it in items]
+    known = lambda t: type(t) in (int,float) and math.isfinite(t)
+    numeric = [t for t in timestamps if known(t)]
+    sorted_capture = numeric == sorted(numeric) and len(numeric)==len(timestamps)
+    flags = []
+    for i, t in enumerate(timestamps):
+        if not known(t):
+            flags.append(False)
+            continue
+        if not sorted_capture:
+            flags.append(True)
+            continue
+        adjacent = [timestamps[j] for j in (i-1,i+1) if 0<=j<len(timestamps)]
+        flags.append(any(known(n) and abs(t-n)<=2.5 for n in adjacent) or
+                     (i==len(timestamps)-1 and bool(more_frames)))
+    return flags
+
+
 COMBINED_SPOOL_MAX_BYTES = 512 * 1024**2
 COMBINED_SPOOL_FREE_RESERVE = 1024**3
 COMBINED_MAX_RETOUCH_SLOTS = 4
@@ -521,6 +547,7 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
         burst_sim_threshold=0.85, drop_single_blink=True,
     )
     item_map = {str(it["photoId"]): it for it in cull_items}
+    flags=cull_fingerprint_flags(cull_items,job.get("moreFrames"))
     # Independent IMAGE-mode landmarker instances, never shared across
     # inference threads. Reserve one retouch slot when adding a second cull
     # lane so combined tasks do not grow the expensive full-resolution pool.
@@ -571,7 +598,7 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
              ThreadPoolExecutor(max_workers=edit_slots, thread_name_prefix="snapflare-combined-edit") as edits:
             analyses = {}
 
-            def analyze_one(it):
+            def analyze_one(index,it):
                 pid = str(it["photoId"])
                 # At the one-slot safety floor, a full-res edit and frame
                 # inference cannot overlap. Above it, the two bounded pools
@@ -587,8 +614,9 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
                     rgb_u8, _ = decode_bytes_to_srgb(raw, max_edge=1600)
                     del raw
                     ts_val = float(it["timestamp"]) if it.get("timestamp") is not None else None
+                    fp={} if flags[index] else {"compute_burst_fingerprint":False}
                     rep = analyze_frame_quality(rgb_u8, landmarker=model(), photo_id=pid,
-                                                timestamp=ts_val, yunet_path=adapter.yunet_path)
+                                                timestamp=ts_val, yunet_path=adapter.yunet_path,**fp)
                     record("cull_analysis_s", time.monotonic() - t)
                     record("cull_frames", 1)
                     return rep
@@ -654,7 +682,7 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
             def fill_analyses():
                 nonlocal cursor
                 while cursor < len(cull_items) and len(analyses) < cull_slots and can_start():
-                    analyses[cursor] = reads.submit(analyze_one, cull_items[cursor])
+                    analyses[cursor] = reads.submit(analyze_one,cursor,cull_items[cursor])
                     cursor += 1
 
             fill_analyses()
@@ -684,7 +712,8 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
                     save_results()
 
             tail = culler.flush()
-            if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (burst_n or failed_ids):
+            if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (burst_n or failed_ids) and all(
+                    item_map[str(d["photo_id"])].get("timestamp") is not None for d in tail[-1]["decisions"]):
                 deferred_ids = [str(d["photo_id"]) for d in tail.pop()["decisions"]]
                 for pid in deferred_ids:
                     spool.discard(pid)
@@ -854,7 +883,8 @@ def process_claimed_job(
         )
         bursts: list[dict[str, Any]] = []
         item_map = {str(it["photoId"]): it for it in cull_items}
-        for it in cull_items:
+        flags=cull_fingerprint_flags(cull_items,job.get("moreFrames"))
+        for index,it in enumerate(cull_items):
             pid = str(it["photoId"])
             try:
                 raw = download(it)
@@ -867,6 +897,7 @@ def process_claimed_job(
                     photo_id=pid,
                     timestamp=ts_val,
                     yunet_path=adapter.yunet_path,
+                    **({} if flags[index] else {"compute_burst_fingerprint":False}),
                 )
                 bursts.extend(culler.ingest(rep))
                 del rgb_u8
@@ -880,7 +911,8 @@ def process_claimed_job(
         # No tentative winner is published, nor is the tail counted as failed.
         # A full seven-frame burst cannot accept another frame.
         tail = culler.flush()
-        if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (bursts or failed_ids):
+        if job.get("moreFrames") and tail and len(tail[-1]["decisions"]) < 7 and (bursts or failed_ids) and all(
+                item_map[str(d["photo_id"])].get("timestamp") is not None for d in tail[-1]["decisions"]):
             deferred_ids = [str(d["photo_id"]) for d in tail.pop()["decisions"]]
         bursts.extend(tail)
         cull_decisions = [d for b in bursts for d in b["decisions"]]
@@ -1081,6 +1113,8 @@ def main() -> None:
 
     def claim(size):
         body = {"workerName": args.name, "engineVersion": ENGINE_VERSION}
+        if not capability_rejected and (capability_response.get("capabilities") or {}).get("captureOrderingV1") is True:
+            body["captureOrderingV1"] = True
         if size != LEGACY_RETOUCH_BATCH:
             body["retouchBatchSize"] = size
         return _http_json(claim_url, worker_key, body, timeout=30.0)
@@ -1118,7 +1152,8 @@ def main() -> None:
                     code, res = claim(actual_size)
                 # New release advertised capability may disappear after server
                 # rollback. Revert to legacy only after explicit validation rejection.
-                if actual_size != LEGACY_RETOUCH_BATCH and code in (400, 422):
+                if (actual_size != LEGACY_RETOUCH_BATCH or
+                    (not capability_rejected and (capability_response.get("capabilities") or {}).get("captureOrderingV1") is True)) and code in (400, 422):
                     capability_response = {}
                     capability_rejected = True
                     continue

@@ -14,6 +14,8 @@ trap cleanup EXIT
 P=("$PG_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$D" -d postgres)
 "${P[@]}" <<'SQL'
 CREATE ROLE snapflare_restore_owner NOLOGIN;
+CREATE ROLE snapflare_ai_api NOLOGIN;
+CREATE ROLE anon NOLOGIN;
 GRANT CREATE ON SCHEMA public TO snapflare_restore_owner;
 CREATE SCHEMA snapflare_ai AUTHORIZATION snapflare_restore_owner;
 CREATE SCHEMA snapflare_direct AUTHORIZATION snapflare_restore_owner;
@@ -28,9 +30,10 @@ CREATE TABLE snapflare_ai.tasks (lease uuid NOT NULL,pid text NOT NULL,project u
 CREATE UNIQUE INDEX ai_active ON snapflare_ai.tasks(pid) WHERE finished IS NULL;
 CREATE INDEX ai_retries ON snapflare_ai.tasks(pid,(spec->>'attemptKey'));
 SQL
-M=20261223203000_ai_deferred_tail_retry_budget.sql
-for step in migrations rollback migrations; do
+for M in 20261223203000_ai_deferred_tail_retry_budget.sql 20261223203100_ai_capture_order_watermark.sql; do
+ for step in migrations rollback migrations; do
   "${P[@]}" -f "supabase/$step/$M"
+ done
 done
 "${P[@]}" <<'SQL'
 SET ROLE snapflare_restore_owner;
@@ -86,4 +89,27 @@ BEGIN
  END LOOP;
 END $$;
 SELECT 'PASS: finite intentional deferrals, age cap, true failure cap, active lease and completed receipt' AS result;
+DO $$
+DECLARE p uuid:='10000000-0000-0000-0000-000000000001'; j jsonb; row record;
+BEGIN
+ j:='{"action":"cull","timestamp":1000.12,"folderId":"f","runId":"r","captureOrder":{"clock":"wall","timestamp":1000.12}}';
+ INSERT INTO snapflare_ai.tasks SELECT gen_random_uuid(),k,p,'worker',now(),j,'{}',now(),null,
+ '{"decision":{"status":"SELECTED_BEST"}}',now() FROM unnest(array['a','b']) k;
+ -- A later deferred/failed/unknown time must not move the confirmed boundary.
+ INSERT INTO snapflare_ai.tasks VALUES(gen_random_uuid(),'deferred-boundary',p,'worker',now(),
+ j||'{"timestamp":2000}'::jsonb,'{}',now(),null,'{"deferred":true}',now());
+ INSERT INTO snapflare_ai.tasks VALUES(gen_random_uuid(),'unknown-boundary',p,'worker',now(),
+ j||'{"timestamp":null}'::jsonb,'{}',now(),null,'{"decision":{"status":"SELECTED_BEST"}}',now());
+ INSERT INTO snapflare_ai.tasks VALUES(gen_random_uuid(),'other-clock',p,'worker',now(),
+ j||'{"timestamp":3000,"captureOrder":{"clock":"absolute","timestamp":3000}}'::jsonb,'{}',now(),null,'{"decision":{"status":"SELECTED_BEST"}}',now());
+ SELECT * INTO row FROM snapflare_ai.capture_boundary(p,'f','r','wall');
+ IF row.capture_time<>1000.12 OR row.pid<>'b' THEN RAISE EXCEPTION 'capture boundary not deterministic: %',row; END IF;
+ IF EXISTS(SELECT FROM snapflare_ai.capture_boundary(p,'different','r','wall')) THEN RAISE EXCEPTION 'folder scope crossed'; END IF;
+ IF EXISTS(SELECT FROM snapflare_ai.capture_boundary(p,'f','different','wall')) THEN RAISE EXCEPTION 'run scope crossed'; END IF;
+ IF EXISTS(SELECT FROM snapflare_ai.capture_boundary(p,'f','r','unknown')) THEN RAISE EXCEPTION 'unknown clock leaked'; END IF;
+ IF has_function_privilege('anon','snapflare_ai.capture_boundary(uuid,text,text,text)','EXECUTE') THEN RAISE EXCEPTION 'public execution granted'; END IF;
+ IF NOT has_function_privilege('snapflare_ai_api','snapflare_ai.capture_boundary(uuid,text,text,text)','EXECUTE') THEN RAISE EXCEPTION 'peer permission missing'; END IF;
+END $$;
+SELECT 'PASS: confirmed capture boundary excludes deferred and unknown; scoped clock, folder, run and peer ACL' AS result;
+
 SQL

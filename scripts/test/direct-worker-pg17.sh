@@ -35,7 +35,7 @@ for migration in supabase/migrations/202612230[1-8]0000*.sql; do "${P[@]}" -f "$
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223090000_ai_worker_publish.sql; done
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223100000_upload_display_1600.sql; done
 for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/20261223110000_media_gc.sql; done
-for version in 20261223120000_ai_queue_active_photos 20261223140000_direct_canonical_intake 20261223150000_ai_worker_active_capacity 20261223160000_watermark_progress_origin 20261223203000_ai_deferred_tail_retry_budget; do
+for version in 20261223120000_ai_queue_active_photos 20261223140000_direct_canonical_intake 20261223150000_ai_worker_active_capacity 20261223160000_watermark_progress_origin 20261223203000_ai_deferred_tail_retry_budget 20261223203100_ai_capture_order_watermark; do
  for dir in migrations rollback migrations; do "${P[@]}" -f supabase/$dir/$version.sql; done
 done
 node scripts/build-media-worker.mjs
