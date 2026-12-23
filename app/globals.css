@@ -132,6 +132,20 @@
     @apply bg-gallery-paper text-gallery-ink font-sans;
     text-rendering: optimizeLegibility;
   }
+  /* Native/custom modal dialogs must never scroll the gallery behind them.
+     Stable scrollbar gutter also prevents the layout shifting on open/close. */
+  html { scrollbar-gutter: stable; }
+  html:has(dialog:modal, [role="dialog"][aria-modal="true"]),
+  body:has(dialog:modal, [role="dialog"][aria-modal="true"]) {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  :where(dialog:modal, [role="dialog"][aria-modal="true"]),
+  :where(dialog:modal, [role="dialog"][aria-modal="true"]) :where(.overflow-y-auto,.overflow-x-auto,.overflow-auto) {
+    overscroll-behavior: contain;
+  }
+
 
   * {
     @apply border-border;
