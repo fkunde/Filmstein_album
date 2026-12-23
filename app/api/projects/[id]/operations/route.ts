@@ -1,4 +1,3 @@
-import { processDirectUploadSession } from "@/lib/uploadDirect";
 import { photoAction } from "@/lib/projectActions";
 import { supabase } from "@/lib/supabase/server";
 import { requireAdminApiAuth } from "@/lib/auth/session";
@@ -18,15 +17,8 @@ export async function POST(req: Request, { params }: Context) {
     p_actor: auth.username,
   });
   if (error) return Response.json({}, { status: 409 });
-  try {
-    const result = await processDirectUploadSession(retry);
-    return Response.json(
-      { success: result.success },
-      { status: result.success ? 200 : 409 },
-    );
-  } catch {
-    return Response.json({}, { status: 409 });
-  }
+  // The retry RPC has durably returned the job to the worker queue.
+  return Response.json({ success: true, status: 'uploaded' }, {status: 202});
 }
 export async function GET(req: Request, { params }: Context) {
   const auth = await requireAdminApiAuth();

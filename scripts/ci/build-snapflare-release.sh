@@ -10,6 +10,9 @@ grep -q requireSuperAdminApiAuth app/api/admin/retouch-worker-key/route.ts
 export NEXT_TELEMETRY_DISABLED=1
 SNAPFLARE_BUILD_ARTIFACT=1 SNAPFLARE_BUILD_SUPABASE_URL="http://127.0.0.1:35991" SNAPFLARE_BUILD_SUPABASE_ANON_KEY="snapflare-ci-build-marker-only" npm run build
 if grep -RasqF 'snapflare-ci-build-marker-only' .next/server .next/static .next/standalone/.next .next/standalone/node_modules .next/standalone/server.js; then echo 'Build marker unexpectedly embedded' >&2; exit 64; fi
+# Keep the worker inside the verified standalone tree, never in public/.
+node scripts/build-media-worker.mjs
+install -m 0644 dist/media-worker.cjs .next/standalone/.next/media-worker.cjs
 mkdir -p .next/standalone/.next/static .next/standalone/public
 cp -R .next/static/. .next/standalone/.next/static/
 cp -R public/. .next/standalone/public/
@@ -35,7 +38,8 @@ T=$(mktemp -d); pid=; mockpid=
 cleanup(){ if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; if [ -n "$mockpid" ]; then kill "$mockpid" 2>/dev/null || true; wait "$mockpid" 2>/dev/null || true; fi; rm -rf "$T"; }
 trap cleanup EXIT
 python3 scripts/ci/verify-standalone-artifact.py out/release.tar.gz out/manifest.json "$T"
-mkdir -p "$T/scripts"; cp scripts/serve-release.cjs "$T/scripts/serve-release.cjs"
+(cd "$T" && SNAPFLARE_MEDIA_WORKER=paused node .next/standalone/.next/media-worker.cjs --once | grep -Fx 'media worker: paused')
+mkdir -p "$T/scripts" ; cp scripts/serve-release.cjs "$T/scripts/serve-release.cjs"
 node scripts/ci/mock-supabase.mjs > "$T/mock.log" 2>&1 & mockpid=$!
 (cd "$T" && exec env NEXT_PUBLIC_SUPABASE_URL="http://127.0.0.1:35991" NEXT_PUBLIC_SUPABASE_ANON_KEY="snapflare-ci-runtime-only" SNAPFLARE_TERMS_VERSION=terms-ci-fixture SNAPFLARE_PRIVACY_VERSION=privacy-ci-fixture SNAPFLARE_REGISTRATION_LEGACY_ALLOWED=1 node scripts/serve-release.cjs --hostname 127.0.0.1 --port 35992 > "$T/start.log" 2>&1) & pid=$!
 policy=

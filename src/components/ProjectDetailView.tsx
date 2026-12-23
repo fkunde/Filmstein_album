@@ -48,6 +48,7 @@ import LivePanel from "./LivePanel";
 import BlinkPanel from "./BlinkPanel";
 import AiRetouchPanel from "./AiRetouchPanel";
 import UploadPanel from "@/components/UploadPanel";
+import WatermarkProgress from "@/components/WatermarkProgress";
 import ProjectEditDialog from "@/components/ProjectEditDialog";
 import ShareModal from "@/components/ShareModal";
 import PrintQueuePanel from "@/components/PrintQueuePanel";
@@ -1379,6 +1380,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   }`}
                   aria-hidden="true"
                 />
+      {project && <WatermarkProgress projectId={project.id} /> }
                 {isProjectPaused ? tr("Access paused") : isProjectLive ? tr("Client gallery open") : tr("No published photos")}
               </span>
             ) : null}

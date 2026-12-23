@@ -1,0 +1,5 @@
+# Watermark safety — development candidate
+
+The client-render route fails closed with a non-cacheable 503 when watermarking is enabled but the project has no logo, logo fetch fails, or compositing fails. It no longer returns the unwatermarked source as an error fallback. A missing project is denied. When watermark is disabled or its configuration changes, the client no longer reuses a stale persisted watermarked preview; missing signature metadata falls back to the checked render route. Enabled remains true even if the configured logo is missing, so client-side placeholder selection cannot treat the protection as disabled.
+
+Isolated route tests use a synthetic source and mocked database/network to check missing logo, failed logo fetch, failed composition, disabled watermark and missing project. These tests do not prove all public/gallery/old-iOS URLs are safe; no production data was tested. Persistent signed-version R2 output, single-flight coordination, background rebuild, durable progress and safe derived-asset garbage collection are not implemented. Do not deploy this branch as a completed watermark solution.

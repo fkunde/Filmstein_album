@@ -141,6 +141,38 @@ def source(head,dest):
         f.seek(0)
         subprocess.run(['tar','-x','--no-same-owner','--no-same-permissions','-C',str(dest)],stdin=f,stderr=subprocess.DEVNULL,check=True,timeout=30)
     if os.path.lexists(dest/'.next') or os.path.lexists(dest/'node_modules') or os.path.lexists(dest/'storage') or any(dest.glob('.env*')) and any(p.name!='.env.example' for p in dest.glob('.env*')): raise Invalid('unexpected runtime files in source')
+def isolate_media(staged):
+    # Still private to the deployer. Never execute candidate code as root.
+    package=staged/'.next/standalone'
+    worker=package/'.next/media-worker.cjs'
+    if not worker.is_file() or worker.is_symlink(): raise Invalid('missing media worker')
+    target=staged/'.media-runtime'
+    target.mkdir(mode=0o700)
+    shutil.copyfile(worker,target/'media-worker.cjs')
+    # The schema 2 extractor rejects links in this subtree. Never copy
+    # standalone storage/scripts, web environment, sources or Next server.
+    shutil.copytree(package/'node_modules',target/'node_modules',symlinks=True)
+    for path in target.rglob('*'):
+        if path.is_symlink(): raise Invalid('unexpected media runtime link')
+        path.chmod(0o750 if path.is_dir() else 0o640)
+    return target
+
+def media_permissions(staged):
+    target=isolate_media(staged)
+    web=[str(p) for p in staged.iterdir() if p!=target]
+    cmd('chown','-hR','root:snapflare-media',str(target))
+    target.chmod(0o750)
+    cmd('chown','-hR','filmstein:filmstein',*web)
+    cmd('chown','root:filmstein',str(staged))
+    staged.chmod(0o750)
+    cmd('setfacl','-m','u:snapflare-media:--x',str(staged))
+    # No secrets and no access to the parent web environment.
+    run=['runuser','-u','snapflare-media','--']
+    cmd(*run,'test','!','-r',str(staged/'.env.production'))
+    output=cmd(*run,'env','-i','PATH=/usr/bin:/bin','SNAPFLARE_MEDIA_WORKER=paused',
+               '/usr/bin/node',str(target/'media-worker.cjs'),'--once',timeout=15)
+    if output!='media worker: paused': raise Invalid('isolated media worker unavailable')
+
 def switch(path):
     link=BASE/'.current-actions-tmp'
     link.unlink(missing_ok=True)
@@ -163,6 +195,9 @@ def main(stage_only=False):
         validate_manifest(head,old,m,tar,h)
         log('credential and artifact digest verified; no service changed: '+head[:7])
         return
+    media=(STATE/'require-media-worker').is_file()
+    if media and cmd('systemctl','is-enabled','snapflare-media.service')!='enabled':
+        raise Wait('media service is not enabled')
     expected=health(ORIGIN)
     if expected!=health('https://'+SITE,True): raise Wait('public and origin health differ before deployment')
     config=P('/etc/nginx/sites-available/filmstein-album')
@@ -201,12 +236,20 @@ def main(stage_only=False):
         os.chmod(staged/'.env.production',0o640)
         (staged/'REVISION').write_text(head+'\n')
         (staged/'RELEASE_MANIFEST').write_text(json.dumps({**m,'actions_run':run,'artifact_id':a['id']})+'\n')
-        subprocess.run(['chown','-hR','filmstein:filmstein',str(staged)],check=True,timeout=30)
-        staged.chmod(0o750)
+        if media:
+            if m['schema']!=2: raise Invalid('media requires standalone runtime')
+            media_permissions(staged)
+        else:
+            if (staged/'.next/standalone/.next/media-worker.cjs').exists():
+                raise Invalid('media artifact without operator provisioning')
+            subprocess.run(['chown','-hR','filmstein:filmstein',str(staged)],check=True,timeout=30)
+            staged.chmod(0o750)
         if latest()!=head: raise Wait('main moved before switch')
         switch(staged)
         cmd('systemctl','start',SERVICE,timeout=25)
         try_health(ORIGIN,expected,7)
+        if media and cmd('systemctl','is-active','snapflare-media.service')!='active':
+            raise Invalid('media consumer failed to start')
         FLAG.unlink()
         try_health('https://'+SITE,expected,3,True)
         keep=True
@@ -220,6 +263,8 @@ def main(stage_only=False):
             try:
                 cmd('systemctl','restart',SERVICE,timeout=25)
                 try_health(ORIGIN,expected,8)
+                if (old/'.media-runtime/media-worker.cjs').is_file() and cmd('systemctl','is-active','snapflare-media.service')!='active':
+                    raise Invalid('previous media consumer unavailable')
                 FLAG.unlink(missing_ok=True)
                 try_health('https://'+SITE,expected,3,True)
                 log('restored old version after '+type(e).__name__+'; candidate '+head[:7])

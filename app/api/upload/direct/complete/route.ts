@@ -4,7 +4,6 @@ import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { r2 } from '@/lib/r2/client'
 import { supabase } from '@/lib/supabase/server'
-import { setPhotoPendingUploadState, wakeDirectUploadProcessing } from '@/lib/uploadDirect'
 
 export async function POST(req: Request) {
   const auth = await requireAdminApiAuth()
@@ -45,7 +44,6 @@ export async function POST(req: Request) {
       return Response.json({ success: true, data: { sessionId, status: 'processing' } })
     }
     if (session.status === 'uploaded') {
-      wakeDirectUploadProcessing()
       return Response.json({ success: true, data: { sessionId, status: 'uploaded' } })
     }
 
@@ -59,35 +57,27 @@ export async function POST(req: Request) {
     }))
 
     const remoteSize = Number(head.ContentLength ?? 0)
-    if (remoteSize > 0 && Number(session.file_size_bytes) > 0 && remoteSize !== Number(session.file_size_bytes)) {
+    if (remoteSize !== Number(session.file_size_bytes)) {
       return Response.json({ success: false, error: `Uploaded object size mismatch (${remoteSize} != ${session.file_size_bytes})` }, { status: 409 })
     }
 
-    const { error: markUploadedError } = await supabase
+    const { data: marked, error: markUploadedError } = await supabase
       .from('upload_sessions')
       .update({ status: 'uploaded', processing_error: null })
       .eq('id', sessionId)
-
-    const shouldUsePlaceholderState = Boolean(session.target_photo_id)
-      && session.upload_decision !== 'overwrite'
-      && session.classification !== 'retouch_upload'
-      && !session.matched_photo_id
-
-    if (!markUploadedError && shouldUsePlaceholderState && session.target_photo_id) {
-      await setPhotoPendingUploadState({
-        photoId: String(session.target_photo_id),
-        sessionId,
-        fileName: String(session.file_name || 'untitled'),
-        status: 'uploaded',
-        message: 'Upload complete. Waiting for background processing…',
-      }).catch(() => undefined)
+      .eq('status', 'initiated')
+      .select('status')
+      .maybeSingle()
+    if (!markUploadedError && !marked) {
+      const {data: current, error: currentError} = await supabase.from('upload_sessions').select('status').eq('id',sessionId).maybeSingle()
+      if (!currentError && current && ['uploaded','processing','completed'].includes(current.status)) return Response.json({success:true,data:{sessionId,status:current.status}})
+      return Response.json({success:false,error:'Upload state changed; recovery required'},{status:409})
     }
 
     if (markUploadedError) {
       return Response.json({ success: false, error: markUploadedError.message }, { status: 500 })
     }
 
-    wakeDirectUploadProcessing()
 
     return Response.json({
       success: true,

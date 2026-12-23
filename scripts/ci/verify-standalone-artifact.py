@@ -10,3 +10,5 @@ root=dest/'.next/standalone'
 if hashlib.sha256((root/'package-lock.json').read_bytes()).hexdigest()!=m['packageLockSha256']:raise SystemExit('Bundled lock mismatch')
 if not (root/'server.js').is_file() or not (root/'node_modules/@img/sharp-linux-x64/lib/sharp-linux-x64.node').is_file():raise SystemExit('Standalone server or native runtime missing')
 print('PASS standalone provenance, lock, bounded extraction and dependency paths')
+if (root/'.next/media-worker.cjs').read_bytes() != pathlib.Path('dist/media-worker.cjs').read_bytes():
+    raise SystemExit('Packaged media worker differs from the built worker')

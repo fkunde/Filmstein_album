@@ -4,7 +4,10 @@ import {strategyHints, strategyLabels, type PublishStrategy} from "@/lib/publish
 import { useTranslator } from "@/i18n/client";
 import { useRef, useState, useCallback, useEffect, useMemo } from "react";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, Clock, Folder, Plus } from "lucide-react";
-import {embeddedXmp,parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
+import {parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
+import { checksumFile } from "@/lib/fileChecksum";
+import { runDirectUpload, type JsonReply } from "@/lib/directUploadTransport";
+import { runUploadSlots } from "@/lib/uploadSlots";
 import { planUploads, type NameDecision } from "@/lib/uploadPolicy";
 import AlbumCreator, { albumPath, type AlbumOption } from "./AlbumCreator";
 import type { ProjectType } from "@/data/mockData";
@@ -88,11 +91,7 @@ interface UploadPanelProps {
   onFolderCreated?: () => void;
 }
 
-const sha256Hex = async (file: File) => {
-  const buffer = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return {checksumSha256:Array.from(new Uint8Array(digest)).map((value) => value.toString(16).padStart(2, "0")).join(""),bridge:embeddedXmp(new Uint8Array(buffer))};
-};
+const sha256Hex = checksumFile;
 
 const formatSpeed = (bytesPerSecond: number): string => {
   if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "—";
@@ -105,6 +104,9 @@ const putFileToSignedUrl = (url: string, file: File, contentType: string, onProg
   new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
+    xhr.timeout = 120000;
+    xhr.ontimeout = () => reject(new Error("R2 upload timed out"));
+    xhr.onabort = () => reject(new Error("R2 upload canceled"));
     xhr.setRequestHeader("Content-Type", contentType || "application/octet-stream");
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
@@ -134,7 +136,7 @@ const UploadPanelContent = ({delivery, initialFiles,
 }: Omit<UploadPanelProps, "open">) => {
   const tr = useTranslator();
   const [files, setFiles] = useState<UploadFile[]>([]);
-  const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000">("4000");
+  const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000" | "1600">("4000");
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFolderId, setSelectedFolderId] = useState<string>(initialFolderId ?? "");
   const [showNewFolder, setShowNewFolder] = useState(false);
@@ -151,6 +153,10 @@ const UploadPanelContent = ({delivery, initialFiles,
   const [ignored,setIgnored]=useState(0);
   const folderInput=useRef<HTMLInputElement>(null);
   const stop=useRef(false);
+  const runningRef=useRef(false);
+  const [batchInfo,setBatchInfo]=useState<{startedAt:number;ids:string[];totalBytes:number}|null>(null);
+  const [clock,setClock]=useState(Date.now());
+  useEffect(()=>{if(!busy)return;const timer=setInterval(()=>setClock(Date.now()),1000);return ()=>clearInterval(timer)},[busy]);
   useEffect(() => {
     stop.current = false;
     return () => { stop.current = true; analyzeQueueRef.current = []; };
@@ -217,50 +223,40 @@ const UploadPanelContent = ({delivery, initialFiles,
     if (!projectId) return;
 
     while (activeAnalyzeCountRef.current < ANALYZE_CONCURRENCY && analyzeQueueRef.current.length > 0) {
-      const nextFile = analyzeQueueRef.current.shift();
-      if (!nextFile?._raw) continue;
-
+      const group = analyzeQueueRef.current.splice(0, 25).filter(file => Boolean(file._raw));
+      if (!group.length) continue;
       activeAnalyzeCountRef.current += 1;
-      setFiles((prev) => prev.map((file) => file.id === nextFile.id ? { ...file, status: "Analyzing", reason: "Computing checksum and checking duplicates…" } : file));
-
-      sha256Hex(nextFile._raw)
-        .then(async ({checksumSha256,bridge}) => {
-          setFiles(old=>old.map(f=>f.id===nextFile.id?{...f,bridge}:f));
-          const res = await fetch("/api/upload/analyze", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              projectId,
-              fileName: nextFile._raw?.name,
-              checksumSha256,
-            }),
+      const ids = new Set(group.map(file => file.id));
+      setFiles(prev => prev.map(file => ids.has(file.id) ? { ...file, status: "Analyzing", reason: "Computing checksums and checking duplicates…" } : file));
+      void (async () => {
+        const prepared: Array<{file:UploadFile;checksumSha256:string}> = [];
+        for (const file of group) {
+          if (stop.current) return;
+          try {
+            const {checksumSha256,bridge} = await sha256Hex(file._raw!);
+            setFiles(old=>old.map(f=>f.id===file.id?{...f,bridge}:f));
+            prepared.push({file,checksumSha256});
+          } catch { applyAnalysisResult(file.id,{classification:"unknown",reason:"Checksum failed"}); }
+        }
+        if (!prepared.length || stop.current) return;
+        try {
+          const res=await fetch("/api/upload/analyze-batch",{
+            method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(30000),
+            body:JSON.stringify({projectId,items:prepared.map(({file,checksumSha256})=>({fileName:file._raw!.name,checksumSha256}))}),
           });
-
-          const body = await res.json().catch(() => null);
-          if (res.ok && body?.success && body?.data) {
-            applyAnalysisResult(nextFile.id, {
-              ...body.data,
-              checksumSha256,
-            });
-            return;
-          }
-
-          applyAnalysisResult(nextFile.id, {
-            classification: "unknown",
-            checksumSha256,
-            reason: body?.error || body?.message || "Analyze failed",
+          const body=await res.json().catch(()=>null);
+          prepared.forEach(({file,checksumSha256},index)=>{
+            const result=body?.results?.[index];
+            if(res.ok && body?.success && result?.ok && result.value) applyAnalysisResult(file.id,{...result.value,checksumSha256});
+            else applyAnalysisResult(file.id,{classification:"unknown",checksumSha256,reason:result?.error || body?.error || "Analyze failed"});
           });
-        })
-        .catch(() => {
-          applyAnalysisResult(nextFile.id, {
-            classification: "unknown",
-            reason: "Analyze failed",
-          });
-        })
-        .finally(() => {
-          activeAnalyzeCountRef.current = Math.max(0, activeAnalyzeCountRef.current - 1);
-          runAnalyzeQueueRef.current();
-        });
+        } catch {
+          prepared.forEach(({file,checksumSha256})=>applyAnalysisResult(file.id,{classification:"unknown",checksumSha256,reason:"Analyze failed"}));
+        }
+      })().finally(() => {
+        activeAnalyzeCountRef.current = Math.max(0, activeAnalyzeCountRef.current - 1);
+        runAnalyzeQueueRef.current();
+      });
     }
   }, [applyAnalysisResult, projectId]);
 
@@ -350,81 +346,46 @@ const UploadPanelContent = ({delivery, initialFiles,
 
     try {
       const newPhoto=file.nameDecision!=="version" && file.classification!=="retouch_upload";
-      const initRes = await fetch("/api/upload/direct/init", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectId,
-          folderId: newPhoto ? selectedFolderId || null : null,
-          fileName: file._raw.name,
-          mimeType: file._raw.type || "application/octet-stream",
-          fileSizeBytes: file._raw.size,
-          checksumSha256: file.checksumSha256,
-          displayPreset,
-          uploadDecision: file.uploadDecision ?? null,
-          nameDecision:file.nameDecision,
-          expectedPhotoId:file.matchedPhotoId,
-          bridge: newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
-          publishAfterProcessing:newPhoto && publish,
-          publishMode: strategy,
-        }),
-      });
-
-      const initBody = await initRes.json().catch(() => null);
-      if(initRes.status===409 && initBody?.code==="EXACT_DUPLICATE"){
-        setStatus(file.id,"Skipped",0,"exact checksum duplicate",{uploadDecision:"skip"});
-        return false;
-      }
-      if (!initRes.ok || !initBody?.success || !initBody?.data) {
-        setStatus(file.id, "Failed", 0, initBody?.error || `Init failed (${initRes.status})`);
-        return false;
-      }
-
-      const sessionId = String(initBody.data.sessionId);
-      setFiles((prev) => prev.map((f) => f.id === file.id ? { ...f, sessionId } : f));
-
-      const uploadStartedAt = Date.now();
-      uploadProgressRef.current[file.id] = { lastLoaded: 0, lastAt: uploadStartedAt };
-      setStatus(file.id, "Uploading", 0, "Uploading original to R2…", { uploadStartedAt, uploadedBytes: 0, uploadSpeedBps: 0 });
-      await putFileToSignedUrl(
-        String(initBody.data.uploadUrl),
-        file._raw,
-        file._raw.type || "application/octet-stream",
-        (progress, loadedBytes) => {
-          const now = Date.now();
-          const prev = uploadProgressRef.current[file.id] || { lastLoaded: 0, lastAt: now };
-          const deltaBytes = Math.max(0, loadedBytes - prev.lastLoaded);
-          const deltaMs = Math.max(1, now - prev.lastAt);
-          const instantBps = (deltaBytes / deltaMs) * 1000;
-          uploadProgressRef.current[file.id] = { lastLoaded: loadedBytes, lastAt: now };
-          setStatus(file.id, "Uploading", progress, "Uploading original to R2…", {
-            uploadedBytes: loadedBytes,
-            uploadSpeedBps: instantBps,
-            uploadStartedAt,
+      const requestBody = {
+        requestId:file.id, projectId,
+        folderId:newPhoto ? selectedFolderId || null : null,
+        fileName:file._raw.name, mimeType:file._raw.type || "application/octet-stream",
+        fileSizeBytes:file._raw.size, checksumSha256:file.checksumSha256, displayPreset,
+        uploadDecision:file.uploadDecision ?? null, nameDecision:file.nameDecision,
+        expectedPhotoId:file.matchedPhotoId,
+        bridge:newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
+        publishAfterProcessing:newPhoto && publish, publishMode:strategy,
+      };
+      const postJson = async (url:string, payload:unknown):Promise<JsonReply> => {
+        const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(20000)});
+        return {ok:response.ok,status:response.status,body:await response.json().catch(()=>null)};
+      };
+      const uploadStartedAt=Date.now();
+      uploadProgressRef.current[file.id]={lastLoaded:0,lastAt:uploadStartedAt};
+      const result=await runDirectUpload({
+        init:()=>postJson("/api/upload/direct/init",requestBody),
+        put:async url=>{
+          setStatus(file.id,"Uploading",0,"Uploading original to R2…",{uploadStartedAt,uploadedBytes:0,uploadSpeedBps:0});
+          await putFileToSignedUrl(url,file._raw!,file._raw!.type || "application/octet-stream",(progress,loadedBytes)=>{
+            const now=Date.now(), prev=uploadProgressRef.current[file.id] || {lastLoaded:0,lastAt:now};
+            const instantBps=(Math.max(0,loadedBytes-prev.lastLoaded)/Math.max(1,now-prev.lastAt))*1000;
+            uploadProgressRef.current[file.id]={lastLoaded:loadedBytes,lastAt:now};
+            setStatus(file.id,"Uploading",progress,"Uploading original to R2…",{uploadedBytes:loadedBytes,uploadSpeedBps:instantBps,uploadStartedAt});
           });
         },
-      );
-
-      setStatus(file.id, "Uploading", 100, "Original reached R2. Finalizing upload session…", {
-        uploadedBytes: file._raw.size,
-        uploadSpeedBps: 0,
+        complete:async sessionId=>{
+          setStatus(file.id,"Uploading",100,"Original reached R2. Confirming durable queue…",{uploadedBytes:file._raw!.size,uploadSpeedBps:0,sessionId});
+          return postJson("/api/upload/direct/complete",{sessionId});
+        },
+        sleep:ms=>new Promise(resolve=>setTimeout(resolve,ms)),
       });
-      const completeRes = await fetch("/api/upload/direct/complete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId }),
-      });
-
-      const completeBody = await completeRes.json().catch(() => null);
-      if (!completeRes.ok || !completeBody?.success) {
-        throw new Error(completeBody?.error || `Complete failed (${completeRes.status})`);
-      }
+      if(result==="duplicate") {setStatus(file.id,"Skipped",0,"exact checksum duplicate",{uploadDecision:"skip"});return false;}
 
       setFiles((prev) => prev.map((f) => f.id === file.id ? {
         ...f,
-        status: "Completed",
+        status: "Uploaded",
         progress: 100,
-        reason: "Upload completed. Previews will finish in the background — you can close this dialog.",
+        reason: "Original queued. Previews are still processing in the background — you can close this dialog.",
         uploadedBytes: f.sizeBytes ?? f.uploadedBytes,
         uploadSpeedBps: 0,
         _raw: undefined,
@@ -456,22 +417,29 @@ const UploadPanelContent = ({delivery, initialFiles,
   };
   const versions=counts.ready.filter(f=>f.nameDecision==="version"||f.classification==="retouch_upload").length;
   const analyzing=reading>0 || files.some(f=>f.status==="Analyzing");
-  const done=files.filter(f=>f.status==="Completed").length;
+  const done=files.filter(f=>f.status==="Uploaded"||f.status==="Completed").length;
   const bytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.sizeBytes||0),0);
   const uploadedQueueBytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.uploadedBytes||0),0);
   const progress=bytes?Math.round(uploadedQueueBytes/bytes*100):0;
+  const batchTransferred=batchInfo ? files.reduce((total,file)=>total+(batchInfo.ids.includes(file.id)?Math.min(file.sizeBytes||0,file.uploadedBytes||0):0),0) : 0;
+  const batchSeconds=batchInfo ? Math.max(0,(clock-batchInfo.startedAt)/1000) : 0;
+  const batchSpeed=batchSeconds>=2 ? batchTransferred/batchSeconds : 0;
+  const etaSeconds=batchInfo && batchSpeed>0 ? Math.ceil(Math.max(0,batchInfo.totalBytes-batchTransferred)/batchSpeed) : null;
   const run=async()=>{
-    if(busy||analyzing||counts.unresolved||!counts.ready.length) return;
-    stop.current=false;
+    if(runningRef.current||busy||analyzing||counts.unresolved||!counts.ready.length) return;
+    runningRef.current=true; stop.current=false;
+    const startedAt=Date.now();setClock(startedAt);
+    setBatchInfo({startedAt,ids:counts.ready.map(f=>f.id),totalBytes:counts.ready.reduce((sum,f)=>sum+(f.sizeBytes||0),0)});
     setBusy(true);
     let completed=0;
     try {
-      for(const file of counts.ready){
-        if(stop.current) break;
-        if(await uploadOne(file)) completed++;
-      }
+      completed=await runUploadSlots(counts.ready,file=>[
+        `hash:${file.checksumSha256}`,
+        `name:${file.fileName.trim().normalize('NFC').toLowerCase()}`,
+        ...(file.matchedPhotoId ? [`photo:${file.matchedPhotoId}`] : []),
+      ],uploadOne,()=>stop.current,5,100);
     } finally {
-      setBusy(false);
+      runningRef.current=false;setBusy(false);
       if(completed) onUploadDone?.(completed,mode==="new"?selectedFolderId:initialFolderId||"");
     }
   };
@@ -558,7 +526,7 @@ const UploadPanelContent = ({delivery, initialFiles,
           </div>}
           {(busy||done>0) && <div className="space-y-1 text-xs">
             <progress className="h-1.5 w-full" max="100" value={progress}/>
-            {tr("Transferred")} {done} · {progress}% {busy && formatSpeed(files.find(f=>f.status==="Uploading")?.uploadSpeedBps||0)}
+            {tr("Transferred")} {done} · {progress}% {busy && batchInfo && <> · {formatFileSize(batchTransferred)} / {formatFileSize(batchInfo.totalBytes)} · {formatSpeed(batchSpeed)} · ETA {etaSeconds === null ? "—" : `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s`}</>}
             {done>0 && <p>{tr("Previews are processed in the background.")}</p>}
           </div>}
           <details open={counts.problems.length>0||counts.conflicts.size>0||busy} className="text-xs">
@@ -599,14 +567,14 @@ const UploadPanelContent = ({delivery, initialFiles,
           <details className="pt-2 text-sm"><summary className="cursor-pointer">{tr("More settings")}</summary>
             <label className="mt-3 flex items-center justify-between gap-2">{tr("Display version")}
               <select className="rounded-md border p-2" value={displayPreset} onChange={e=>setDisplayPreset(e.target.value as typeof displayPreset)}>
-                <option value="original">{tr("Original")}</option><option value="6000">{tr("Max edge 6000px")}</option><option value="4000">{tr("Max edge 4000px")}</option>
+                <option value="original">{tr("Original")}</option><option value="6000">{tr("Max edge 6000px")}</option><option value="4000">{tr("Max edge 4000px")}</option><option value="1600">{tr("Max edge 1600px")}</option>
               </select>
             </label>
           </details>
         </fieldset>}
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t p-4">
-        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true}}>{tr("Stop after current file")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
+        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true}}>{tr("Stop after current uploads")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
           <Button variant="ghost" onClick={close}>{tr(done?"View photos":"Cancel")}</Button>
           <Button onClick={run} disabled={analyzing||counts.unresolved>0||showNewFolder||!counts.ready.length||!!(selectedFolderId&&!destination)}>
             {analyzing?tr("Analyzing"):counts.unresolved?tr("Resolve conflicts first"):tr(title)}{!analyzing && !counts.unresolved && counts.ready.length>0?" · "+counts.ready.length:""}

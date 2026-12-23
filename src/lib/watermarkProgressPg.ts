@@ -1,0 +1,45 @@
+import 'server-only'
+import path from 'node:path'
+import { Pool } from 'pg'
+
+let pool: Pool | undefined
+/** This role can only execute explicitly granted queue functions over a peer-authenticated socket. */
+function database() {
+  const host = process.env.SNAPFLARE_WATERMARK_DB_SOCKET_DIR
+  const database = process.env.SNAPFLARE_WATERMARK_DB_NAME
+  const port = Number(process.env.SNAPFLARE_WATERMARK_DB_PORT || 5432)
+  if (!host || !path.isAbsolute(host) || !database || !/^[a-zA-Z0-9_]+$/.test(database) || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid watermark database configuration')
+  pool ??= new Pool({ host, database, port, user: 'snapflare_watermark_api', max: 1, idleTimeoutMillis: 10000, connectionTimeoutMillis: 3000, statement_timeout: 5000 })
+  return pool
+}
+export async function readWatermarkProgress(projectId: string): Promise<unknown> {
+  const result = await database().query('select snapflare_watermark.progress($1::uuid) as progress', [projectId])
+  return result.rows[0]?.progress
+}
+
+const pending = new Map<string,Promise<string|null>>()
+
+// One bounded wait per photo/signature in each web process. The PG row and
+// singleton (not this map) protect against duplicate renders across processes.
+export async function requestCurrentPreview(project:string,photo:string,signature:string) {
+  const identity=JSON.stringify([project,photo,signature])
+  const existing=pending.get(identity)
+  if (existing) return existing
+  if (pending.size>=12 || signature.length>4096) return null
+  const task=(async()=>{
+    const db=database()
+    const lookup=async()=> (await db.query('select snapflare_watermark.current_preview($1,$2,$3) as key',
+      [project,photo,signature])).rows[0]?.key as string|null
+    const ready=await lookup()
+    if (ready) return ready
+    await db.query('select snapflare_watermark.prioritize($1,$2)',[project,photo])
+    for (const ms of [200,400,800,1200,1800,2200]) {
+      await new Promise(resolve=>setTimeout(resolve,ms))
+      const key=await lookup()
+      if (key) return key
+    }
+    return null
+  })()
+  pending.set(identity,task)
+  try { return await task } finally { pending.delete(identity) }
+}

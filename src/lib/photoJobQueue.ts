@@ -37,6 +37,7 @@ type ManualRun = ManualOptions & {
 export type BatchResult = {
   done: Set<string>
   skipped?: Set<string>
+  terminal?: boolean
   offline?: boolean
 }
 
@@ -146,18 +147,28 @@ export class PhotoJobQueue {
     return uploads.concat(runs.flatMap(run => run.jobs))
   }
 
+  hasFollowingFrames(batch:PhotoJob[]) {
+    const first=batch[0]
+    return first?.cull && this.pending(first.projectId).some(j=>j.cull && j.folderId===first.folderId &&
+      j.runId===first.runId && j.retouch===first.retouch && j.retryAt<=Date.now() && !batch.includes(j))
+  }
+
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
   batch(now: number, excludeKeys?: ReadonlySet<string>) {
-    const due = this.pending()
+    const pending=this.pending()
+    const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId])
+    // Do not hand a later page of the same burst stream to another poller.
+    const active=new Set(pending.filter(j=>j.cull && excludeKeys?.has(`${j.projectId}:${j.photoId}:${j.originalId}`)).map(stream))
+    const due = pending
       .filter(
         j =>
-          j.retryAt <= now &&
+          j.retryAt <= now && !active.has(stream(j)) &&
           (!excludeKeys || !excludeKeys.has(`${j.projectId}:${j.photoId}:${j.originalId}`)),
       )
       .sort((a, b) => a.queuedAt - b.queuedAt)
     const groups = new Map<string, PhotoJob[]>()
     for (const j of due) {
-      const id = JSON.stringify([j.projectId, j.folderId, j.cull, j.retouch, j.runId])
+      const id = stream(j)
       const group = groups.get(id) ?? []
       if (group.length < (j.runId && !j.cull ? 3 : 14)) group.push(j)
       groups.set(id, group)
@@ -187,10 +198,10 @@ export class PhotoJobQueue {
     const next = { ...current, jobs: [] as PhotoJob[] }
     const ids = new Set(batch.map(j => j.photoId))
     for (const job of current.jobs) {
-      if (!ids.has(job.photoId)) next.jobs.push(job)
+      if (!ids.has(job.photoId) || !batch.some(j=>j.photoId===job.photoId && j.attempts===job.attempts)) next.jobs.push(job)
       else if (result.skipped?.has(job.photoId)) next.skipped++
       else if (!result.done.has(job.photoId)) {
-        if (!result.offline && job.attempts >= 3) next.failed++
+        if (result.terminal || (!result.offline && job.attempts >= 3)) next.failed++
         else next.jobs.push(this.retry(job, now, result.offline))
       }
     }
@@ -212,7 +223,11 @@ export class PhotoJobQueue {
     await this.commit(async () => {
       if (batch[0].runId) return this.finishManual(batch, result, now)
       for (const job of batch) {
-        if (result.done.has(job.photoId)) {
+        const active=this.jobs.get(key(job))
+        if(!active || active.queuedAt!==job.queuedAt || active.attempts!==job.attempts) continue
+        const failed=result.terminal || (!result.offline && job.attempts>=3 && !result.done.has(job.photoId))
+        if(failed)await this.write(key(job)+'.failed',active)
+        if (failed || result.done.has(job.photoId)) {
           await rm(join(this.directory, key(job) + '.json'), { force: true })
           this.jobs.delete(key(job))
         } else await this.save(this.retry(job, now, result.offline))

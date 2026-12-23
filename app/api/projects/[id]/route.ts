@@ -13,7 +13,6 @@ import fs from 'node:fs/promises'
 import { buildLegacyCopyFromPhotoFile } from '@/lib/photoFileCopies'
 import { getWatermarkVersionSignature } from '@/lib/clientWatermark'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, hashSharePassword, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
-import { reconcileStalePendingUploads, runDirectUploadProcessingBatch } from '@/lib/uploadDirect'
 
 type RouteContext = { params: Promise<{ id: string }> }
 
@@ -38,13 +37,6 @@ async function statusRows(id:string,ids:string[]){
   if(ids.length)query.in("global_photo_id",ids)
   const {data,error}=await pages((a,b)=>query.range(a,b))
   if(error)throw Error(error.message)
-  if(data.some(row=>row.state==="uploaded")){
-    void runDirectUploadProcessingBatch(3,id).catch(()=>console.error("Upload processing unavailable"))
-  }
-  const staleCutoff=Date.now()-15*60_000
-  if(data.some(row=>row.state&&row.state!=="failed"&&row.updated_at&&Date.parse(row.updated_at)<staleCutoff)){
-    void reconcileStalePendingUploads(id).catch(()=>undefined)
-  }
   return data as Snapshot[]
 }
 
@@ -265,37 +257,6 @@ export async function GET(req: Request, context: RouteContext) {
     })
 
 
-
-    const hasPendingPlaceholder = photoRows.some((row) => {
-      const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
-        ? row.metadata as Record<string, unknown>
-        : null
-      const pendingUpload = metadata?.pending_upload
-      return Boolean(pendingUpload && typeof pendingUpload === 'object')
-    })
-
-    if (hasPendingPlaceholder && !publishedOnly && !subset.length && photoRows.some(row=>row.metadata?.pending_upload?.status==="uploaded")) {
-      void runDirectUploadProcessingBatch(3,id).catch((error) => {
-        console.error('[projects/:id] placeholder batch trigger failed:', error)
-      })
-    }
-
-    const staleCutoffMs = Date.now() - 15 * 60_000
-    const hasStalePlaceholder = !publishedOnly && photoRows.some((row) => {
-      const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
-        ? row.metadata as Record<string, unknown>
-        : null
-      const pendingUpload = metadata?.pending_upload && typeof metadata.pending_upload === 'object'
-        ? metadata.pending_upload as Record<string, unknown>
-        : null
-      const status = typeof pendingUpload?.status === 'string' ? pendingUpload.status : null
-      if (!status || status === 'failed') return false
-      const updatedMs = typeof row.updated_at === 'string' ? Date.parse(row.updated_at) : NaN
-      return Number.isFinite(updatedMs) && updatedMs < staleCutoffMs
-    })
-    if (hasStalePlaceholder) {
-      void reconcileStalePendingUploads(id).catch(() => undefined)
-    }
 
     const photoIds = photoRows.map((row) => row.global_photo_id)
 

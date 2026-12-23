@@ -4,11 +4,9 @@ import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import {
   checkRetouchServiceHealth,
   extractProjectAiRetouchConfig,
-  retouchSinglePhoto,
   revertPhotoAiRetouch,
 } from '@/lib/aiRetouch'
 import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
-import { isPullWorkerConfigured } from '@/lib/retouchWorkerStore'
 import { supabase } from '@/lib/supabase/server'
 
 type RouteContext = { params: Promise<{ id: string }> }
@@ -84,7 +82,27 @@ export async function POST(req: Request, context: RouteContext) {
     if (!permission.canManageProject)
       return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
 
-    const body = (await req.json()) as Record<string, unknown>
+    // No album control operation accepts an image. Bound chunked bodies too.
+    const reader=req.body?.getReader()
+    if(!reader)return Response.json({success:false,error:'Missing metadata'},{status:400})
+    const parts:Uint8Array[]=[]
+    let size=0
+    for(;;){
+      const {done,value}=await reader.read()
+      if(done)break
+      size+=value.byteLength
+      if(size>256*1024){
+        await reader.cancel().catch(()=>{})
+        return Response.json({success:false,error:'Too many photo IDs'},{status:413})
+      }
+      parts.push(value)
+    }
+    const raw=Buffer.concat(parts).toString('utf8')
+    if(/image_base64|json_b64/i.test(raw))return Response.json({success:false,error:'Images not accepted'},{status:415})
+    let body: Record<string, unknown>
+    try {body=JSON.parse(raw)}
+    catch {return Response.json({success:false,error:'Invalid metadata'},{status:400})}
+    if(!asRecord(body))return Response.json({success:false,error:'Invalid metadata'},{status:400})
     const action = String(body.action || '')
     if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1' &&
         ['retouch_photos', 'cull_and_retouch', 'save_config'].includes(action)) {
@@ -149,12 +167,7 @@ export async function POST(req: Request, context: RouteContext) {
       ? extractProjectAiRetouchConfig({ ai_retouch: { ...currentConfig, ...(asRecord(body.config) ?? {}) } })
       : currentConfig
 
-    const usePullQueue = (await isPullWorkerConfigured()) && !process.env.SNAPFLARE_RETOUCH_URL
-    if (
-      screening ||
-      (action === 'retouch_photos' &&
-        (usePullQueue || body.background === true || requestedIds?.length !== 1))
-    ) {
+    if (screening || action==='retouch_photos') {
       const result = await enqueueManual({
         projectId: id,
         config: effectiveConfig,
@@ -187,25 +200,6 @@ export async function POST(req: Request, context: RouteContext) {
       })
     }
 
-    const health = await checkRetouchServiceHealth()
-    if (!health.online) {
-      return Response.json(
-        {
-          success: false,
-          error: `本地 AI 修图服务未启动 (${health.baseUrl})。请先运行 retouch_service 后重试。`,
-          serviceHealth: health,
-        },
-        { status: 503 },
-      )
-    }
-
-    // Single-photo previews still wait for the edited image.
-    const result = await retouchSinglePhoto({
-      projectId: id,
-      photoId: requestedIds![0],
-      config: effectiveConfig,
-    })
-    return Response.json({ success: true, processed: 1, results: [result], errors: [] })
   } catch (err) {
     return Response.json(
       { success: false, error: err instanceof Error ? err.message : 'Server error' },

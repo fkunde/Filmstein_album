@@ -1,3 +1,6 @@
+import { requestCurrentPreview } from '@/lib/watermarkProgressPg'
+import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
+import { BoundedBufferCache } from '@/lib/boundedBufferCache'
 import { supabase as internalSupabase } from '@/lib/supabase/server'
 export const runtime = 'nodejs';
 
@@ -34,8 +37,8 @@ type OriginalCopyFailureEntry = {
   expiresAt: number
 }
 
-const watermarkedImageCache = new Map<string, CacheEntry>()
-const watermarkLogoCache = new Map<string, LogoCacheEntry>()
+const watermarkedImageCache = new BoundedBufferCache<CacheEntry>(12, 12 * 1024 * 1024)
+const watermarkLogoCache = new BoundedBufferCache<LogoCacheEntry>(12, 6 * 1024 * 1024)
 const watermarkLogoInflightCache = new Map<string, Promise<{ buffer: Buffer | null, cacheHit: boolean, status?: number, aspectRatio?: number }>>()
 const originalCopyFailureCache = new Map<string, OriginalCopyFailureEntry>()
 const CACHE_TTL_MS = 1000 * 60 * 10
@@ -430,7 +433,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
 
     const { data: photoRow, error: photoError } = await supabase
       .from('photos')
-      .select('global_photo_id, project_id, is_published')
+      .select('global_photo_id, project_id, folder_id, is_published')
       .is("metadata->>bin_id",null)
       .eq('global_photo_id', id)
       .maybeSingle()
@@ -445,6 +448,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       .maybeSingle()
 
     if (projectError) return Response.json({ error: projectError.message }, { status: 500 })
+    if (!projectRow) return Response.json({error:'Project unavailable'},{status:404})
 
     const { data: storageStateRow } = await supabase
       .from('project_storage_state')
@@ -471,7 +475,31 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       project_assets: (projectRow?.project_assets as Project['project_assets']) || undefined,
       visual_settings: (projectRow?.visual_settings as Project['visual_settings']) || undefined,
     } as Project)
+    if (watermark.enabled && !logoUrl) return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store'}})
     const watermarkEnabled = Boolean(watermark.enabled && logoUrl)
+
+    if (mode === 'preview' && disposition === 'inline' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true') {
+      const unavailable=()=>new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'2'}})
+      const forbidden=()=>new Response(null,{status:403,headers:{'Cache-Control':'private, no-store'}})
+      const project=String(photoRow.project_id)
+      const share=extractProjectShareAccessConfig(visualSettings)
+      if (share.paused || (share.enabled && (!share.password_hash || !isProjectShareAccessGranted(request,project,share.password_hash)))) return forbidden()
+      if (photoRow.folder_id) {
+        const {data:folder,error}=await supabase.from('project_folders').select('access_mode,password_hash').eq('project_id',project).eq('id',photoRow.folder_id).maybeSingle()
+        if (error || !folder) return forbidden()
+        const access=extractFolderShareAccessConfig(folder)
+        if (access.access_mode==='hidden' || (access.access_mode==='password_protected' &&
+          (!access.password_hash || !isFolderShareAccessGranted(request,project,photoRow.folder_id,access.password_hash)))) return forbidden()
+      }
+      try {
+        const base=(process.env.R2_PUBLIC_BASE_URL || '').replace(/\/+$/,'')
+        if (!base.startsWith('https://') || !/^[a-zA-Z0-9_-]+$/.test(id)) return unavailable()
+        const key=await requestCurrentPreview(project,id,watermarkVersionSignature)
+        const prefix=project+'/'+id+'/client-preview/'
+        if (!key?.startsWith(prefix) || !/^[0-9a-f-]{36}\/[0-9a-f-]{73}\.jpg$/.test(key.slice(prefix.length))) return unavailable()
+        return new Response(null,{status:307,headers:{Location:base+'/'+key,'Cache-Control':'private, no-store'}})
+      } catch { return unavailable() }
+    }
 
     const { data: fileRows, error: fileError } = await supabase
       .from('photo_files')
@@ -579,31 +607,10 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
 
     const logoFetchUrl = resolveWatermarkLogoFetchUrl(request, photoRow.project_id, logoUrl!)
 
-    const buildBypassResponse = (fallbackReason: string, watermarkFetchMs = 0, compositeMs = 0) => new Response(headOnly ? null : new Uint8Array(sourceBuffer), {
-      headers: {
-        'Content-Type': 'image/jpeg',
-        'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(`${id}-${mode}.jpg`)}`,
-        'Cache-Control': 'public, max-age=300',
-        'X-Watermark-Cache': 'BYPASS',
-        'X-Image-Source': source.sourceType,
-        'X-Debug-Source-Meta': debugSourceMeta,
-        'X-Watermark-Fallback': fallbackReason,
-        'X-Watermark-Logo-Url': logoFetchUrl,
-        ...buildDebugHeaders(debugEnabled, {
-          'X-Debug-Preview-Path': 'client-render',
-          'X-Debug-Preview-Source-Url': source.sourceKey,
-          'X-Debug-Render-Mode': mode,
-          'X-Debug-Image-Source': source.sourceType,
-          'X-Debug-Watermark-Version': watermarkVersionSignature,
-          'X-Debug-Source-Select-Ms': source.timing?.sourceSelectMs,
-          'X-Debug-Source-Read-Ms': source.timing?.sourceReadMs,
-          'X-Debug-Watermark-Url': logoFetchUrl,
-          'X-Debug-Watermark-Fetch-Ms': watermarkFetchMs,
-          'X-Debug-Composite-Ms': compositeMs,
-          'X-Debug-Total-Ms': msSince(requestStartedAt),
-        }),
-        ...(source.fallbackMessage ? { 'X-Image-Fallback': source.fallbackMessage } : {}),
-      },
+    // Never return the unwatermarked source when a required watermark fails.
+    const buildBypassResponse = () => new Response(null, {
+      status: 503,
+      headers: { 'Cache-Control': 'private, no-store', 'X-Watermark-Cache': 'ERROR' },
     })
 
     let logoResult: Awaited<ReturnType<typeof getNormalizedWatermarkLogoBuffer>>
@@ -615,11 +622,11 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         logoUrl: logoFetchUrl,
       })
     } catch {
-      return buildBypassResponse('logo-fetch-threw', msSince(watermarkFetchStartedAt), 0)
+      return buildBypassResponse()
     }
     const watermarkFetchMs = msSince(watermarkFetchStartedAt)
     if (!logoResult.buffer) {
-      return buildBypassResponse('logo-fetch-failed', watermarkFetchMs, 0)
+      return buildBypassResponse()
     }
     const logoBuffer = logoResult.buffer
 
@@ -634,7 +641,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         mode,
       })
     } catch {
-      return buildBypassResponse('watermark-composite-failed', watermarkFetchMs, msSince(compositeStartedAt))
+      return buildBypassResponse()
     }
 
     const compositeMs = msSince(compositeStartedAt)

@@ -1,18 +1,20 @@
+import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
+import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
+import { encodeDisplayJpeg } from '@/lib/displayJpeg'
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
 import {publishStrategy} from "@/lib/publishStrategy"
 import {embeddedXmp,markFields,markMeta} from "@/lib/bridge"
-import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import {enqueueBlink} from '@/lib/enqueueBlink'
 import {enqueuePhoto} from '@/lib/automaticRetouch'
 import {eligibleNewUpload} from '@/lib/aiRetouchConfig'
 import sharp from 'sharp'
-import { supabase } from '../../../src/lib/supabase/server'
+import { supabase, createScopedLegacyClaimClient } from '@/lib/supabase/server'
 import { requireAdminApiAuth } from '@/lib/auth/session'
-import { r2 } from '../../../src/lib/r2/client'
-import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
+import { r2 } from '@/lib/r2/client'
+import { PutObjectCommand } from '@aws-sdk/client-s3'
 import { extractPhotoIdFromFileName, extractVersionNoFromFileName, looksLikeRetouchFile, normalizeBaseName, type UploadAnalysisResult } from '@/lib/uploadAnalysis'
 import { BRANCH_TYPE_CLIENT_PREVIEW, buildWatermarkedClientPreview, getClientPreviewFileName, getClientPreviewKey } from '@/lib/clientPreviewAsset'
 import { getWatermarkVersionSignature } from '@/lib/clientWatermark'
@@ -100,56 +102,18 @@ async function getImageMetadata(buffer: Buffer) {
 }
 
 async function buildThumb(buffer: Buffer) {
-  let quality = 82;
-  let output = await sharp(buffer)
+  const encode = (quality: number) => sharp(buffer)
     .rotate()
     .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality, mozjpeg: true })
-    .toBuffer();
-
-  while (output.length > 100 * 1024 && quality > 40) {
-    quality -= 8;
-    output = await sharp(buffer)
-      .rotate()
-      .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer();
-  }
-
-  return output;
+    .jpeg({ quality, mozjpeg: false })
+    .toBuffer()
+  const first = await encode(76)
+  // The target is best-effort: pathological images get at most one retry.
+  return first.length <= 100 * 1024 ? first : encode(52)
 }
 
-async function buildDisplay(buffer: Buffer, preset: 'original' | '6000' | '4000') {
-  const TARGET_MAX_BYTES = 1024 * 1024;
-
-  if (preset === 'original') {
-    let quality = 92;
-    let output = await sharp(buffer).rotate().jpeg({ quality, mozjpeg: true }).toBuffer();
-    while (output.length > TARGET_MAX_BYTES && quality > 55) {
-      quality -= 6;
-      output = await sharp(buffer).rotate().jpeg({ quality, mozjpeg: true }).toBuffer();
-    }
-    return output;
-  }
-
-  const maxEdge = preset === '6000' ? 6000 : 4000;
-  let quality = 82;
-  let output = await sharp(buffer)
-    .rotate()
-    .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality, mozjpeg: true })
-    .toBuffer();
-
-  while (output.length > TARGET_MAX_BYTES && quality > 50) {
-    quality -= 6;
-    output = await sharp(buffer)
-      .rotate()
-      .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer();
-  }
-
-  return output;
+async function buildDisplay(buffer: Buffer, preset: 'original' | '6000' | '4000' | '1600') {
+  return encodeDisplayJpeg(buffer, preset)
 }
 
 async function uploadToR2(params: {
@@ -161,6 +125,8 @@ async function uploadToR2(params: {
     Bucket: process.env.R2_BUCKET_NAME!,
     Key: params.key,
     Body: params.body,
+    IfNoneMatch: '*',
+    ChecksumSHA256: crypto.createHash('sha256').update(params.body).digest('base64'),
     ContentType: params.contentType,
   }));
 
@@ -269,42 +235,22 @@ async function buildClientPreviewAsset(params: {
     .single();
 
   if (insertError || !insertedRow) {
-    await deleteStoredAsset({
-      storage_provider: 'r2',
-      bucket_name: process.env.R2_BUCKET_NAME!,
-      object_key: url,
-    }).catch(() => undefined)
+    // A lost insert acknowledgement is not proof of an orphan.
     return { ok: false as const, skipped: false as const, reason: insertError?.message || 'Failed to create client preview row' };
   }
 
   return { ok: true as const, id: insertedRow.id, url: insertedRow.object_key as string };
 }
 
-async function deleteStoredAsset(file: { storage_provider?: string | null; bucket_name?: string | null; object_key?: string | null }) {
-  if (file.storage_provider === 'r2' && file.bucket_name && file.object_key) {
-    const base = (process.env.R2_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_PHOTO_PUBLIC_BASE_URL || '').replace(/\/+$/, '')
-    const key = base && file.object_key.startsWith(base + '/')
-      ? file.object_key.slice(base.length + 1)
-      : file.object_key
-
-    await r2.send(new DeleteObjectCommand({
-      Bucket: file.bucket_name,
-      Key: key,
-    }))
-    return
-  }
-
-  if (file.storage_provider === 'local' && file.object_key) {
-    await fs.rm(file.object_key, { force: true })
-  }
-}
-
 export async function POST(req: Request) {
+  let legacyClaimId: string | null = null
   let actor="ftp"
+  let principal: Exclude<Awaited<ReturnType<typeof requireAdminApiAuth>>, Response> | undefined
   if (!hasValidInternalUploadToken(req)) {
     const auth = await requireAdminApiAuth()
     if (auth instanceof Response) return auth
     actor=auth.username
+    principal=auth
   }
 
   try {
@@ -439,7 +385,7 @@ export async function POST(req: Request) {
     const uploadCategory = formData.get('uploadCategory') as string | null;
     const overwriteOriginal = uploadCategory === 'overwrite-original';
     const displayPreset =
-      displayPresetRaw === 'original' || displayPresetRaw === '6000' || displayPresetRaw === '4000'
+      displayPresetRaw === 'original' || displayPresetRaw === '6000' || displayPresetRaw === '4000' || displayPresetRaw === '1600'
         ? displayPresetRaw
         : '4000';
 
@@ -504,8 +450,81 @@ export async function POST(req: Request) {
         return new Response(JSON.stringify({ success: false, error: 'Photo not found' }), { status: 404 });
       }
 
+      if(targetProjectId && targetProjectId!==existingPhoto.project_id)
+        return Response.json({success:false,error:'Wrong project'},{status:409})
       targetProjectId = String(existingPhoto.project_id);
-    } else {
+    }
+
+    if (!targetProjectId) {
+      return new Response(JSON.stringify({ success: false, error: 'Missing resolved projectId' }), { status: 400 });
+    }
+    if(principal){
+      const permission=await getProjectPermissionContext(principal,targetProjectId)
+      if(!permission.canManageProject)return Response.json({success:false,error:'Forbidden'},{status:403})
+    }
+    if(overwriteOriginal && (!file.size || file.size>128*1024*1024))
+      return Response.json({success:false,error:'Use direct upload for large images'},{status:413})
+    const originalBuffer = Buffer.from(await file.arrayBuffer());
+    const checksum = sha256(originalBuffer);
+    const hasSystemPhotoIdPrefix = Boolean(file.name.match(GLOBAL_PHOTO_ID_RE)?.[0]?.toUpperCase());
+    if(overwriteOriginal){
+      // A multipart overwrite must use the exact same baseline, receipt and
+      // atomic retirement transaction as direct uploads, not delete v1 first.
+      if(!principal)return Response.json({success:false,error:'Manager approval required for overwrite'},{status:403})
+      if(!targetPhotoId || !/^[a-zA-Z0-9_-]+$/.test(targetPhotoId) || detectUploadKind(file)==='raw')
+        return Response.json({success:false,error:'Select the existing image to replace'},{status:409})
+      if(!(await uploadClaimsReady(true)))return Response.json({success:false,error:'Upload worker unavailable'},{status:503})
+      const bucket=process.env.R2_BUCKET_NAME
+      if(!bucket)return Response.json({success:false,error:'Object store unavailable'},{status:503})
+      const sessionId=crypto.randomUUID()
+      const key=['uploads',targetProjectId,sessionId,file.name.replace(/[^a-zA-Z0-9._-]+/g,'_')].join('/')
+      const client=createScopedLegacyClaimClient({projectId:targetProjectId,photoId:targetPhotoId,checksum,directOverwrite:true})
+      const {error}=await client.from('upload_sessions').insert([{
+        id:sessionId,project_id:targetProjectId,matched_photo_id:targetPhotoId,target_photo_id:targetPhotoId,
+        upload_source:'admin',upload_decision:'overwrite',upload_category:'overwrite-original',classification:'duplicate_original',
+        created_by_admin_user_id:principal.id,status:'initiated',file_name:file.name,mime_type:file.type||'application/octet-stream',
+        file_size_bytes:file.size,checksum_sha256:checksum,display_preset:displayPreset,source_bucket_name:bucket,source_object_key:key,
+      }])
+      if(error)return Response.json({success:false,error:'Upload conflict'},{status:error.code==='23505'?409:503})
+      try{
+        await r2.send(new PutObjectCommand({Bucket:bucket,Key:key,Body:originalBuffer,IfNoneMatch:'*',
+          ContentLength:file.size,ContentType:file.type||'application/octet-stream',ChecksumSHA256:Buffer.from(checksum,'hex').toString('base64')}),
+          {abortSignal:AbortSignal.timeout(60000)})
+        const {data,error:ackError}=await supabase.from('upload_sessions').update({status:'uploaded'})
+          .eq('id',sessionId).eq('status','initiated').select('status').maybeSingle()
+        if(ackError || data?.status!=='uploaded')throw Error('Missing durable acknowledgment')
+      }catch{
+        // Never demote an already committed upload on an ambiguous response.
+        await supabase.from('upload_sessions').update({status:'failed',processing_error:'Multipart staging failed'})
+          .eq('id',sessionId).eq('status','initiated')
+        return Response.json({success:false,error:'Check session status before retrying',sessionId},{status:503})
+      }
+      return Response.json({success:true,photoId:targetPhotoId,overwriteOriginal:true,sessionId,status:'uploaded',
+        data:{sessionId,status:'uploaded'},overwrittenVersionCleanupCount:0},{status:202})
+    }
+    if (!(await uploadClaimsReady())) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503});
+    // Legacy FTP/import and direct browser uploads share the active-session claim.
+    const legacyAllowExisting = Boolean(hasSystemPhotoIdPrefix && targetPhotoId);
+    const claimClient = legacyAllowExisting ? createScopedLegacyClaimClient({projectId:targetProjectId,checksum,photoId:targetPhotoId}) : supabase;
+    const { data: claim, error: claimError } = await claimClient.from('upload_sessions').insert([{
+      project_id: targetProjectId, folder_id: effectiveFolderId, file_name: file.name,
+      file_size_bytes: file.size, checksum_sha256: checksum, mime_type: file.type || 'application/octet-stream',
+      display_preset: displayPreset, status: 'processing', upload_source: 'ftp',
+      matched_photo_id: targetPhotoId, target_photo_id: targetPhotoId,
+      upload_category: legacyAllowExisting ? 'legacy-explicit-existing' : 'legacy-original',
+      classification: targetPhotoId ? 'retouch_upload' : 'new_original',
+    }]).select('id').single();
+    if (claimError || !claim) {
+      if(claimError?.code==='23505' && claimError.message==='checksum already exists') {
+        const {data: duplicates} = await supabase.from('photo_files').select('photo_id,version_no,photos!photo_id!inner(project_id)')
+          .is('processing_meta->>bin_id',null).eq('photos.project_id',targetProjectId).eq('checksum_sha256',checksum).limit(1);
+        const first=duplicates?.[0];
+        return Response.json({success:false,code:'EXACT_DUPLICATE',error:'Exact duplicate detected',...(first?{duplicateOf:{photoId:first.photo_id,versionNo:Number(first.version_no)||null}}:{})},{status:409});
+      }
+      return Response.json({success:false,code:'UPLOAD_CONFLICT',error:'Conflicting or duplicate upload; review the existing photo.'},{status:claimError?.code==='23505'?409:503});
+    }
+    legacyClaimId = String(claim.id);
+    if (!targetPhotoId) {
       targetPhotoId = buildGlobalPhotoId();
       const printCode = await generateUniquePrintCode();
       const { error: photoError } = await supabase
@@ -537,9 +556,6 @@ export async function POST(req: Request) {
     }
 
     const uploadKind = detectUploadKind(file);
-    const originalBuffer = Buffer.from(await file.arrayBuffer());
-    const checksum = sha256(originalBuffer);
-    const hasSystemPhotoIdPrefix = Boolean(file.name.match(GLOBAL_PHOTO_ID_RE)?.[0]?.toUpperCase());
     const originalBranchType = uploadKind === 'raw' ? BRANCH_TYPE_RAW : BRANCH_TYPE_ORIGINAL;
 
     const scopedPhotoIds = await getProjectPhotoIds(targetProjectId)
@@ -560,9 +576,6 @@ export async function POST(req: Request) {
     }
 
     if (!hasSystemPhotoIdPrefix && duplicateFileRows.length > 0) {
-      if (overwriteOriginal) {
-        targetPhotoId = photoId?.trim() || String(duplicateFileRows[0].photo_id)
-      } else {
         if (createdNewPhoto && targetPhotoId) {
           await supabase.from('photos').delete().eq('global_photo_id', targetPhotoId)
           createdNewPhoto = false
@@ -576,11 +589,10 @@ export async function POST(req: Request) {
             versionNo: Number(duplicateFileRows[0].version_no) || null,
           },
         }), { status: 409 });
-      }
     }
 
     let nextVersionNo = 1;
-    let overwrittenVersionCleanupCount = 0;
+    const overwrittenVersionCleanupCount = 0;
     if (targetPhotoId) {
       const { data: existingVersions, error: existingVersionsError } = await supabase
         .from('photo_files')
@@ -591,55 +603,15 @@ export async function POST(req: Request) {
         return new Response(JSON.stringify({ success: false, error: existingVersionsError.message }), { status: 500 });
       }
 
-      if(existingVersions?.some(row=>row.processing_meta?.bin_id) && (overwriteOriginal || existingVersions.every(row=>row.processing_meta?.bin_id))){
+      if(existingVersions?.some(row=>row.processing_meta?.bin_id) && existingVersions.every(row=>row.processing_meta?.bin_id)){
         return Response.json({success:false,error:"Restore deleted versions before overwriting"},{status:409})
       }
-      const versionNos = Array.from(new Set((existingVersions ?? []).map((row) => Number(row.version_no) || 0).filter(Boolean))).sort((a, b) => a - b)
-
-      if (overwriteOriginal && versionNos.length > 0) {
-        const versionsToDelete = versionNos.filter((versionNo) => versionNo > 1)
-        if (versionsToDelete.length > 0) {
-          const filesToDelete = (existingVersions ?? []).filter((row) => versionsToDelete.includes(Number(row.version_no) || 0))
-          const { error: deleteVersionRowsError } = await supabase
-            .from('photo_files')
-            .delete()
-            .eq('photo_id', targetPhotoId)
-            .in('version_no', versionsToDelete)
-
-          if (deleteVersionRowsError) {
-            return new Response(JSON.stringify({ success: false, error: deleteVersionRowsError.message }), { status: 500 });
-          }
-
-          for (const fileRow of filesToDelete) {
-            await deleteStoredAsset(fileRow)
-          }
-          overwrittenVersionCleanupCount = versionsToDelete.length
-        }
-
-        nextVersionNo = 1
-        const { error: deleteOriginalRowsError } = await supabase
-          .from('photo_files')
-          .delete()
-          .eq('photo_id', targetPhotoId)
-          .eq('version_no', 1)
-
-        if (deleteOriginalRowsError) {
-          return new Response(JSON.stringify({ success: false, error: deleteOriginalRowsError.message }), { status: 500 });
-        }
-
-        const originalFilesToDelete = (existingVersions ?? []).filter((row) => (Number(row.version_no) || 0) === 1)
-        for (const fileRow of originalFilesToDelete) {
-          await deleteStoredAsset(fileRow)
-        }
-      } else {
-        const maxVersion = Math.max(0, ...((existingVersions ?? []).map((row) => Number(row.version_no) || 0)));
-        nextVersionNo = maxVersion + 1;
-      }
+      nextVersionNo = Math.max(0, ...((existingVersions ?? []).map(row=>Number(row.version_no)||0)))+1
     }
     const originalStorageName = appendVersionSuffix(file.name, nextVersionNo);
     const baseKey = `${targetProjectId}/${targetPhotoId}`;
     const originalDir = originalBranchType === BRANCH_TYPE_RAW ? 'raw' : 'original';
-    const originalKey = `${baseKey}/${originalDir}/${sanitizeFileName(originalStorageName)}`;
+    const originalKey = `${baseKey}/${originalDir}/${legacyClaimId}-${sanitizeFileName(originalStorageName)}`;
     const originalUrl = await uploadToR2({
       key: originalKey,
       body: originalBuffer,
@@ -683,29 +655,7 @@ export async function POST(req: Request) {
       display: null,
       clientPreview: null,
     };
-    const createdStoredAssets: Array<{ storage_provider: string; bucket_name: string | null; object_key: string | null }> = [{
-      storage_provider: 'r2',
-      bucket_name: process.env.R2_BUCKET_NAME!,
-      object_key: originalUrl,
-    }];
     const warnings: string[] = [];
-
-    const rollbackUploadArtifacts = async (reason: string) => {
-      for (const asset of createdStoredAssets.slice().reverse()) {
-        await deleteStoredAsset(asset).catch(() => undefined)
-      }
-
-      const fileIds = Object.values(createdFileIds).filter((value): value is string => Boolean(value))
-      if (fileIds.length > 0) {
-        await supabase.from('photo_files').delete().in('id', fileIds)
-      }
-
-      if (createdNewPhoto && targetPhotoId) {
-        await supabase.from('photos').delete().eq('global_photo_id', targetPhotoId)
-      }
-
-      return new Response(JSON.stringify({ success: false, error: reason }), { status: 500 })
-    }
 
     const { data: originalFileRow, error: originalFileError } = await supabase
       .from('photo_files')
@@ -714,7 +664,9 @@ export async function POST(req: Request) {
       .single();
 
     if (originalFileError || !originalFileRow) {
-      return rollbackUploadArtifacts(originalFileError?.message || 'Failed to create original file row');
+      // A transport error may follow a committed insert. Preserve all objects
+      // and the claim for reconciliation, never compensate by deleting an original.
+      return Response.json({success:false,error:'Check upload state before retrying',sessionId:legacyClaimId},{status:503});
     }
 
     createdFileIds.original = originalFileRow.id;
@@ -724,29 +676,27 @@ export async function POST(req: Request) {
     if (uploadKind === 'image') {
       const isRetouchUpload = uploadCategory === 'retouch' || (hasSystemPhotoIdPrefix && targetPhotoId !== null) || (targetPhotoId !== null && (looksLikeRetouchFile(file.name) || extractVersionNoFromFileName(file.name) !== null));
       const thumbBuffer = await buildThumb(originalBuffer);
-      const displayBuffer = isRetouchUpload ? originalBuffer : await buildDisplay(originalBuffer, displayPreset);
+      const displayBuffer = await buildDisplay(originalBuffer, isRetouchUpload ? 'original' : displayPreset);
       const thumbMeta = await getImageMetadata(thumbBuffer);
       const displayMeta = await getImageMetadata(displayBuffer);
       const safeName = sanitizeFileName(file.name.replace(/\.[^.]+$/, ''));
       const versionedBaseName = `${safeName}_v${nextVersionNo}`;
-      const displayExt = isRetouchUpload ? (path.extname(file.name) || '.bin') : '.jpg';
+      const displayExt = '.jpg';
       const displayFileName = `${versionedBaseName}${displayExt}`;
-      const thumbKey = `${baseKey}/thumb/${versionedBaseName}.jpg`;
-      const displayKey = `${baseKey}/display/${displayFileName}`;
+      const thumbKey = `${baseKey}/thumb/${legacyClaimId}-${versionedBaseName}.jpg`;
+      const displayKey = `${baseKey}/display/${legacyClaimId}-${displayFileName}`;
 
       const thumbUrl = await uploadToR2({
         key: thumbKey,
         body: thumbBuffer,
         contentType: 'image/jpeg',
       });
-      createdStoredAssets.push({ storage_provider: 'r2', bucket_name: process.env.R2_BUCKET_NAME!, object_key: thumbUrl });
 
       displayUrl = await uploadToR2({
         key: displayKey,
         body: displayBuffer,
-        contentType: isRetouchUpload ? (file.type || 'application/octet-stream') : 'image/jpeg',
+        contentType: 'image/jpeg',
       });
-      createdStoredAssets.push({ storage_provider: 'r2', bucket_name: process.env.R2_BUCKET_NAME!, object_key: displayUrl });
 
       const { data: thumbRow, error: thumbError } = await supabase
         .from('photo_files')
@@ -789,13 +739,13 @@ export async function POST(req: Request) {
           storage_provider: 'r2',
           bucket_name: process.env.R2_BUCKET_NAME!,
           object_key: displayUrl,
-          mime_type: isRetouchUpload ? (file.type || null) : 'image/jpeg',
+          mime_type: 'image/jpeg',
           file_size_bytes: displayBuffer.length,
           width: displayMeta.width,
           height: displayMeta.height,
-          checksum_sha256: isRetouchUpload ? originalInsert.checksum_sha256 : sha256(displayBuffer),
+          checksum_sha256: sha256(displayBuffer),
           exif: displayMeta.exif,
-          processing_meta: isRetouchUpload ? { derived_from: 'original', preset: 'retouch-direct-display', reused_original_buffer: true } : { derived_from: 'original', preset: displayPreset },
+          processing_meta: { derived_from: 'original', preset: isRetouchUpload ? 'original' : displayPreset },
           created_by: null,
         }])
         .select('id')
@@ -877,6 +827,11 @@ export async function POST(req: Request) {
         warnings.push('Could not queue automatic processing')
       })
     }
+    const {data: finalizedClaim, error: finalizationError} = await supabase.from('upload_sessions')
+      .update({status:'completed',processing_error:null,completed_at:new Date().toISOString()})
+      .eq('id',legacyClaimId).eq('status','processing').select('id').maybeSingle();
+    if(finalizationError || !finalizedClaim) throw new Error('Legacy upload saved but claim finalization failed; manual review required');
+    legacyClaimId = null;
     return new Response(JSON.stringify({
       success: true,
       url: displayUrl || null,
@@ -895,5 +850,10 @@ export async function POST(req: Request) {
       success: false,
       error: err instanceof Error ? err.message : 'Server error',
     }), { status: 500 });
+  } finally {
+    if (legacyClaimId) {
+      const {error} = await supabase.from('upload_sessions').update({status:'failed', processing_error:'Legacy upload failed or was interrupted'}).eq('id',legacyClaimId).eq('status','processing');
+      if(error) console.error('[legacy upload] claim finalization failed:', error);
+    }
   }
 }

@@ -43,7 +43,7 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
   const projectWatermarkSignature = toStringValue(row.project_watermark_signature)
   const clientPreviewWatermarkSignature = asRecord(latestClientPreviewFile?.processing_meta)?.watermark_signature
   const resolvedClientPreviewUrl = latestClientPreviewFile ? resolvePhotoPublicUrl(latestClientPreviewFile) : ""
-  const clientPreviewUrl = resolvedClientPreviewUrl && (!projectWatermarkSignature || projectWatermarkSignature === clientPreviewWatermarkSignature)
+  const clientPreviewUrl = resolvedClientPreviewUrl && projectWatermarkSignature && projectWatermarkSignature === clientPreviewWatermarkSignature
     ? `${resolvedClientPreviewUrl}${resolvedClientPreviewUrl.includes('?') ? '&' : '?'}wv=${encodeURIComponent(projectWatermarkSignature || String(latestVersionNo))}`
     : "";
   const retouchedOriginalUrl = latestOriginalFile ? resolvePhotoPublicUrl(latestOriginalFile) : "";

@@ -81,3 +81,37 @@ class DeploymentSimulationTests(unittest.TestCase):
   self.fail=True
   with self.assertRaises(RuntimeError):d.main()
   self.assertEqual((self.base/'current').resolve(),self.old);self.assertEqual((self.old/'.env.production').read_text(),'BACKEND=legacy\n');self.assertFalse(self.flag.exists());self.assertEqual(self.events,['stop','start','restart'])
+ def test_media_gate_rejects_missing_worker_and_restores_release(self):
+  (self.state/'require-media-worker').touch()
+  previous=d.cmd
+  d.cmd=lambda *a,**kw: 'enabled' if a[:2]==('systemctl','is-enabled') else previous(*a,**kw)
+  with self.assertRaisesRegex(d.Invalid,'missing media worker'):d.main()
+  self.assertEqual((self.base/'current').resolve(),self.old.resolve())
+  self.assertFalse(self.flag.exists())
+  self.assertEqual(self.events,['stop','restart'])
+
+ def test_media_runtime_only_has_worker_and_traced_modules(self):
+  stage=self.root/'synthetic'
+  d.extract(standalone(),stage,2)
+  (stage/'.env.production').write_text('FAKE=example')
+  (stage/'.next/standalone/.next/media-worker.cjs').write_text('test')
+  runtime=d.isolate_media(stage)
+  self.assertEqual(sorted(p.name for p in runtime.iterdir()),['media-worker.cjs','node_modules'])
+  self.assertEqual((runtime/'media-worker.cjs').read_text(),'test')
+  self.assertTrue((runtime/'node_modules/pg/package.json').is_file())
+  self.assertFalse((runtime/'.env.production').exists())
+
+ def test_media_opt_in_requires_consumer_health_before_leaving_maintenance(self):
+  (self.state/'require-media-worker').touch()
+  previous=d.cmd
+  def cmd(*a,**kw):
+   if a[:2]==('systemctl','is-enabled'):return 'enabled'
+   if a[:2]==('systemctl','is-active'):return 'inactive'
+   return previous(*a,**kw)
+  d.cmd=cmd
+  with patch.object(d,'media_permissions') as prepare:
+   with self.assertRaisesRegex(d.Invalid,'consumer failed'):d.main()
+   prepare.assert_called_once()
+  self.assertEqual((self.base/'current').resolve(),self.old.resolve())
+  self.assertFalse(self.flag.exists())
+  self.assertEqual(self.events,['stop','start','restart'])
