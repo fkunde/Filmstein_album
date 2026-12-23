@@ -55,7 +55,7 @@ album are a separate end-to-end test requiring explicit Start.
   claim uses the legacy 3-item format; subsequent claims negotiate with
   `capabilities.retouchBatchSizeMax`. An unsupported or rejecting backend
   stays at the legacy size for this session.
-- **本机精修并发** (1–4, default 1) caps parallel full-resolution originals,
+- **本机精修并发** (1–6, default 4) caps parallel full-resolution originals,
   also bounded by installed RAM (8 GiB per slot). Decode/analyze/render/upload
   can overlap, but scene-sync always runs in original claim order. Burst,
   cull, and mixed work remain serial. OpenCV native threads are bounded when
@@ -71,3 +71,7 @@ album are a separate end-to-end test requiring explicit Start.
 - Advertised lease deadlines guard starting new work and R2/control I/O.
   If active rendering exceeds it, the normal backend lease recovery wins.
   Increase local concurrency one step at a time; large images consume RAM.
+
+### Incremental results and prefetch
+
+When the server advertises `partialRetouchComplete:true`, the engine submits pure-retouch results every two seconds or four completed images (whichever is earlier). The remaining tail is flushed immediately. The legacy backend receives the existing complete lease only; culling and mixed bursts remain serial and atomic. At low water the engine may claim one additional bounded batch while the current tail finishes; it does not process a new lease until current scene synchronization completes. Actual concurrency is memory-limited: one slot below 2 GiB free, two below 4 GiB, four below 10 GiB, and at most six when free pages and installed RAM permit. Retries are bounded by the lease; an uncertain partial result halts further claims.
