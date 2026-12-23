@@ -25,7 +25,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-/usr/bin/xcrun swiftc -O -framework AppKit -framework Security "$HERE/SnapflareEngine.swift" -o "$APP/Contents/MacOS/SnapflareEngine"
+cp "$HERE/SnapflareEngine.swift" "$STAGE/main.swift"
+/usr/bin/xcrun swiftc -O -framework AppKit -framework Security "$STAGE/main.swift" "$HERE/LocalMetrics.swift" -o "$APP/Contents/MacOS/SnapflareEngine"
 for d in retouch_service retouch_v3 realtime_pipeline; do
   mkdir -p "$APP/Contents/Resources/ai-lab/$d"
   /usr/bin/rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude 'macos' --exclude 'deploy' --exclude 'test_*.py' "$ROOT/ai-lab/$d/" "$APP/Contents/Resources/ai-lab/$d/"

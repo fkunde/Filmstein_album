@@ -15,6 +15,17 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let stop = NSButton(title: "处理完当前批次后停止", target: nil, action: nil)
     private let localCheck = NSButton(title: "离线自检", target: nil, action: nil)
     private let forget = NSButton(title: "忘记已保存的密钥", target: nil, action: nil)
+    private let batchSize=NSPopUpButton(frame:.zero,pullsDown:false)
+    private let concurrency=NSPopUpButton(frame:.zero,pullsDown:false)
+    private let settingsNote=NSTextField(wrappingLabelWithString:"每批领取与本机同时精修是不同的设置。运行中修改，从下一批生效；旧服务端仍为 3 张，筛选/连拍始终串行。")
+    private let batchStatus=NSTextField(labelWithString:"当前批次：空闲")
+    private let engineMetrics=NSTextField(labelWithString:"引擎 CPU — · 进程树内存 RSS —")
+    private let hostMetrics=NSTextField(labelWithString:"主机总体 CPU — · 可用内存估算 —")
+    private let localMetrics=LocalMetrics()
+    private var metricsTimer:Timer?
+    private var currentBatchCount:Int?
+    private var currentBatchConcurrency:Int?
+    private var currentBatchCulling=false
     private let logs = NSTextView()
     private var process: Process?
     private var pipe: Pipe?
@@ -27,12 +38,13 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var python: URL { support.appendingPathComponent("runtime/bin/python") }
     private var resources: URL { Bundle.main.resourceURL! }
     private var model: URL { support.appendingPathComponent("models/face_landmarker.task") }
+    private var settingsFile:URL {support.appendingPathComponent("throughput.json")}
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        window = NSWindow(contentRect: NSRect(x:0,y:0,width:740,height:580),
+        window = NSWindow(contentRect: NSRect(x:0,y:0,width:800,height:720),
             styleMask:[.titled,.closable,.miniaturizable,.resizable], backing:.buffered,defer:false)
         window.title = "Snapflare Engine · 本地修图与筛选"
-        window.minSize = NSSize(width:640,height:500)
+        window.minSize = NSSize(width:700,height:640)
         window.delegate = self
         installMenus()
         let outer = NSStackView()
@@ -65,6 +77,26 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         remember.state = .on
         status.font = .systemFont(ofSize:14,weight:.semibold)
         outer.addArrangedSubview(status)
+        let batchSaved=UserDefaults.standard.integer(forKey:"retouchBatchSize")
+        let jobsSaved=UserDefaults.standard.integer(forKey:"retouchConcurrency")
+        batchSize.addItems(withTitles:(1...12).map(String.init))
+        concurrency.addItems(withTitles:(1...4).map(String.init))
+        batchSize.selectItem(withTitle:String((1...12).contains(batchSaved) ? batchSaved : 3))
+        concurrency.selectItem(withTitle:String((1...4).contains(jobsSaved) ? jobsSaved : 1))
+        for menu in [batchSize,concurrency] {menu.target=self; menu.action=#selector(throughputChanged)}
+        let throughput=NSStackView(views:[NSTextField(labelWithString:"下批领取"),batchSize,
+            NSTextField(labelWithString:"张"),NSTextField(labelWithString:"本机精修并发"),concurrency,
+            NSTextField(labelWithString:"张")])
+        throughput.orientation = .horizontal;throughput.spacing=8
+        outer.addArrangedSubview(throughput)
+        settingsNote.font = .systemFont(ofSize:12)
+        settingsNote.textColor = .secondaryLabelColor
+        outer.addArrangedSubview(settingsNote)
+        settingsNote.widthAnchor.constraint(equalTo:outer.widthAnchor).isActive=true
+        for line in [batchStatus,engineMetrics,hostMetrics] {
+            line.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
+            outer.addArrangedSubview(line)
+        }
         start.bezelStyle = .rounded; stop.bezelStyle = .rounded; localCheck.bezelStyle = .rounded
         start.target=self; start.action=#selector(startEngine)
         stop.target=self; stop.action=#selector(stopEngine)
@@ -106,11 +138,65 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 NSApp.mainMenu?.item(withTitle:"Edit")?.submenu?.items.contains(where:{$0.keyEquivalent=="v"}) == true else { exit(3) }
             _ = window.makeFirstResponder(nil)
             keyField.stringValue = ""
-            print("Native UI initialized idle; synthetic secure paste and Cmd+V menu passed. No clipboard access or worker started.")
+            let initial=localMetrics.sample(root:getpid())
+            let until=ProcessInfo.processInfo.systemUptime+0.075
+            while ProcessInfo.processInfo.systemUptime < until {}
+            let sampled=localMetrics.sample(root:getpid())
+            guard (initial.engineRSS ?? 0)>0,initial.hostTotal>0,(initial.hostAvailable ?? 0)>0,
+                  (sampled.engineCPU ?? 0)>20,sampled.hostCPU != nil,
+                  batchSize.numberOfItems==12,concurrency.numberOfItems==4 else { exit(4) }
+            print("Native UI initialized idle. Synthetic secure paste, Cmd+V, bounded settings and real CPU/RSS/host sampling passed. No clipboard access or worker started.")
             exit(0)
         }
+        sampleMetrics()
+        metricsTimer=Timer.scheduledTimer(withTimeInterval:2,repeats:true){[weak self] _ in self?.sampleMetrics()}
+        metricsTimer?.tolerance=0.25
         window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
+    }
+
+    private func saveThroughput() -> Bool {
+        guard let batch=Int(batchSize.titleOfSelectedItem ?? ""),
+            let jobs=Int(concurrency.titleOfSelectedItem ?? ""),
+            (1...12).contains(batch),(1...4).contains(jobs) else{return false}
+        do {
+            // No credentials, paths or photo data are stored here. Atomic
+            // rename means the running worker never sees a partial JSON file.
+            let data=try JSONSerialization.data(withJSONObject:["retouchBatchSize":batch,"retouchConcurrency":jobs])
+            try data.write(to:settingsFile,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:settingsFile.path)
+            UserDefaults.standard.set(batch,forKey:"retouchBatchSize")
+            UserDefaults.standard.set(jobs,forKey:"retouchConcurrency")
+            return true
+        } catch {return false}
+    }
+    @objc private func throughputChanged() {
+        if saveThroughput() {
+            settingsNote.stringValue="已保存：从下一批开始生效，不中断当前图片。旧服务端每批默认 3 张；筛选/连拍始终串行。"
+        } else {
+            settingsNote.stringValue="设置保存失败；运行中的引擎仍使用上一次有效设置。"
+        }
+    }
+    private func formatMemory(_ bytes:UInt64?) -> String {
+        guard let bytes=bytes else{return "—"}
+        if bytes < 1024*1024*1024 {return String(format:"%.0f MiB",Double(bytes)/(1024*1024))}
+        return String(format:"%.1f GiB",Double(bytes)/(1024*1024*1024))
+    }
+    private func percent(_ value:Double?) -> String {
+        value.map{String(format:"%.0f%%",$0)} ?? "—"
+    }
+    private func sampleMetrics() {
+        let pid:pid_t?=(process?.isRunning == true) ? process?.processIdentifier : nil
+        let stats=localMetrics.sample(root:pid)
+        engineMetrics.stringValue="引擎 CPU \(percent(stats.engineCPU))（100%=1核） · 内存 RSS \(formatMemory(stats.engineRSS))"
+        hostMetrics.stringValue="主机总体 CPU \(percent(stats.hostCPU)) · 可用内存估算 \(formatMemory(stats.hostAvailable)) / \(formatMemory(stats.hostTotal))"
+    }
+    private func renderBatchStatus() {
+        guard let total=currentBatchCount else{batchStatus.stringValue="当前批次：空闲";return}
+        let detail=currentBatchConcurrency.map{String($0)} ?? "计算中"
+        batchStatus.stringValue=currentBatchCulling && currentBatchConcurrency==nil ?
+            "当前批次：领取 \(total) 张 · 正在串行筛选" :
+            "当前批次：领取 \(total) 张 · 实际精修并发 \(detail)"
     }
 
     private func installMenus() {
@@ -210,11 +296,12 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard FileManager.default.isExecutableFile(atPath:python.path),FileManager.default.fileExists(atPath:model.path) else {
             alert("本地 Python 环境或检测模型缺失，请重新运行安装脚本。");return
         }
+        if !check && !saveThroughput() {alert("无法保存本地吞吐设置。");return}
         let p=Process(), linePipe=Pipe()
         p.executableURL=python
         p.currentDirectoryURL=resources
         p.arguments=check ? [resources.appendingPathComponent("self_check.py").path] :
-            ["-m","retouch_service.worker","--no-saved","--no-save"]
+            ["-m","retouch_service.worker","--no-saved","--no-save","--throughput-settings",settingsFile.path]
         let allowed = Set(["HOME","PATH","TMPDIR","LANG","LC_ALL","LC_CTYPE","SSL_CERT_FILE","SSL_CERT_DIR"])
         var environment=ProcessInfo.processInfo.environment.filter { allowed.contains($0.key) }
         environment["PYTHONPATH"]=resources.appendingPathComponent("ai-lab").path
@@ -244,6 +331,17 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         while let end=buffered.firstIndex(of:"\n") {
             let line=String(buffered[..<end]);buffered=String(buffered[buffered.index(after:end)...])
             append(line)
+            if line.contains("领到批次"),let segment=line.components(separatedBy:"|").dropLast().last {
+                currentBatchCount=Int(segment.trimmingCharacters(in:.whitespaces).prefix(while:{$0.isNumber}))
+                currentBatchCulling=line.contains("筛选=True")
+                currentBatchConcurrency=nil
+                renderBatchStatus()
+            } else if line.contains("本批精修并发"),let segment=line.components(separatedBy:"本批精修并发").last {
+                currentBatchConcurrency=Int(segment.trimmingCharacters(in:.whitespaces).prefix(while:{$0.isNumber}))
+                renderBatchStatus()
+            } else if line.contains("批次完成") {
+                currentBatchCount=nil;currentBatchConcurrency=nil;currentBatchCulling=false;renderBatchStatus()
+            }
             if !checkMode && !stopping {
                 if line.contains("已成功连上云相册") || line.contains("批次完成") {status.stringValue="已连接 · 等待或处理任务"}
                 else if line.contains("连接云端失败") || line.contains("云端返回异常") {status.stringValue="连接异常 · 自动重连"}
@@ -275,7 +373,8 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let good=p.terminationStatus==0
         status.stringValue=checkMode ? (good ? "离线自检通过 · 未连接服务器" : "自检失败") : (good || stopping ? "已停止 · 不会领取任务" : "引擎已退出 · 请检查日志")
         append("进程已退出（\(p.terminationStatus)）。")
-        process=nil;pipe=nil;stopping=false;refreshButtons()
+        process=nil;pipe=nil;stopping=false;currentBatchCount=nil;currentBatchConcurrency=nil;currentBatchCulling=false
+        renderBatchStatus();sampleMetrics();refreshButtons()
         if quitting { NSApp.reply(toApplicationShouldTerminate:true) }
     }
     private func refreshButtons() {
