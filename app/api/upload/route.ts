@@ -10,7 +10,7 @@ import {enqueueBlink} from '@/lib/enqueueBlink'
 import {enqueuePhoto} from '@/lib/automaticRetouch'
 import {eligibleNewUpload} from '@/lib/aiRetouchConfig'
 import sharp from 'sharp'
-import { supabase } from '../../../src/lib/supabase/server'
+import { supabase, createScopedLegacyClaimClient } from '../../../src/lib/supabase/server'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { r2 } from '../../../src/lib/r2/client'
 import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
@@ -263,6 +263,7 @@ async function deleteStoredAsset(file: { storage_provider?: string | null; bucke
 }
 
 export async function POST(req: Request) {
+  let legacyClaimId: string | null = null
   let actor="ftp"
   if (!hasValidInternalUploadToken(req)) {
     const auth = await requireAdminApiAuth()
@@ -468,7 +469,30 @@ export async function POST(req: Request) {
       }
 
       targetProjectId = String(existingPhoto.project_id);
-    } else {
+    }
+
+    if (!targetProjectId) {
+      return new Response(JSON.stringify({ success: false, error: 'Missing resolved projectId' }), { status: 400 });
+    }
+    const originalBuffer = Buffer.from(await file.arrayBuffer());
+    const checksum = sha256(originalBuffer);
+    const hasSystemPhotoIdPrefix = Boolean(file.name.match(GLOBAL_PHOTO_ID_RE)?.[0]?.toUpperCase());
+    // Legacy FTP/import and direct browser uploads share the active-session claim.
+    const legacyAllowExisting = Boolean(overwriteOriginal || (hasSystemPhotoIdPrefix && targetPhotoId));
+    const claimClient = legacyAllowExisting ? createScopedLegacyClaimClient({projectId:targetProjectId,checksum,photoId:targetPhotoId}) : supabase;
+    const { data: claim, error: claimError } = await claimClient.from('upload_sessions').insert([{
+      project_id: targetProjectId, folder_id: effectiveFolderId, file_name: file.name,
+      file_size_bytes: file.size, checksum_sha256: checksum, mime_type: file.type || 'application/octet-stream',
+      display_preset: displayPreset, status: 'processing', upload_source: 'ftp',
+      matched_photo_id: targetPhotoId, target_photo_id: targetPhotoId,
+      upload_category: legacyAllowExisting ? 'legacy-explicit-existing' : 'legacy-original',
+      classification: targetPhotoId ? 'retouch_upload' : 'new_original',
+    }]).select('id').single();
+    if (claimError || !claim) {
+      return Response.json({success:false,code:'UPLOAD_CONFLICT',error:'Conflicting or duplicate upload; review the existing photo.'},{status:claimError?.code==='23505'?409:503});
+    }
+    legacyClaimId = String(claim.id);
+    if (!targetPhotoId) {
       targetPhotoId = buildGlobalPhotoId();
       const printCode = await generateUniquePrintCode();
       const { error: photoError } = await supabase
@@ -500,9 +524,6 @@ export async function POST(req: Request) {
     }
 
     const uploadKind = detectUploadKind(file);
-    const originalBuffer = Buffer.from(await file.arrayBuffer());
-    const checksum = sha256(originalBuffer);
-    const hasSystemPhotoIdPrefix = Boolean(file.name.match(GLOBAL_PHOTO_ID_RE)?.[0]?.toUpperCase());
     const originalBranchType = uploadKind === 'raw' ? BRANCH_TYPE_RAW : BRANCH_TYPE_ORIGINAL;
 
     const scopedPhotoIds = await getProjectPhotoIds(targetProjectId)
@@ -840,6 +861,11 @@ export async function POST(req: Request) {
         warnings.push('Could not queue automatic processing')
       })
     }
+    const {data: finalizedClaim, error: finalizationError} = await supabase.from('upload_sessions')
+      .update({status:'completed',processing_error:null,completed_at:new Date().toISOString()})
+      .eq('id',legacyClaimId).eq('status','processing').select('id').maybeSingle();
+    if(finalizationError || !finalizedClaim) throw new Error('Legacy upload saved but claim finalization failed; manual review required');
+    legacyClaimId = null;
     return new Response(JSON.stringify({
       success: true,
       url: displayUrl || null,
@@ -858,5 +884,10 @@ export async function POST(req: Request) {
       success: false,
       error: err instanceof Error ? err.message : 'Server error',
     }), { status: 500 });
+  } finally {
+    if (legacyClaimId) {
+      const {error} = await supabase.from('upload_sessions').update({status:'failed', processing_error:'Legacy upload failed or was interrupted'}).eq('id',legacyClaimId).eq('status','processing');
+      if(error) console.error('[legacy upload] claim finalization failed:', error);
+    }
   }
 }
