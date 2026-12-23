@@ -1,4 +1,10 @@
 {
+  "Album render progress": "Fortschritt der Albumverarbeitung",
+  "{count} photos remaining": "Noch {count} Fotos",
+  "{count} processing": "{count} in Bearbeitung",
+  "Estimating remaining time": "Verbleibende Zeit wird geschätzt",
+  "About {count} min remaining": "Noch etwa {count} Min.",
+  "Processing status updates paused": "Statusaktualisierung pausiert",
   "Review AI edit": "Retusche prüfen",
   "Only unedited photos, excluding rejects": "Nur unbearbeitete Fotos, ohne aussortierte Bilder",
   "Only unscreened photos": "Nur ungeprüfte Fotos",

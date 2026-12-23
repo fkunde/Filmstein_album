@@ -49,6 +49,7 @@ import BlinkPanel from "./BlinkPanel";
 import AiRetouchPanel from "./AiRetouchPanel";
 import UploadPanel from "@/components/UploadPanel";
 import WatermarkProgress from "@/components/WatermarkProgress";
+import PhotoProcessingProgress from "@/components/PhotoProcessingProgress";
 import ProjectEditDialog from "@/components/ProjectEditDialog";
 import ShareModal from "@/components/ShareModal";
 import PrintQueuePanel from "@/components/PrintQueuePanel";
@@ -1692,6 +1693,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 </Button>
               </div>
             ) : null}
+
+            {showMeta && <PhotoProcessingProgress key={projectId} projectId={projectId} photos={photos} paused={polling.paused} />}
 
             {/* Library heading + primary Upload CTA */}
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-4">

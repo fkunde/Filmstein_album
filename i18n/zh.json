@@ -1,4 +1,10 @@
 {
+  "Album render progress": "相册图片处理进度",
+  "{count} photos remaining": "剩余 {count} 张",
+  "{count} processing": "{count} 张处理中",
+  "Estimating remaining time": "计算剩余时间中",
+  "About {count} min remaining": "预计还需 {count} 分钟",
+  "Processing status updates paused": "处理状态更新已暂停",
   "Review AI edit": "AI 待复核",
   "Only unedited photos, excluding rejects": "仅修未处理的照片，跳过未入选照片",
   "Only unscreened photos": "仅处理尚未筛选的照片",
