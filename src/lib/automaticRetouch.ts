@@ -226,6 +226,8 @@ export type ClaimedWorkerBatch = {
     requiresWorkerAuth: boolean
     edge: string
     sourceSha256?: string
+    sourceWidth?: number
+    sourceHeight?: number
     timestamp: number|null
     fileName: string
   }>
@@ -390,7 +392,9 @@ async function claimWorkerBatchLocked(
       const downloadUrl=await signSource(spec,src.branch_type!,600)
       earliestSourceExpiry = Math.min(earliestSourceExpiry, signingStartedAt + 599_000)
       candidates.push({job,spec,item:{photoId:job.photoId,action,downloadUrl,requiresWorkerAuth:false,
-        edge:spec.edge,sourceSha256:(src as InputFile).checksum_sha256??undefined,timestamp:ts,fileName:job.photoId+'.jpg'}})
+        edge:spec.edge,sourceSha256:(src as InputFile).checksum_sha256??undefined,
+        sourceWidth:spec.width>0?spec.width:undefined,sourceHeight:spec.height>0?spec.height:undefined,
+        timestamp:ts,fileName:job.photoId+'.jpg'}})
     } catch { failures.push(job) }
   }
   if(failures.length)await queue.acknowledgeBatch(failures,{done:new Set()})

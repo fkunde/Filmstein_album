@@ -45,6 +45,7 @@ from typing import Any
 from retouch_v3.version import ENGINE_VERSION
 from .pipeline import RetouchEngineAdapter, RetouchRequestOptions, decode_bytes_to_srgb
 from .r2_url_policy import require_signed_r2_url
+from .resource_budget import StagePlan, StageLimiter, plan_lease, MAX_SOURCE_PIXELS
 
 DEFAULT_ENV_FILE = Path.home() / ".snapflare-worker.env"
 
@@ -106,13 +107,13 @@ def read_throughput_settings(path: Path | None, defaults: tuple[int, int]) -> tu
 
 
 def mac_free_bytes() -> int | None:
-    """Use free + speculative pages only; inactive may be expensive to reclaim."""
+    """Legacy fallback; avoid double counting speculative/free pages."""
     if sys.platform != "darwin":
         return None
     try:
         output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=1.0, check=True).stdout
         size = int(re.search(r"page size of (\d+) bytes", output).group(1))
-        pages = sum(int(re.search(rf"^Pages {name}:\s*(\d+)\.", output, re.M).group(1)) for name in ("free", "speculative"))
+        pages = int(re.search(r"^Pages free:\s*(\d+)\.", output,re.M).group(1))
         return size * pages
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return None
@@ -534,7 +535,7 @@ class CombinedSourceSpool:
 
 def process_combined_lease(items, cull_items, direct_retouch_items, job, download,
                            retouch_one, adapter, get_landmarker, parallelism, deadline,
-                           landmarker_factory=None):
+                           landmarker_factory=None, resource_plan: StagePlan|None=None):
     """Bounded independent frame analysis, deterministic capture-order grouping.
 
     Only a finalized burst's selected winner enters the retouch pool. The
@@ -551,9 +552,15 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
     # Independent IMAGE-mode landmarker instances, never shared across
     # inference threads. Reserve one retouch slot when adding a second cull
     # lane so combined tasks do not grow the expensive full-resolution pool.
-    cull_slots = 2 if landmarker_factory is not None and parallelism >= 3 else 1
-    edit_slots = max(1, parallelism - cull_slots)
+    cull_slots = (resource_plan.cull_slots if resource_plan else
+        (2 if landmarker_factory is not None and parallelism >= 3 else 1))
+    edit_slots = resource_plan.edit_slots if resource_plan else max(1, parallelism - cull_slots)
     stage_budget = BoundedSemaphore(parallelism)
+    limiter = StageLimiter(resource_plan,on_throttle=lambda n,reason:print(
+        f"  资源压力降级: 本租约并发 {n} · {reason}",flush=True)) if resource_plan else None
+
+    def admit(kind,index=None):
+        return limiter.enter(kind,index) if limiter is not None else stage_budget
     gate = OrderedSync() if edit_slots > 1 else None
     deferred_ids, failed_ids, decisions, retouched = [], [], [], []
     futures, results = {}, {}
@@ -604,7 +611,7 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
                 # inference cannot overlap. Above it, the two bounded pools
                 # consume disjoint shares of the same effective slot budget.
                 t = time.monotonic()
-                with stage_budget:
+                with admit("cull"):
                     record("cull_wait_s", time.monotonic() - t)
                     t = time.monotonic()
                     raw = download(it)
@@ -655,7 +662,7 @@ def process_combined_lease(items, cull_items, direct_retouch_items, job, downloa
 
                 def run_edit():
                     t = time.monotonic()
-                    with stage_budget:
+                    with admit("edit",index):
                         record("edit_wait_s", time.monotonic() - t)
                         return retouch_one((index, it), gate, source, len(items), record)
                 futures[edits.submit(run_edit)] = index
@@ -764,6 +771,7 @@ def process_claimed_job(
     reporter: PartialResultReporter | None = None,
     prefetch=None,
     landmarker_factory=None,
+    resource_plan: StagePlan|None=None,
 ) -> dict[str, Any]:
     """Download originals, execute local culling/V5.1.2 retouch, return payload for /complete."""
     lease_id = str(job["leaseId"])
@@ -801,6 +809,12 @@ def process_claimed_job(
 
         if item.get("sourceSha256") and hashlib.sha256(received).hexdigest() != item["sourceSha256"]:
             raise ValueError("Source checksum mismatch")
+        if resource_plan is not None:
+            from PIL import Image
+            with Image.open(io.BytesIO(received)) as header:
+                pixels=header.width*header.height
+                if pixels<=0 or pixels>MAX_SOURCE_PIXELS or (job.get("retouch") and pixels>resource_plan.max_pixels):
+                    raise ValueError("Source dimensions exceed safe lease budget")
         return received
 
     def retouch_one(entry: tuple[int, dict[str, Any]], gate=None, source=None, total=None, record=None) -> tuple[str, dict[str, Any] | None]:
@@ -866,9 +880,10 @@ def process_claimed_job(
     if cull_items and do_retouch:
         # No partial commit for mixed/cull leases: pipeline only confirmed
         # winners locally and keep the existing atomic server contract.
-        slots = min(COMBINED_MAX_RETOUCH_SLOTS, effective_retouch_concurrency(retouch_concurrency))
+        slots = (resource_plan.total_slots if resource_plan else
+                 min(COMBINED_MAX_RETOUCH_SLOTS, effective_retouch_concurrency(retouch_concurrency)))
         return process_combined_lease(items, cull_items, direct_retouch_items, job, download,
-                                      retouch_one, adapter, get_landmarker, slots, deadline, landmarker_factory)
+                                      retouch_one, adapter, get_landmarker, slots, deadline,landmarker_factory,resource_plan)
 
     if cull_items:
         from realtime_pipeline.quality_cull import BurstCullerSession, analyze_frame_quality
@@ -938,8 +953,15 @@ def process_claimed_job(
     if do_retouch and retouch_targets:
         # Never change ordering or memory bounds for cull/burst and mixed jobs.
         parallelism = 1 if do_cull or cull_items else min(
-            effective_retouch_concurrency(retouch_concurrency), len(retouch_targets))
+            resource_plan.edit_slots if resource_plan else effective_retouch_concurrency(retouch_concurrency),
+            len(retouch_targets))
         gate = OrderedSync() if parallelism > 1 else None
+        limiter=StageLimiter(resource_plan,on_throttle=lambda n,reason:print(
+            f"  资源压力降级: 本租约并发 {n} · {reason}",flush=True)) if resource_plan else None
+
+        def run_retouch(entry):
+            if limiter is None:return retouch_one(entry,gate)
+            with limiter.enter("edit",entry[0]):return retouch_one(entry,gate)
         print(f"  本批精修并发 {parallelism} · {len(retouch_targets)} 张", flush=True)
 
         def collect(results: Any) -> None:
@@ -966,7 +988,7 @@ def process_claimed_job(
                             break
                     else:
                         while len(in_flight) < parallelism and next_index < len(retouch_targets):
-                            future = pool.submit(retouch_one, (next_index, retouch_targets[next_index]), gate)
+                            future = pool.submit(run_retouch,(next_index,retouch_targets[next_index]))
                             in_flight[future] = next_index
                             next_index += 1
                     if not in_flight:
@@ -983,11 +1005,11 @@ def process_claimed_job(
             reporter.flush_if_due(force=True)
             collect(outcomes[index] for index in sorted(outcomes))
         elif parallelism == 1:
-            collect(map(retouch_one, enumerate(retouch_targets)))
+            collect(map(run_retouch, enumerate(retouch_targets)))
         else:
             # Legacy backend requires complete outcomes for every lease item.
             with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="snapflare-retouch") as pool:
-                collect(pool.map(lambda entry: retouch_one(entry, gate), enumerate(retouch_targets)))
+                collect(pool.map(run_retouch, enumerate(retouch_targets)))
 
     return {
         "leaseId": lease_id,
@@ -1075,8 +1097,7 @@ def main() -> None:
     print(f" 本机标识:   {args.name}", flush=True)
     throughput_defaults = (args.retouch_batch_size, args.retouch_concurrency)
     requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
-    concurrency = effective_retouch_concurrency(requested_parallel)
-    print(f" 每批请求: {requested_batch} 张 · 本机精修并发上限: {concurrency} · 连拍有序分组、独立帧筛选", flush=True)
+    print(f" 每批请求: {requested_batch} 张 · 用户并发上限: {requested_parallel} · 按拍摄尺寸和内存压力分配筛选/精修",flush=True)
     print(" 模式:       仅出站 HTTPS（无需公网 IP / 无需内网穿透）", flush=True)
     print("============================================================", flush=True)
 
@@ -1130,15 +1151,6 @@ def main() -> None:
         while not stop_requested or prefetched_future is not None:
             requested_batch, requested_parallel = read_throughput_settings(args.throughput_settings, throughput_defaults)
             claim_size = LEGACY_RETOUCH_BATCH if capability_rejected else negotiated_retouch_batch(capability_response, requested_batch)
-            concurrency = effective_retouch_concurrency(requested_parallel)
-            if concurrency != last_concurrency:
-                # This is a safe batch boundary: no previous thread pool lives.
-                import cv2
-                if original_cv_threads is None:
-                    original_cv_threads = cv2.getNumThreads()
-                cv2.setNumThreads(max(1, (os.cpu_count() or 1) // concurrency) if concurrency > 1 else original_cv_threads)
-                last_concurrency = concurrency
-                print(f"  下一批本机精修并发上限 {concurrency}", flush=True)
             if claim_size != last_claim_size:
                 last_claim_size = claim_size
                 print(f"  服务端精修每批请求调整为 {claim_size} 张", flush=True)
@@ -1199,6 +1211,23 @@ def main() -> None:
                 time.sleep(max(1.0, min(15.0, poll_ms / 1000.0)))
                 continue
 
+            actual_items=list(job.get("items") or [])
+            resource_plan=plan_lease(requested_parallel,actual_items,bool(job.get("cull")),
+                                     bool(job.get("retouch")),True)
+            concurrency=resource_plan.total_slots
+            if concurrency != last_concurrency:
+                # Safe boundary: neither the prior cull nor edit executor lives.
+                import cv2
+                if original_cv_threads is None:
+                    original_cv_threads=cv2.getNumThreads()
+                cv2.setNumThreads(max(1,(os.cpu_count() or 1)//concurrency) if concurrency>1 else original_cv_threads)
+                last_concurrency=concurrency
+            mem=resource_plan.snapshot
+            print(f"  本租约资源预算: 用户上限 {resource_plan.user_limit} · "
+                  f"筛选 {resource_plan.cull_slots} · 精修 {resource_plan.edit_slots} · "
+                  f"同时最多 {concurrency} · 源像素上限 {resource_plan.max_pixels/1e6:.1f} MP · "
+                  f"估计工作预算 {resource_plan.stage_budget/1024**3:.1f} GiB · "
+                  f"压力 {mem.pressure if mem.pressure is not None else 'unknown'} · {resource_plan.reason}",flush=True)
             t_batch = time.perf_counter()
             reporter = (PartialResultReporter(job, server_url, worker_key, args.name.strip())
                         if supports_partial_retouch(res) and pure_retouch_job(job) else None)
@@ -1223,8 +1252,8 @@ def main() -> None:
                 worker_key=worker_key,
                 adapter=adapter,
                 get_landmarker=get_landmarker, worker_name=args.name.strip(),
-                retouch_concurrency=concurrency, reporter=reporter, prefetch=prefetch_next,
-                landmarker_factory=new_landmarker,
+                retouch_concurrency=requested_parallel, reporter=reporter,prefetch=prefetch_next,
+                landmarker_factory=new_landmarker,resource_plan=resource_plan,
             )
             if reporter is not None:
                 if reporter.failed:
