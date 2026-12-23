@@ -32,3 +32,12 @@ test('mixed ETA waits for measured progress from both outstanding queues',()=>{
  assert.equal(combineProcessingProgress(b,undefined,10_000,false,false).minutes,undefined);
  assert.equal(combineProcessingProgress(b,undefined,10_000,false,true).minutes,1);
 });
+
+test('explicit album projection preserves legacy compatibility and rejects mismatched scope', async()=>{
+ const {albumWatermarkCounts}=await import('../src/lib/unifiedProcessingEta.ts');
+ const full=counts({queued:1,total:1});const album=counts({queued:0,total:0});
+ assert.deepEqual(albumWatermarkCounts(full),full);
+ assert.deepEqual(albumWatermarkCounts({...full,album}),album);
+ assert.equal(albumWatermarkCounts({...full,album:{...album,generation:'g2'}}),undefined);
+ assert.equal(albumWatermarkCounts({...full,album:{...album,queued:-1}}),undefined);
+});

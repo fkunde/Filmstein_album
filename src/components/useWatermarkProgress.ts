@@ -1,7 +1,7 @@
 'use client';
 
 import {useEffect, useState} from 'react';
-import {isWatermarkCounts, observeWatermarkProgress, WATERMARK_ACTIVE_POLL_MS, WATERMARK_IDLE_POLL_MS, type WatermarkObservation} from '@/lib/unifiedProcessingEta';
+import {albumWatermarkCounts, observeWatermarkProgress, WATERMARK_ACTIVE_POLL_MS, WATERMARK_IDLE_POLL_MS, type WatermarkObservation} from '@/lib/unifiedProcessingEta';
 
 type ProgressState = {kind: 'hidden' | 'loading' | 'unavailable'} | {kind: 'ready'; observation: WatermarkObservation};
 
@@ -34,10 +34,11 @@ export function useWatermarkProgress(projectId: string, enabled: boolean, signat
         const data = await response.json();
         if (stopped || request.signal.aborted) return;
         if (data.enabled === false || data.progress?.enabled === false) {terminal=true;show({kind:'hidden'});return;}
-        if (!data.enabled || !isWatermarkCounts(data.progress)) throw Error('unavailable');
-        previous = observeWatermarkProgress(previous,data.progress,Date.now());
+        const album = albumWatermarkCounts(data.progress);
+        if (!data.enabled || !album) throw Error('unavailable');
+        previous = observeWatermarkProgress(previous,album,Date.now());
         show({kind:'ready',observation:previous});
-        if (data.progress.queued + data.progress.processing > 0) delay = WATERMARK_ACTIVE_POLL_MS;
+        if (album.queued + album.processing > 0) delay = WATERMARK_ACTIVE_POLL_MS;
       } catch {
         if (!request.signal.aborted) {previous=undefined;show({kind:'unavailable'});}
       } finally {

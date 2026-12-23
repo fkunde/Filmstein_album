@@ -18,6 +18,17 @@ export function isWatermarkCounts(value: unknown): value is WatermarkCounts {
     [p.total, p.completed, p.failed, p.waiting, p.queued, p.processing].every(n => Number.isSafeInteger(n) && n >= 0);
 }
 
+/** The existing top-level aggregate remains for older consumers. Once the
+ * explicit projection is present, reject malformed or mismatched scope rather
+ * than silently reintroducing incidental AI tasks. */
+export function albumWatermarkCounts(value: unknown): WatermarkCounts | undefined {
+  if (!isWatermarkCounts(value)) return undefined;
+  if (!Object.hasOwn(value, 'album')) return value; // legacy server before migration
+  const album = (value as WatermarkCounts & {album?: unknown}).album;
+  if (!isWatermarkCounts(album) || album.generation !== value.generation || album.enabled !== value.enabled) return undefined;
+  return album;
+}
+
 /** Only positive, observed completion deltas within the same generation are samples.
  * Arrivals change total/remaining, not completed. A regression resets the baseline. */
 export function observeWatermarkProgress(previous: WatermarkObservation | undefined, counts: WatermarkCounts, at: number): WatermarkObservation {

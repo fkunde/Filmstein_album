@@ -91,3 +91,25 @@ it('renders one compact combined count for both queues and removes waiting-sourc
  expect(screen.queryByText(/Watermark processing/)).toBeNull();
  cleanup();vi.unstubAllGlobals();
 });
+
+it('forwards explicit album projection and hides AI-only per-photo work from inline progress', async()=>{
+ const all={...progress,failed:0,total:1,completed:0,waiting:0,queued:1,processing:0};
+ const album={...all,total:0,queued:0};let current={...all,album};
+ mocks.auth.mockResolvedValue({username:'admin'});mocks.permission.mockResolvedValue({canManageProject:true});
+ mocks.read.mockResolvedValue(current);process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED='true';
+ const response=await GET(new Request('http://localhost'),context);
+ expect((await response.json()).progress.album).toEqual(album);
+ vi.useFakeTimers();const fetchSpy=vi.fn(async()=>new Response(JSON.stringify({enabled:true,progress:current}),{status:200}));vi.stubGlobal('fetch',fetchSpy);
+ try {
+  const {rerender}=render(<PhotoProcessingProgress projectId={id} photos={[]} paused={false} watermarkEnabled watermarkSignature="v1"/>);
+  await act(async()=>{});expect(fetchSpy).toHaveBeenCalledTimes(1);expect(screen.queryByRole('status')).toBeNull();
+  await act(async()=>{await vi.advanceTimersByTimeAsync(5000)});expect(fetchSpy).toHaveBeenCalledTimes(1);
+  // New album generation from explicit settings change must be visible even on an AI-derived source.
+  current={...all,generation:'new',album:{...all,generation:'new'}};
+  rerender(<PhotoProcessingProgress projectId={id} photos={[]} paused={false} watermarkEnabled watermarkSignature="v2"/>);await act(async()=>{});
+  expect(screen.getByText('Processing 1 photos')).toBeTruthy();expect(screen.getByText(/Estimating remaining time/)).toBeTruthy();
+  // Actual normal upload remains represented while an incidental AI watermark runs.
+  current={...all,album};rerender(<PhotoProcessingProgress projectId={id} paused={false} watermarkEnabled watermarkSignature="v3" photos={[{id:'p',projectId:id,processingState:'uploaded'}]}/>);await act(async()=>{});
+  expect(screen.getByText('Processing 1 photos')).toBeTruthy();expect(screen.queryByText('Processing 2 photos')).toBeNull();
+ } finally {cleanup();vi.useRealTimers();vi.unstubAllGlobals();delete process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED;}
+});
