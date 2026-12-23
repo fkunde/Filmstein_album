@@ -1,0 +1,110 @@
+#!/bin/bash
+# Synthetic-only PG17, no TCP or existing data.
+set -euo pipefail
+: "${PG_BIN:?Set PostgreSQL 17 binary directory}"
+D=$(mktemp -d /tmp/sfwm.XXXXXX); D=$(cd "$D" && pwd -P); chmod 700 "$D"
+"$PG_BIN/initdb" -D "$D/db" -A trust --no-locale >"$D/init.log"
+mkdir "$D/sock";chmod 700 "$D/sock"
+"$PG_BIN/pg_ctl" -D "$D/db" -l "$D/log" -o "-c listen_addresses='' -c unix_socket_directories=$D/sock -p 45996" start >/dev/null
+child='';cleanup(){ if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; "$PG_BIN/pg_ctl" -D "$D/db" -m fast stop >/dev/null; };trap cleanup EXIT
+export PGHOST="$D/sock" PGPORT=45996 PGDATABASE=postgres
+P=("$PG_BIN/psql" -XAt -v ON_ERROR_STOP=1)
+"${P[@]}" -c "CREATE ROLE snapflare_restore_owner NOLOGIN NOSUPERUSER NOBYPASSRLS; CREATE TABLE public.projects(id uuid PRIMARY KEY,visual_settings jsonb,project_assets jsonb); CREATE TABLE public.photos(global_photo_id text PRIMARY KEY,project_id uuid REFERENCES public.projects(id),metadata jsonb DEFAULT '{}',is_published boolean DEFAULT true); CREATE TABLE public.photo_files(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),photo_id text REFERENCES public.photos(global_photo_id),branch_type text,version_no int,variant_type smallint DEFAULT 1,file_name text,original_file_name text,storage_provider text,bucket_name text,object_key text,mime_type text,file_size_bytes bigint,width int,height int,checksum_sha256 text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now(),processing_meta jsonb DEFAULT '{}',UNIQUE(photo_id,branch_type,version_no,variant_type)); CREATE TABLE public.photo_file_copies(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),photo_file_id uuid REFERENCES public.photo_files(id)); ALTER TABLE public.photo_file_copies OWNER TO snapflare_restore_owner; ALTER TABLE public.projects OWNER TO snapflare_restore_owner; ALTER TABLE public.photos OWNER TO snapflare_restore_owner; ALTER TABLE public.photo_files OWNER TO snapflare_restore_owner;" >/dev/null
+"${P[@]}" -f supabase/migrations/20261223050000_media_scratch_budget.sql >/dev/null
+"${P[@]}" -f supabase/migrations/20261223060000_watermark_queue.sql >/dev/null
+"${P[@]}" -f supabase/migrations/20261223070000_watermark_publish.sql >/dev/null
+"${P[@]}" -c "INSERT INTO snapflare_watermark.settings(bucket) VALUES ('fixture-bucket');" >/dev/null
+"${P[@]}" -c "INSERT INTO projects VALUES('00000000-0000-4000-8000-000000000001','{}','{}'); INSERT INTO photos(global_photo_id,project_id) SELECT 'p'||lpad(n::text,4,'0'),'00000000-0000-4000-8000-000000000001' FROM generate_series(1,500) n; INSERT INTO photo_files(photo_id,branch_type,version_no) SELECT 'p'||lpad(n::text,4,'0'),'display',1 FROM generate_series(1,495) n; UPDATE projects SET visual_settings=jsonb_build_object('watermark',jsonb_build_object('enabled',true)),project_assets=jsonb_build_object('watermark_logo',jsonb_build_object('url','https://fixture.invalid/logo'));" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'total')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'queued')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'waiting');" | tail -1)
+[ "$check" = '500:495:5' ] || { echo "FAIL counts $check"; exit 1; }
+"${P[@]}" -c "UPDATE photos SET metadata=jsonb_build_object('pending_upload',jsonb_build_object('status','failed')) WHERE global_photo_id='p0500';" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'waiting')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'failed');" | tail -1)
+[ "$check" = '4:1' ] || { echo 'FAIL source failure status'; exit 1; }
+"${P[@]}" -c "UPDATE photos SET metadata=jsonb_build_object('pending_upload',jsonb_build_object('status','uploaded')) WHERE global_photo_id='p0500';" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'waiting')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'failed');" | tail -1)
+[ "$check" = '5:0' ] || { echo 'FAIL source recovery status'; exit 1; }
+
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('00000000-0000-4000-8000-000000000001','p0495');" >/dev/null
+if "${P[@]}" -c 'SET ROLE snapflare_media_worker; SELECT * FROM snapflare_watermark.claim();' >"$D/unlocked.log" 2>&1; then echo 'FAIL unlocked claim'; exit 1; fi
+grep -q 'worker singleton lock required' "$D/unlocked.log"
+"${P[@]}" -c 'SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT pg_sleep(1);' >"$D/lock-holder.log" 2>&1 & child=$!
+sleep 0.2
+[ "$("${P[@]}" -c 'SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint);' | tail -1)" = f ] || { echo 'FAIL second worker lock'; exit 1; }
+wait "$child"; child=''
+selected=$("${P[@]}" -c 'SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT photo_id FROM snapflare_watermark.claim();' | tail -1)
+[ "$selected" = p0495 ] || { echo 'FAIL priority'; exit 1; }
+"${P[@]}" -c "INSERT INTO photo_files(photo_id,branch_type,version_no) VALUES('p0500','display',1);" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'waiting');" | tail -1)
+[ "$check" = 4 ] || { echo 'FAIL waiting source'; exit 1; }
+"${P[@]}" -c "DELETE FROM photo_files WHERE photo_id='p0500' AND branch_type='display';" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'waiting');" | tail -1)
+[ "$check" = 5 ] || { echo 'FAIL deleted source remains queued'; exit 1; }
+# First claim is p0495; invalid lease must not alter it, valid failure requeues.
+job=$("${P[@]}" -c "SELECT id FROM snapflare_watermark.jobs WHERE photo_id='p0495' AND status='processing';")
+lease=$("${P[@]}" -c "SELECT lease_token FROM snapflare_watermark.jobs WHERE id='$job';")
+wrong=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.fail('$job','00000000-0000-4000-8000-000000000099','render_failed');" | tail -1)
+[ "$wrong" = f ] || { echo 'FAIL wrong lease accepted'; exit 1; }
+correct=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.fail('$job','$lease','render_failed');" | tail -1)
+[ "$correct" = t ] || { echo 'FAIL valid failure'; exit 1; }
+for attempt in 2 3; do
+ "${P[@]}" -c "UPDATE snapflare_watermark.jobs SET available_at=now() WHERE id='$job';" >/dev/null
+ outcome=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); WITH c AS (SELECT * FROM snapflare_watermark.claim()) SELECT snapflare_watermark.fail(c.job_id,c.lease_token,'render_failed') FROM c;" | tail -1)
+ [ "$outcome" = t ] || { echo 'FAIL bounded retry'; exit 1; }
+done
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'failed');" | tail -1)
+[ "$check" = 1 ] || { echo 'FAIL terminal failure'; exit 1; }
+[ "$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.retry_failed('00000000-0000-4000-8000-000000000001','p0495');" | tail -1)" = t ] || { echo 'FAIL explicit retry'; exit 1; }
+# Complete a synthetic already-uploaded object under the held singleton lock.
+published=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); WITH c AS (SELECT * FROM snapflare_watermark.claim()) SELECT snapflare_watermark.complete(c.job_id,c.lease_token,'fixture-bucket',c.project_id::text||'/'||c.photo_id||'/client-preview/'||c.generation::text||'/'||c.job_id::text||'.jpg',100,20,20,repeat('a',64),'fixture-signature-v1') FROM c;" | tail -1)
+[ "$published" = t ] || { echo 'FAIL publication'; exit 1; }
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'completed');" | tail -1)
+[ "$check" = 1 ] || { echo 'FAIL completed progress'; exit 1; }
+[ "$("${P[@]}" -c "SELECT count(*) FROM snapflare_watermark.garbage g JOIN snapflare_watermark.jobs j ON j.output_key=g.object_key WHERE j.status='completed';")" = 0 ] || { echo 'FAIL current output scheduled for deletion'; exit 1; }
+if "${P[@]}" -f supabase/rollback/20261223070000_watermark_publish.sql >"$D/rollback-publish.log" 2>&1; then echo 'FAIL rollback discarded output tracking'; exit 1; fi
+if "${P[@]}" -f supabase/rollback/20261223060000_watermark_queue.sql >"$D/rollback-queue.log" 2>&1; then echo 'FAIL rollback discarded jobs'; exit 1; fi
+
+# A later configuration change must invalidate an already claimed older job.
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('00000000-0000-4000-8000-000000000001','p0494');" >/dev/null
+old_claim=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT job_id::text||'|'||lease_token::text||'|'||project_id::text||'/'||photo_id||'/client-preview/'||generation::text||'/'||job_id::text||'.jpg' FROM snapflare_watermark.claim();" | tail -1)
+IFS='|' read -r old_job old_lease old_key <<<"$old_claim"
+[ -n "$old_job" ] && [ -n "$old_lease" ] && [ -n "$old_key" ] || { echo 'FAIL stale fixture'; exit 1; }
+
+
+
+"${P[@]}" -c "UPDATE projects SET project_assets=jsonb_build_object('watermark_logo',jsonb_build_object('url','https://fixture.invalid/logo2'));" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'total')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'processing');" | tail -1)
+[ "$check" = '500:0' ] || { echo 'FAIL generation replacement'; exit 1; }
+# A new generation cannot start while the obsolete worker still owns the slot.
+[ "$("${P[@]}" -c 'SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT count(*) FROM snapflare_watermark.claim();' | tail -1)" = 0 ] || { echo 'FAIL obsolete worker slot bypass'; exit 1; }
+
+stale=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.complete('$old_job','$old_lease','fixture-bucket','$old_key',100,20,20,repeat('c',64),'stale-signature');" | tail -1)
+[ "$stale" = f ] || { echo 'FAIL stale publication accepted'; exit 1; }
+[ "$("${P[@]}" -c "SELECT count(*) FROM photo_files WHERE photo_id='p0494' AND branch_type='client_preview';")" = 0 ] || { echo 'FAIL stale row created'; exit 1; }
+
+# Publish same photo for new generation; prior generated key becomes GC candidate.
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('00000000-0000-4000-8000-000000000001','p0495');" >/dev/null
+published=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); WITH c AS (SELECT * FROM snapflare_watermark.claim()) SELECT snapflare_watermark.complete(c.job_id,c.lease_token,'fixture-bucket',c.project_id::text||'/'||c.photo_id||'/client-preview/'||c.generation::text||'/'||c.job_id::text||'.jpg',100,20,20,repeat('b',64),'fixture-signature-v2') FROM c;" | tail -1)
+[ "$published" = t ] || { echo 'FAIL newer publication'; exit 1; }
+[ "$("${P[@]}" -c "SELECT count(*) FROM snapflare_watermark.garbage WHERE reason='superseded_generated';")" = 1 ] || { echo 'FAIL old output tracking'; exit 1; }
+# Existing derived copies must not be deleted or silently overwritten.
+"${P[@]}" -c "INSERT INTO photo_file_copies(photo_file_id) SELECT id FROM photo_files WHERE photo_id='p0495' AND branch_type='client_preview'; UPDATE projects SET project_assets=jsonb_build_object('watermark_logo',jsonb_build_object('url','https://fixture.invalid/logo3'));" >/dev/null
+"${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT snapflare_watermark.prioritize('00000000-0000-4000-8000-000000000001','p0495');" >/dev/null
+if "${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); WITH c AS (SELECT * FROM snapflare_watermark.claim()) SELECT snapflare_watermark.complete(c.job_id,c.lease_token,'fixture-bucket',c.project_id::text||'/'||c.photo_id||'/client-preview/'||c.generation::text||'/'||c.job_id::text||'.jpg',100,20,20,repeat('d',64),'fixture-signature-v3') FROM c;" >"$D/copies.log" 2>&1; then echo 'FAIL existing copies overwritten'; exit 1; fi
+grep -q 'existing preview copies require manual review' "$D/copies.log"
+[ "$("${P[@]}" -c "SELECT count(*) FROM photo_file_copies;")" = 1 ] || { echo 'FAIL derived copy removed'; exit 1; }
+# An expired lease cannot publish and must leave an explicit failure, not a stuck job.
+expired_claim=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT job_id::text||'|'||lease_token::text||'|'||project_id::text||'/'||photo_id||'/client-preview/'||generation::text||'/'||job_id::text||'.jpg' FROM snapflare_watermark.claim();" | tail -1)
+IFS='|' read -r expired_job expired_lease expired_key <<<"$expired_claim"
+[ -n "$expired_job" ] && [ -n "$expired_lease" ] || { echo 'FAIL expired fixture'; exit 1; }
+"${P[@]}" -c "UPDATE snapflare_watermark.jobs SET lease_until=now()-interval '1 second' WHERE id='$expired_job';" >/dev/null
+expired=$("${P[@]}" -c "SET ROLE snapflare_media_worker; SELECT pg_try_advisory_lock(734992145::bigint); SELECT snapflare_watermark.complete('$expired_job','$expired_lease','fixture-bucket','$expired_key',100,20,20,repeat('e',64),'expired-signature');" | tail -1)
+[ "$expired" = f ] || { echo 'FAIL expired publication accepted'; exit 1; }
+[ "$("${P[@]}" -c "SELECT status||':'||error_code FROM snapflare_watermark.jobs WHERE id='$expired_job';")" = 'failed:stale_lease' ] || { echo 'FAIL expired job not resolved'; exit 1; }
+
+
+
+"${P[@]}" -c "UPDATE projects SET visual_settings=jsonb_build_object('watermark',jsonb_build_object('enabled',false));" >/dev/null
+check=$("${P[@]}" -c "SET ROLE snapflare_watermark_api; SELECT (snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'enabled')||':'||(snapflare_watermark.progress('00000000-0000-4000-8000-000000000001')->>'total');" | tail -1)
+[ "$check" = 'false:0' ] || { echo 'FAIL disable'; exit 1; }
+if "${P[@]}" -c 'SET ROLE snapflare_watermark_api; SELECT * FROM snapflare_watermark.jobs;' >"$D/denied.log" 2>&1; then echo 'FAIL api table access'; exit 1; fi
+echo 'PASS PG17 synthetic: 500-photo progress, source arrival, priority, singleton gate, generation change, disable and role isolation'
