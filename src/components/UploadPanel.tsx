@@ -136,7 +136,14 @@ const UploadPanelContent = ({delivery, initialFiles,
   onFolderCreated,
 }: Omit<UploadPanelProps, "open">) => {
   const tr = useTranslator();
-  const [files, setFiles] = useState<UploadFile[]>([]);
+  const [files, setFilesState] = useState<UploadFile[]>([]);
+  // Keep the live queue visible to async workers without reading a stale render.
+  const filesRef = useRef<UploadFile[]>([]);
+  const setFiles = useCallback((value: React.SetStateAction<UploadFile[]>) => {
+    const next = typeof value === "function" ? value(filesRef.current) : value;
+    filesRef.current = next;
+    setFilesState(next);
+  }, []);
   const [displayPreset, setDisplayPreset] = useState<"original" | "6000" | "4000" | "1600">("4000");
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFolderId, setSelectedFolderId] = useState<string>(initialFolderId ?? "");
@@ -151,16 +158,20 @@ const UploadPanelContent = ({delivery, initialFiles,
   const [created,setCreated]=useState<AlbumOption[]>([]);
   const [sidecars,setSidecars]=useState<Record<string,BridgeMark>>({});
   const [reading,setReading]=useState(0);
+  const readingRef=useRef(0);
+  const sidecarsRef=useRef(sidecars);
+  const [stopping,setStopping]=useState(false);
   const [ignored,setIgnored]=useState(0);
   const folderInput=useRef<HTMLInputElement>(null);
   const stop=useRef(false);
+  const disposed=useRef(false);
   const runningRef=useRef(false);
   const [batchInfo,setBatchInfo]=useState<{startedAt:number;ids:string[];totalBytes:number}|null>(null);
   const [clock,setClock]=useState(Date.now());
   useEffect(()=>{if(!busy)return;const timer=setInterval(()=>setClock(Date.now()),1000);return ()=>clearInterval(timer)},[busy]);
   useEffect(() => {
-    stop.current = false;
-    return () => { stop.current = true; analyzeQueueRef.current = []; };
+    stop.current = false;disposed.current=false;
+    return () => { disposed.current=true;stop.current = true; analyzeQueueRef.current = []; };
   }, []);
   const dialog=useRef<HTMLDialogElement>(null);
   const options=[...folders,...created.filter(f=>!folders.some(x=>x.id===f.id))];
@@ -232,14 +243,14 @@ const UploadPanelContent = ({delivery, initialFiles,
       void (async () => {
         const prepared: Array<{file:UploadFile;checksumSha256:string}> = [];
         for (const file of group) {
-          if (stop.current) return;
+          if (disposed.current) return;
           try {
             const {checksumSha256,bridge} = await sha256Hex(file._raw!);
             setFiles(old=>old.map(f=>f.id===file.id?{...f,bridge}:f));
             prepared.push({file,checksumSha256});
           } catch { applyAnalysisResult(file.id,{classification:"unknown",reason:"Checksum failed"}); }
         }
-        if (!prepared.length || stop.current) return;
+        if (!prepared.length || disposed.current) return;
         try {
           const res=await fetch("/api/upload/analyze-batch",{
             method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(30000),
@@ -266,12 +277,13 @@ const UploadPanelContent = ({delivery, initialFiles,
   }, [runAnalyzeQueue]);
 
   const addFiles = useCallback((rawFiles: FileList | File[]) => {
-    if (!runningRef.current) setBatchInfo(null);
+    if (runningRef.current && stop.current) return;
+    if (!runningRef.current) { setBatchInfo(null); stop.current=false; setStopping(false); }
     const images=Array.from(rawFiles).filter(f=>f.size>0 && (f.type.startsWith("image/")||/\.(jpe?g|png|tiff?|dng|cr[23]|arw|nef|raw|heic|webp)$/i.test(f.name)));
     const packets=Array.from(rawFiles).filter(f=>/\.xmp$/i.test(f.name) && f.size>0 && f.size<=2097152);
     setIgnored(n=>n+rawFiles.length-images.length-packets.length);
     if(packets.length){
-      setReading(n=>n+1);
+      readingRef.current++;setReading(n=>n+1);
       void (async()=>{
         const incoming:Record<string,BridgeMark>={};
         for(const packet of packets){
@@ -279,8 +291,8 @@ const UploadPanelContent = ({delivery, initialFiles,
           if(Object.keys(value).length) incoming[sidecarKey(packet.webkitRelativePath||packet.name)]=value;
           else setIgnored(n=>n+1);
         }
-        setSidecars(old=>({...old,...incoming}));
-      })().finally(()=>setReading(n=>n-1));
+        sidecarsRef.current={...sidecarsRef.current,...incoming};setSidecars(sidecarsRef.current);
+      })().finally(()=>{readingRef.current=Math.max(0,readingRef.current-1);setReading(n=>n-1)});
     }
     const pendingFiles: UploadFile[] = images.map((f) => ({
       id: crypto.randomUUID(),
@@ -300,7 +312,7 @@ const UploadPanelContent = ({delivery, initialFiles,
       analyzeQueueRef.current.push(...pendingFiles);
       runAnalyzeQueue();
     }
-  }, [projectId, runAnalyzeQueue]);
+  }, [projectId, runAnalyzeQueue, setFiles]);
 
   const pendingDrop = useRef(initialFiles);
   useEffect(() => {
@@ -344,7 +356,7 @@ const UploadPanelContent = ({delivery, initialFiles,
       return false;
     }
 
-    setStatus(file.id, "Analyzing", 0, "Requesting direct upload session…");
+    setStatus(file.id, "Uploading", 0, "Requesting direct upload session…",{uploadStartedAt:Date.now()});
 
     try {
       const newPhoto=file.nameDecision!=="version" && file.classification!=="retouch_upload";
@@ -355,7 +367,7 @@ const UploadPanelContent = ({delivery, initialFiles,
         fileSizeBytes:file._raw.size, checksumSha256:file.checksumSha256, displayPreset,
         uploadDecision:file.uploadDecision ?? null, nameDecision:file.nameDecision,
         expectedPhotoId:file.matchedPhotoId,
-        bridge:newPhoto?{...file.bridge,...sidecars[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
+        bridge:newPhoto?{...file.bridge,...sidecarsRef.current[sidecarKey(file._raw.webkitRelativePath||file.fileName)]}:undefined,
         publishAfterProcessing:newPhoto && publish, publishMode:strategy,
       };
       const postJson = async (url:string, payload:unknown):Promise<JsonReply> => {
@@ -429,7 +441,9 @@ const UploadPanelContent = ({delivery, initialFiles,
   const transferPhase=busy || batchInfo!==null;
   const batchDone=batchRows.filter(f=>f.status==="Uploaded"||f.status==="Completed").length;
   const batchUploading=batchRows.filter(f=>f.status==="Uploading"||f.status==="Processing").length;
-  const batchWaiting=batchRows.filter(f=>f.status==="Pending"||f.status==="Analyzing").length;
+  const batchWaiting=batchRows.filter(f=>f.status==="Pending"||f.status==="Analyzing").length +
+    (transferPhase ? counts.ready.filter(f=>!batchIds.has(f.id)).length : 0);
+  const newAnalyzing=transferPhase ? files.filter(f=>!batchIds.has(f.id)&&f.status==="Analyzing").length : 0;
   const batchFailed=batchRows.filter(f=>f.status==="Failed").length;
   const batchSkipped=batchRows.filter(f=>f.status==="Skipped").length;
   const batchSeconds=batchInfo ? Math.max(0,(clock-batchInfo.startedAt)/1000) : 0;
@@ -437,24 +451,43 @@ const UploadPanelContent = ({delivery, initialFiles,
   const etaSeconds=batchInfo && batchSpeed>0 ? Math.ceil(Math.max(0,batchInfo.totalBytes-batchTransferred)/batchSpeed) : null;
   const run=async()=>{
     if(runningRef.current||busy||analyzing||counts.unresolved||!counts.ready.length) return;
-    runningRef.current=true; stop.current=false;
+    runningRef.current=true; stop.current=false;setStopping(false);
     const startedAt=Date.now();setClock(startedAt);
-    setBatchInfo({startedAt,ids:counts.ready.map(f=>f.id),totalBytes:counts.ready.reduce((sum,f)=>sum+(f.sizeBytes||0),0)});
+    let batch=counts.ready;
+    const attempted=new Set<string>();
+    const scheduled:string[]=[];
+    let totalBytes=0, completed=0;
     setBusy(true);
-    let completed=0;
     try {
-      completed=await runUploadSlots(counts.ready,file=>[
-        `hash:${file.checksumSha256}`,
-        `name:${file.fileName.trim().normalize('NFC').toLowerCase()}`,
-        ...(file.matchedPhotoId ? [`photo:${file.matchedPhotoId}`] : []),
-      ],uploadOne,()=>stop.current,5,100);
+      for (;;) {
+        if (stop.current) break;
+        if(batch.length){
+          for(const f of batch){attempted.add(f.id);scheduled.push(f.id);totalBytes+=f.sizeBytes||0;}
+          setBatchInfo({startedAt,ids:[...scheduled],totalBytes});
+          completed+=await runUploadSlots(batch,file=>[
+            `hash:${file.checksumSha256}`,
+            `name:${file.fileName.trim().normalize('NFC').toLowerCase()}`,
+            ...(file.matchedPhotoId ? [`photo:${file.matchedPhotoId}`] : []),
+          ],uploadOne,()=>stop.current,5,100);
+        }
+        // Appended files are analyzed concurrently during transfer, but admitted
+        // only after the originally scheduled FIFO batch. Keep the dialog busy
+        // until the new selection is analyzed; unresolved conflicts stay for review.
+        while(!stop.current && (activeAnalyzeCountRef.current || analyzeQueueRef.current.length || readingRef.current))
+          await new Promise(resolve=>setTimeout(resolve,100));
+        if(stop.current) break;
+        const next=planUploads(filesRef.current,mode);
+        batch=next.ready.filter(f=>!attempted.has(f.id) &&
+          (!deliveryIds || (!!f.matchedPhotoId && deliveryIds.has(f.matchedPhotoId) && f.nameDecision!=="separate")));
+        if(!batch.length) break;
+      }
     } finally {
-      runningRef.current=false;setBusy(false);
+      runningRef.current=false;setBusy(false);setStopping(false);
       if(completed) onUploadDone?.(completed,mode==="new"?selectedFolderId:initialFolderId||"");
     }
   };
   const clear=()=>{
-    analyzeQueueRef.current=[]; uploadProgressRef.current={};
+    analyzeQueueRef.current=[]; uploadProgressRef.current={};sidecarsRef.current={};
     setSidecars({});setFiles([]);setIgnored(0);setLimit(8);setBatchInfo(null);
   };
   const close=()=>{
@@ -500,7 +533,7 @@ const UploadPanelContent = ({delivery, initialFiles,
         </section>:<p className="text-sm text-muted-foreground">{tr("Use the original photo ID or filename. Versions keep the original album and visibility.")}</p>}
         <input ref={inputRef} type="file" multiple accept="image/*,.xmp,.dng,.cr2,.cr3,.nef,.arw,.raw" className="hidden" onChange={handleFileInput}/>
         <input ref={folderInput} type="file" multiple {...{webkitdirectory:""}} className="hidden" onChange={handleFileInput}/>
-        {!busy && <div onDragOver={e=>{e.preventDefault();setIsDragging(true)}} onDragLeave={()=>setIsDragging(false)} onDrop={handleDrop}
+        {!stopping && <div onDragOver={e=>{e.preventDefault();setIsDragging(true)}} onDragLeave={()=>setIsDragging(false)} onDrop={handleDrop}
           className={`rounded-md border border-dashed px-3 text-center transition-colors ${files.length?"py-3.5":"py-9"} ${isDragging?"border-tech-blue bg-tech-blue-soft/65":"border-gallery-line bg-gallery-paper-deep/55"}`}>
           {!files.length && <><div className="mx-auto mb-3 grid size-11 place-items-center rounded-md bg-tech-blue-soft text-tech-blue"><Upload size={20} strokeWidth={1.6} aria-hidden="true"/></div><p className="mb-4 text-sm font-medium text-gallery-ink">{tr("Drag & drop photos here")}</p></>}
           <div className="flex flex-wrap justify-center gap-2">
@@ -526,6 +559,7 @@ const UploadPanelContent = ({delivery, initialFiles,
               {!!counts.problems.length&&<span className="rounded-md bg-amber-50 px-2 py-1 text-amber-900">{tr("Review needed")} {counts.problems.length}</span>}
             </div>
           </div>}
+          {transferPhase && newAnalyzing>0 && <p className="text-xs text-muted-foreground">{tr("Checking added photos")} · {newAnalyzing}</p>}
           {transferPhase && <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-4">
             <span className="rounded-md bg-sky-50 px-2 py-1 text-sky-800">{tr("Uploading")} {batchUploading}</span>
             <span className="rounded-md bg-muted px-2 py-1">{tr("Waiting to upload")} {batchWaiting}</span>
@@ -571,7 +605,7 @@ const UploadPanelContent = ({delivery, initialFiles,
                 </select>
               </div>}
               {deliveryIds && f.status==="Pending" && !excluded(f) && !deliveryIds.has(f.matchedPhotoId||"")&& <p className="w-full text-amber-700">{tr("No match in this selection")}</p>}
-              {counts.problems.includes(f) && !delivery && !counts.conflicts.has(f.id) && f.status==="Pending" && <p className="w-full text-amber-700">{tr(f.classification==="invalid_retouch_reference"?"Original not found":f.classification==="unknown"?"Analysis failed":f.classification==="duplicate_original"&&!f.nameDecision?"Choose how to handle this file":mode==="new"?"Switch to retouched versions":"Switch to new photos")}</p>}
+              {counts.problems.includes(f) && !delivery && !counts.conflicts.has(f.id) && f.status==="Pending" && <p className="w-full text-amber-700">{tr(f.classification==="invalid_retouch_reference"?"Original not found":f.reason==="exact checksum upload in progress"?"Matching upload is still in progress":f.classification==="unknown"?"Analysis failed":f.classification==="duplicate_original"&&!f.nameDecision?"Choose how to handle this file":mode==="new"?"Switch to retouched versions":"Switch to new photos")}</p>}
               {f.status==="Failed" && <p className="w-full break-words text-destructive">{f.reason}</p>}
               {!busy && (f.status==="Failed"||f.classification==="unknown") && <button className="text-primary" onClick={()=>{
                 if(!f._raw)return;
@@ -598,7 +632,7 @@ const UploadPanelContent = ({delivery, initialFiles,
         </fieldset>}
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t p-4">
-        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true}}>{tr("Stop after current uploads")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
+        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true;setStopping(true)}} disabled={stopping}>{tr("Stop after current uploads")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
           <Button variant="ghost" onClick={close}>{tr(done?"View photos":"Cancel")}</Button>
           <Button onClick={run} disabled={analyzing||counts.unresolved>0||showNewFolder||!counts.ready.length||!!(selectedFolderId&&!destination)}>
             {analyzing?tr("Analyzing"):counts.unresolved?tr("Resolve conflicts first"):tr(title)}{!analyzing && !counts.unresolved && counts.ready.length>0?" · "+counts.ready.length:""}

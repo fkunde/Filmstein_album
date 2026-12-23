@@ -1246,5 +1246,7 @@
   "Manual task": "手动任务",
   "Automatic task": "自动任务",
   "Cancel task": "取消任务",
-  "Stop after current uploads": "当前文件传完后停止"
+  "Stop after current uploads": "当前文件传完后停止",
+  "Checking added photos": "正在检查新增照片",
+  "Matching upload is still in progress": "相同照片仍在上传，请稍后重试"
 }

@@ -1246,5 +1246,7 @@
   "Manual task": "Manuelle Aufgabe",
   "Automatic task": "Automatische Aufgabe",
   "Cancel task": "Aufgabe abbrechen",
-  "Stop after current uploads": "Nach laufenden Uploads stoppen"
+  "Stop after current uploads": "Nach laufenden Uploads stoppen",
+  "Checking added photos": "Neue Fotos werden geprüft",
+  "Matching upload is still in progress": "Identischer Upload läuft noch"
 }
