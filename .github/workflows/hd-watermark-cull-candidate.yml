@@ -48,6 +48,8 @@ jobs:
 
       - name: Isolated PG17 bounded deferred-tail retry budget
         run: env -i PATH="$PATH" HOME="$HOME" PG_BIN=/usr/lib/postgresql/17/bin bash scripts/test/ai-deferred-tail-pg.sh
+      - name: Isolated PG17 admin watermarked download access
+        run: env -i PATH="$PATH" HOME="$HOME" PG_BIN=/usr/lib/postgresql/17/bin bash scripts/test/admin-watermark-preview-pg17.sh
       - name: Synthetic Mac worker pipeline regressions
         run: |
           set -euo pipefail
