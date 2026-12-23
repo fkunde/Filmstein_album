@@ -8,6 +8,7 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private let serverField = NSTextField(string: "https://snapflare.filmstein.com")
     private let keyField = NSSecureTextField(string: "")
+    private let pasteKeyButton = NSButton(title:"粘贴密钥", target:nil, action:nil)
     private let remember = NSButton(checkboxWithTitle: "将密钥保存到 macOS 钥匙串", target: nil, action: nil)
     private let status = NSTextField(labelWithString: "未启动 · 不会领取云端任务")
     private let start = NSButton(title: "启动引擎", target: nil, action: nil)
@@ -33,6 +34,7 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "Snapflare Engine · 本地修图与筛选"
         window.minSize = NSSize(width:640,height:500)
         window.delegate = self
+        installMenus()
         let outer = NSStackView()
         outer.orientation = .vertical
         outer.alignment = .leading
@@ -49,6 +51,10 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for (caption, field) in [("服务地址",serverField),("连接密钥",keyField)] {
             let item = NSStackView(views:[NSTextField(labelWithString:caption),field])
             item.orientation = .horizontal; item.alignment = .centerY; item.spacing = 12
+            if field === keyField {
+                pasteKeyButton.target=self; pasteKeyButton.action=#selector(pasteKey)
+                item.addArrangedSubview(pasteKeyButton)
+            }
             field.setContentHuggingPriority(.defaultLow,for:.horizontal)
             outer.addArrangedSubview(item)
             item.widthAnchor.constraint(equalTo:outer.widthAnchor).isActive = true
@@ -95,13 +101,57 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         append("等待操作。启动引擎会领取队列；离线自检不访问服务器。")
         if CommandLine.arguments.contains("--verify-ui") {
             guard process == nil, !stop.isEnabled, start.isEnabled, localCheck.isEnabled else { exit(2) }
-            print("Native UI initialized idle; no worker started.")
+            guard applyPastedKey("  sfwk_synthetic_fixture_01 \n"),
+                keyField.stringValue == "sfwk_synthetic_fixture_01",
+                NSApp.mainMenu?.item(withTitle:"Edit")?.submenu?.items.contains(where:{$0.keyEquivalent=="v"}) == true else { exit(3) }
+            _ = window.makeFirstResponder(nil)
+            keyField.stringValue = ""
+            print("Native UI initialized idle; synthetic secure paste and Cmd+V menu passed. No clipboard access or worker started.")
             exit(0)
         }
         window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
     }
 
+    private func installMenus() {
+        let bar=NSMenu()
+        let appItem=NSMenuItem()
+        let appMenu=NSMenu()
+        appMenu.addItem(withTitle:"Quit Snapflare Engine",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        appItem.submenu=appMenu;bar.addItem(appItem)
+        let editItem=NSMenuItem(title:"Edit",action:nil,keyEquivalent:"")
+        let editMenu=NSMenu(title:"Edit")
+        for (title,action,key) in [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Select All","selectAll:","a")] {
+            editMenu.addItem(withTitle:title,action:Selector(action),keyEquivalent:key)
+        }
+        let paste=NSMenuItem(title:"Paste",action:#selector(pasteFocusedField),keyEquivalent:"v")
+        paste.target=self;editMenu.addItem(paste)
+        editItem.submenu=editMenu;bar.addItem(editItem)
+        NSApp.mainMenu=bar
+    }
+    private func applyPastedKey(_ text:String) -> Bool {
+        let key=text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !key.isEmpty,!key.contains("\n"),!key.contains("\r"),!key.contains("\""),process==nil else{return false}
+        // End any field editor first so the secure field and editor stay in sync.
+        window.endEditing(for:keyField)
+        keyField.stringValue=key
+        _ = window.makeFirstResponder(keyField)
+        return true
+    }
+    @objc private func pasteKey() {
+        // Read only in response to the explicit user action. Never inspect,
+        // transmit, log or echo the actual clipboard/key in diagnostics.
+        guard let value=NSPasteboard.general.string(forType:.string),applyPastedKey(value) else {
+            alert("剪贴板没有有效的 Worker Key 文本，请先复制密钥。");return
+        }
+    }
+    @objc private func pasteFocusedField() {
+        if let editor=keyField.currentEditor(),window.firstResponder === editor {
+            pasteKey()
+        } else {
+            _ = NSApp.sendAction(Selector("paste:"),to:nil,from:nil)
+        }
+    }
     private func origin() -> String? {
         var raw = serverField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
         if !raw.contains("://") { raw = "https://" + raw }
@@ -230,7 +280,7 @@ final class EngineApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func refreshButtons() {
         let idle=process==nil
-        start.isEnabled=idle;localCheck.isEnabled=idle;serverField.isEnabled=idle;keyField.isEnabled=idle;remember.isEnabled=idle;forget.isEnabled=idle
+        start.isEnabled=idle;localCheck.isEnabled=idle;serverField.isEnabled=idle;keyField.isEnabled=idle;pasteKeyButton.isEnabled=idle;remember.isEnabled=idle;forget.isEnabled=idle
         stop.isEnabled = !idle && !stopping
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {

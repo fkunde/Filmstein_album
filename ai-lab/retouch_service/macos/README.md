@@ -31,7 +31,7 @@ not yet a fully portable distribution to another Mac.
 1. Open the app; opening alone never runs a job or sends network requests.
 2. Run **离线自检** to smoke-test models and real synthetic-image processing.
 3. In the Snapflare web admin generate a **Worker Key** (not an R2/DB login).
-   Enter the HTTPS origin and paste the key. Optional macOS Keychain saving
+   Enter the HTTPS origin and paste the key using **粘贴密钥** or Command-V in the secure field. Optional macOS Keychain saving
    is scoped to the entered server, and the key is never on command-line
    arguments or in the on-screen log. A saved key can be reused with the
    field empty. **忘记已保存的密钥** clears only the local Keychain entry.
