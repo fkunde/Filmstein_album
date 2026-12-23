@@ -30,7 +30,7 @@ async function directory(root:string):Promise<string> {
   const marker=path.join(canonical,MARKER)
   if(created) {const f=await open(marker,'wx',0o600);try{await f.writeFile(MARKER_VALUE)}finally{await f.close()}}
   const m=await lstat(marker)
-  if(!m.isFile() || m.isSymbolicLink() || (m.mode & 0o077)!==0 || (process.getuid && m.uid!==process.getuid()) || await readFile(marker,'utf8')!==MARKER_VALUE) throw new Error('Scratch root marker invalid')
+  if(!m.isFile() || m.isSymbolicLink() || m.size!==Buffer.byteLength(MARKER_VALUE) || (m.mode & 0o077)!==0 || (process.getuid && m.uid!==process.getuid()) || await readFile(marker,'utf8')!==MARKER_VALUE) throw new Error('Scratch root marker invalid')
   return canonical
 }
 async function freeBytes(root:string){const s=await statfs(root);return Number(s.bavail)*Number(s.bsize)}

@@ -1,5 +1,5 @@
 import sharp from 'sharp'
-import { clampWatermarkOpacity, clampWatermarkScale, getWatermarkLayout } from '@/lib/clientWatermark'
+import { clampWatermarkOpacity, clampWatermarkScale, getWatermarkLayout } from './clientWatermark.ts'
 
 export const BRANCH_TYPE_CLIENT_PREVIEW = 'client_preview'
 
@@ -24,8 +24,8 @@ export function getClientPreviewFileName(versionedBaseName: string) {
   return `${versionedBaseName}.jpg`
 }
 
-export async function buildWatermarkedClientPreview(params: {
-  sourceBuffer: Buffer
+export async function buildWatermarkedClientPreviewStream(params: {
+  sourceBuffer: Buffer | string
   logoBuffer: Buffer
   logoAspectRatio?: number
   watermark: WatermarkSettings
@@ -65,11 +65,21 @@ export async function buildWatermarkedClientPreview(params: {
     .toBuffer()
 
   const logoWithOpacity = await sharp(resizedLogo).ensureAlpha(layout.opacity).png().toBuffer()
-  return Buffer.from(await normalizedSource
+  return normalizedSource
     .clone()
     .composite([
       { input: logoWithOpacity, left: layout.left, top: layout.top, blend: 'over' },
     ])
     .jpeg({ quality: mode === 'download' ? 92 : 84, mozjpeg: true })
-    .toBuffer())
+}
+
+export async function buildWatermarkedClientPreview(params: {
+  sourceBuffer: Buffer
+  logoBuffer: Buffer
+  logoAspectRatio?: number
+  watermark: WatermarkSettings
+  mode?: 'preview' | 'download'
+}) {
+  const pipeline=await buildWatermarkedClientPreviewStream(params)
+  return Buffer.from(await pipeline.toBuffer())
 }
