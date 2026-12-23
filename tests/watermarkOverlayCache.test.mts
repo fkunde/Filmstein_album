@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import sharp from 'sharp'
 import { WatermarkOverlayCache } from '../src/lib/watermarkOverlayCache.ts'
-import { buildWatermarkedClientPreviewStream } from '../src/lib/clientPreviewAsset.ts'
+import { buildWatermarkedClientPreviewStream, prepareWatermarkOverlay } from '../src/lib/clientPreviewAsset.ts'
 
 const v1={projectId:'project',revision:'generation1|signature1|sha256a'}
 const v2={projectId:'project',revision:'generation2|signature2|sha256b'}
@@ -60,7 +60,7 @@ test('older generation finishing late cannot reinsert obsolete prepared pixels',
  assert.equal(await cache.getOrPrepare(v2,100,1,async()=>{throw Error('must cache')}),latest)
 })
 
-test('cached JPEG output is byte-identical to legacy rendering across RGB/alpha/SVG logos and per-photo position',async()=>{
+test('cached JPEG output is byte-identical to uncached rendering across RGB/alpha/SVG logos and per-photo position',async()=>{
  const opaque=await sharp({create:{width:720,height:200,channels:3,background:{r:230,g:60,b:30}}}).png().toBuffer()
  const transparent=await sharp({create:{width:720,height:200,channels:4,background:{r:70,g:30,b:230,alpha:0.6}}}).png().toBuffer()
  const svg=Buffer.from('<svg width="720" height="200" xmlns="http://www.w3.org/2000/svg"><rect x="20" y="0" width="600" height="200" fill="#33cc88" fill-opacity="0.7"/></svg>')
@@ -83,5 +83,34 @@ test('cached JPEG output is byte-identical to legacy rendering across RGB/alpha/
      assert.notDeepEqual(cached,unmarked)
    }
    assert.equal(cache.stats().entries,1,'same short edge and opacity reuse same prepared overlay')
+ }
+})
+
+test('RGBA alpha is multiplied by opacity, preserving holes, edges, and RGB',async()=>{
+ const pixels=Buffer.from([220,80,30,255,220,80,30,128,220,80,30,0])
+ const png=await sharp(pixels,{raw:{width:3,height:1,channels:4}}).png().toBuffer()
+ for(const opacity of [0,0.3,1]){
+  const fixed=await prepareWatermarkOverlay(png,3,opacity)
+  const {data,info}=await sharp(fixed).raw().toBuffer({resolveWithObject:true})
+  assert.equal(info.channels,4)
+  assert.deepEqual([data[3],data[7],data[11]],[255,128,0].map(x=>Math.round(x*opacity)))
+  assert.deepEqual(data.subarray(0,3),pixels.subarray(0,3))
+ }
+ const rgb=await sharp({create:{width:3,height:1,channels:3,background:{r:255,g:0,b:0}}}).png().toBuffer()
+ assert.equal((await sharp(await prepareWatermarkOverlay(rgb,3,0.3)).raw().toBuffer())[3],77)
+ const svg=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red" fill-opacity="0.5"/></svg>')
+ const svgOpacity=(await sharp(await prepareWatermarkOverlay(svg,10,0.3)).raw().toBuffer())[3]
+ assert.ok(svgOpacity>=37&&svgOpacity<=39)
+})
+
+test('inline preview and large download composite use same opacity on an actual JPEG',async()=>{
+ const logo=await sharp({create:{width:400,height:200,channels:4,background:{r:255,g:255,b:255,alpha:1}}}).png().toBuffer()
+ const source=await sharp({create:{width:400,height:300,channels:3,background:{r:0,g:0,b:0}}}).jpeg().toBuffer()
+ const watermark={enabled:true,scale:1,opacity:0.3,position:'top-left'}
+ for(const mode of ['preview','download'] as const){
+  const rendered=await (await buildWatermarkedClientPreviewStream({sourceBuffer:source,logoBuffer:logo,watermark,mode})).toBuffer()
+  const rgb=await sharp(rendered).extract({left:35,top:25,width:1,height:1}).raw().toBuffer()
+  // Black source + white logo * 0.30 ~= 76.5, not opaque white.
+  for(const sample of rgb) assert.ok(sample>=72&&sample<=82,`unexpected ${mode} channel ${sample}`)
  }
 })

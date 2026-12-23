@@ -25,6 +25,21 @@ export function getClientPreviewFileName(versionedBaseName: string) {
   return `${versionedBaseName}.jpg`
 }
 
+/** Resize once, then apply opacity to every existing alpha sample. ensureAlpha(x)
+ * only ADDS an alpha channel if it was absent; it does not attenuate PNG/SVG
+ * alpha. Multiplication preserves transparent holes and antialiased edges. */
+export async function prepareWatermarkOverlay(logoBuffer: Buffer, width: number, opacity: number) {
+  const { data, info } = await sharp(logoBuffer, { limitInputPixels: 8_000_000 })
+    .resize({ width, withoutEnlargement: true })
+    .toColourspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+  if (info.channels !== 4) throw new Error('Invalid RGBA watermark')
+  const alpha = clampWatermarkOpacity(opacity)
+  if (alpha !== 1) {
+    for (let i = 3; i < data.length; i += 4) data[i] = Math.round(data[i] * alpha)
+  }
+  return sharp(data, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer()
+}
+
 export async function buildWatermarkedClientPreviewStream(params: {
   sourceBuffer: Buffer | string
   logoBuffer: Buffer
@@ -64,15 +79,7 @@ export async function buildWatermarkedClientPreviewStream(params: {
     mode: mode === 'download' ? 'download' : 'preview',
   })
 
-  // Keep the existing two-stage PNG/ensureAlpha pipeline exactly: cached
-  // overlays must not change alpha/color or persisted watermark appearance.
-  const prepare = async () => {
-    const resizedLogo = await sharp(params.logoBuffer)
-      .resize({ width: layout.width, withoutEnlargement: true })
-      .png()
-      .toBuffer()
-    return sharp(resizedLogo).ensureAlpha(layout.opacity).png().toBuffer()
-  }
+  const prepare = () => prepareWatermarkOverlay(params.logoBuffer, layout.width, layout.opacity)
   const reuse = params.overlayReuse
   const logoWithOpacity = reuse
     ? await reuse.cache.getOrPrepare(reuse.identity, layout.width, layout.opacity, prepare)

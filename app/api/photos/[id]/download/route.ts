@@ -18,11 +18,17 @@ import { resolvePhotoPublicUrl } from '@/lib/resolvePhotoPublicUrl'
 
 async function fetchSelfRender(request: NextRequest, renderPath: string, method: 'GET' | 'HEAD') {
   const internalUrl = `${resolveSelfFetchOrigin(request)}${renderPath}`
-  try {
-    return await fetch(internalUrl, { method })
-  } catch {
-    return await fetch(`${request.nextUrl.origin}${renderPath}`, { method })
+  // Only share authorization for our own renderer, not unrelated/admin cookies.
+  // Never forward these on an R2 redirect or fall back to a request-controlled host.
+  const shareCookies=(request.headers.get('cookie')||'').split(';').map(x=>x.trim())
+    .filter(x=>x.startsWith('snapflare_share_project_access_')||x.startsWith('snapflare_share_folder_access_')).join('; ')
+  const response=await fetch(internalUrl,{method,headers:shareCookies?{cookie:shareCookies}:undefined,redirect:'manual'})
+  if (response.status===307) {
+    const target=response.headers.get('location')
+    if (!target || !target.startsWith('https://')) return new Response(null,{status:502})
+    return fetch(target,{method,redirect:'error'})
   }
+  return response
 }
 
 function getSupabaseAdmin() {

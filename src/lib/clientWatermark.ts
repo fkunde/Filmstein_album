@@ -11,7 +11,7 @@ export type WatermarkConfig = {
   opacity: number;
 };
 
-export const WATERMARK_LAYOUT_VERSION = 'v7'
+export const WATERMARK_LAYOUT_VERSION = 'v8'
 
 const WATERMARK_BASE_SHORT_SIDE_RATIO = 0.18
 const WATERMARK_MARGIN_SHORT_SIDE_RATIO = 0.04

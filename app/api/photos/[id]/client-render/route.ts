@@ -1,4 +1,7 @@
-import { requestCurrentPreview } from '@/lib/watermarkProgressPg'
+import { requestCurrentPreview, readReadyWatermarkPreviews } from '@/lib/watermarkProgressPg'
+import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { r2 } from '@/lib/r2/client'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
 import { BoundedBufferCache } from '@/lib/boundedBufferCache'
 import { supabase as internalSupabase } from '@/lib/supabase/server'
@@ -422,6 +425,37 @@ async function loadPreferredImageSource(params: {
   return { buffer: null, sourceKey: '', sourceType: 'none' as const, fallbackMessage: 'High-resolution original unavailable, current preview is the highest available quality', timing: { sourceSelectMs, sourceReadMs: 0 }, debug: { hasOriginalBranch: Boolean(originalFile), originalCopyCount: originalCopies.length, selectedOriginalCopy: originalCopyDebug, originalReadFailure } }
 }
 
+async function hasPreferredImageSource(params: {
+  mode: 'preview'|'download', photoId: string,
+  latestVersion: NonNullable<ReturnType<typeof getLatestVersionFiles>>,
+  currentRequestOrigin: string, holderPublicBaseUrl: string|null
+}) {
+  const branch=params.latestVersion.byBranch
+  const head=async(url:string)=>{
+    if (!url) return false
+    try {
+      const result=await fetch(url,{method:'HEAD',signal:AbortSignal.timeout(6000)})
+      return result.ok
+    } catch { return false }
+  }
+  const available=async(copy:PhotoFileCopyRow|null,mode:'preview'|'download')=>{
+    if (!copy) return false
+    if (copy.storage_provider==='local' && copy.storage_key) {
+      try { if ((await fs.stat(copy.storage_key)).isFile()) return true } catch { /* holder fallback */ }
+      const holder=buildHolderProxyRenderUrl({holderPublicBaseUrl:params.holderPublicBaseUrl,currentRequestOrigin:params.currentRequestOrigin,photoId:params.photoId,mode})
+      if (holder && await head(holder)) return true
+    }
+    return head(resolveCopyPublicUrl(copy))
+  }
+  const copies=(file:PhotoFileRow)=>file.file_copies?.length ? file.file_copies : [buildLegacyCopyFromPhotoFile(file)].filter(isPhotoFileCopyRow)
+  if (params.mode==='download' && branch.original) {
+    for (const copy of orderReadableCopies(copies(branch.original)).filter(x=>!getCachedOriginalCopyFailure(x))) {
+      if (await available(copy,'download')) return true
+    }
+  }
+  return branch.display ? available(selectReadableCopy(copies(branch.display)).copy,'preview') : false
+}
+
 async function buildClientImage(request: NextRequest, context: RouteContext, headOnly = false) {
   const requestStartedAt = Date.now()
   const debugEnabled = isDebugEnabled(request)
@@ -450,6 +484,75 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     if (projectError) return Response.json({ error: projectError.message }, { status: 500 })
     if (!projectRow) return Response.json({error:'Project unavailable'},{status:404})
 
+    const visualSettings = asRecord(projectRow?.visual_settings)
+    const projectAssets = asRecord(projectRow?.project_assets)
+    const watermark = asRecord(visualSettings?.watermark) ?? {}
+    const watermarkLogo = asRecord(projectAssets?.watermark_logo)
+    const logoUrl = typeof watermarkLogo?.url === 'string' ? watermarkLogo.url : undefined
+    const watermarkVersionSignature = getWatermarkVersionSignature({
+      project_assets: (projectRow?.project_assets as Project['project_assets']) || undefined,
+      visual_settings: (projectRow?.visual_settings as Project['visual_settings']) || undefined,
+    } as Project)
+    if (watermark.enabled && !logoUrl) return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store'}})
+    const watermarkEnabled = Boolean(watermark.enabled && logoUrl)
+
+    const unavailable=()=>new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'2'}})
+    const forbidden=()=>new Response(null,{status:403,headers:{'Cache-Control':'private, no-store'}})
+    const project=String(photoRow.project_id)
+    // All client-render paths are share endpoints, including full-size,
+    // attachments, no-watermark and HEAD. Do not let those bypass access.
+    const share=extractProjectShareAccessConfig(visualSettings)
+    if (share.paused || (share.enabled && (!share.password_hash || !isProjectShareAccessGranted(request,project,share.password_hash)))) return forbidden()
+    if (photoRow.folder_id) {
+      const {data:folder,error}=await supabase.from('project_folders').select('access_mode,password_hash').eq('project_id',project).eq('id',photoRow.folder_id).maybeSingle()
+      if (error || !folder) return forbidden()
+      const access=extractFolderShareAccessConfig(folder)
+      if (access.access_mode==='hidden' || (access.access_mode==='password_protected' &&
+        (!access.password_hash || !isFolderShareAccessGranted(request,project,photoRow.folder_id,access.password_hash)))) return forbidden()
+    }
+
+    if (mode === 'preview' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true') {
+      try {
+        const base=(process.env.R2_PUBLIC_BASE_URL || '').replace(/\/+$/,'')
+        if (!base.startsWith('https://') || !/^[a-zA-Z0-9_-]+$/.test(id)) return unavailable()
+        // GET can prioritize a photo. HEAD only looks up persisted metadata,
+        // never schedules a render or downloads/decodes the source.
+        const key=headOnly
+          ? (await readReadyWatermarkPreviews([{projectId:project,photoId:id,signature:watermarkVersionSignature}])).get(id)
+          : await requestCurrentPreview(project,id,watermarkVersionSignature)
+        const prefix=project+'/'+id+'/client-preview/'
+        if (!key?.startsWith(prefix) || !/^[0-9a-f-]{36}\/[0-9a-f-]{73}\.jpg$/.test(key.slice(prefix.length))) return unavailable()
+        if (!headOnly && disposition==='inline') return new Response(null,{status:307,headers:{Location:base+'/'+key,'Cache-Control':'private, no-store'}})
+        // The authorized lookup is only for a generated CURRENT watermarked
+        // asset. Never sign a display/raw/original or accept a key from a client.
+        const bucket=process.env.R2_BUCKET_NAME
+        if (!bucket) return unavailable()
+        const object={Bucket:bucket,Key:key}
+        const filename=photoRow.global_photo_id+'-watermarked-preview.jpg'
+        const attachment=`${disposition}; filename*=UTF-8''${encodeURIComponent(filename)}`
+        const headers={'Content-Type':'image/jpeg','Content-Disposition':attachment,'Cache-Control':'private, no-store','X-Image-Source':'persisted-watermark','X-Watermark-Cache':'PERSISTED'}
+        if (headOnly) {
+          const info=await r2.send(new HeadObjectCommand(object),{abortSignal:AbortSignal.timeout(6000)})
+          const size=info.ContentLength
+          if (!Number.isSafeInteger(size) || Number(size)<=0 || Number(size)>64*1024*1024 || info.ContentType!=='image/jpeg') return unavailable()
+          return new Response(null,{headers:{...headers,'Content-Length':String(size)}})
+        }
+        // Only enable this capability after actual R2 response-disposition
+        // acceptance. Streaming below guarantees an attachment until then.
+        if (process.env.SNAPFLARE_WATERMARK_R2_ATTACHMENT_REDIRECT==='true') {
+          const url=await getSignedUrl(r2,new GetObjectCommand({...object,ResponseContentDisposition:attachment,ResponseContentType:'image/jpeg',ResponseCacheControl:'private, no-store'}),{expiresIn:60})
+          return new Response(null,{status:307,headers:{Location:url,'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'}})
+        }
+        const obj=await r2.send(new GetObjectCommand(object),{abortSignal:request.signal})
+        const size=obj.ContentLength
+        if (!obj.Body || !Number.isSafeInteger(size) || Number(size)<=0 || Number(size)>64*1024*1024 || obj.ContentType!=='image/jpeg') {
+          ;(obj.Body as {destroy?:()=>void}|undefined)?.destroy?.()
+          return unavailable()
+        }
+        return new Response(obj.Body.transformToWebStream(),{headers:{...headers,'Content-Length':String(size)}})
+      } catch { return unavailable() }
+    }
+
     const { data: storageStateRow } = await supabase
       .from('project_storage_state')
       .select('location_mode, holder_node_id')
@@ -466,41 +569,6 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       holderPublicBaseUrl = typeof holderNodeRow?.public_base_url === 'string' ? holderNodeRow.public_base_url.replace(/\/+$/, '') : null
     }
 
-    const visualSettings = asRecord(projectRow?.visual_settings)
-    const projectAssets = asRecord(projectRow?.project_assets)
-    const watermark = asRecord(visualSettings?.watermark) ?? {}
-    const watermarkLogo = asRecord(projectAssets?.watermark_logo)
-    const logoUrl = typeof watermarkLogo?.url === 'string' ? watermarkLogo.url : undefined
-    const watermarkVersionSignature = getWatermarkVersionSignature({
-      project_assets: (projectRow?.project_assets as Project['project_assets']) || undefined,
-      visual_settings: (projectRow?.visual_settings as Project['visual_settings']) || undefined,
-    } as Project)
-    if (watermark.enabled && !logoUrl) return new Response(null,{status:503,headers:{'Cache-Control':'private, no-store'}})
-    const watermarkEnabled = Boolean(watermark.enabled && logoUrl)
-
-    if (mode === 'preview' && disposition === 'inline' && watermarkEnabled && process.env.SNAPFLARE_WATERMARK_QUEUE_ENABLED === 'true') {
-      const unavailable=()=>new Response(null,{status:503,headers:{'Cache-Control':'private, no-store','Retry-After':'2'}})
-      const forbidden=()=>new Response(null,{status:403,headers:{'Cache-Control':'private, no-store'}})
-      const project=String(photoRow.project_id)
-      const share=extractProjectShareAccessConfig(visualSettings)
-      if (share.paused || (share.enabled && (!share.password_hash || !isProjectShareAccessGranted(request,project,share.password_hash)))) return forbidden()
-      if (photoRow.folder_id) {
-        const {data:folder,error}=await supabase.from('project_folders').select('access_mode,password_hash').eq('project_id',project).eq('id',photoRow.folder_id).maybeSingle()
-        if (error || !folder) return forbidden()
-        const access=extractFolderShareAccessConfig(folder)
-        if (access.access_mode==='hidden' || (access.access_mode==='password_protected' &&
-          (!access.password_hash || !isFolderShareAccessGranted(request,project,photoRow.folder_id,access.password_hash)))) return forbidden()
-      }
-      try {
-        const base=(process.env.R2_PUBLIC_BASE_URL || '').replace(/\/+$/,'')
-        if (!base.startsWith('https://') || !/^[a-zA-Z0-9_-]+$/.test(id)) return unavailable()
-        const key=await requestCurrentPreview(project,id,watermarkVersionSignature)
-        const prefix=project+'/'+id+'/client-preview/'
-        if (!key?.startsWith(prefix) || !/^[0-9a-f-]{36}\/[0-9a-f-]{73}\.jpg$/.test(key.slice(prefix.length))) return unavailable()
-        return new Response(null,{status:307,headers:{Location:base+'/'+key,'Cache-Control':'private, no-store'}})
-      } catch { return unavailable() }
-    }
-
     const { data: fileRows, error: fileError } = await supabase
       .from('photo_files')
       .select('id, photo_id, branch_type, file_name, original_file_name, object_key, storage_provider, bucket_name, version_no, created_at, file_size_bytes, checksum_sha256, file_copies:photo_file_copies(id, photo_file_id, storage_provider, bucket_name, storage_key, status, checksum_verified, size_bytes, size_verified, is_primary_read_source, last_verified_at, last_error, created_at, updated_at)')
@@ -514,6 +582,23 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
     const latestVersion = getLatestVersionFiles((fileRows ?? []) as PhotoFileRow[])
     if (!latestVersion) return Response.json({ error: 'No file found' }, { status: 404 })
 
+    // Metadata-only preflight for legacy preview/full-size. A successful HEAD
+    // verifies available source and logo metadata, not the success of future
+    // image decode/compositing. GET still fails closed if that render fails.
+    if (headOnly) {
+      const available=await hasPreferredImageSource({mode,photoId:id,latestVersion,currentRequestOrigin:resolvePublicRequestOrigin(request),holderPublicBaseUrl})
+      if (!available) return new Response(null,{status:404,headers:{'Cache-Control':'private, no-store'}})
+      if (watermarkEnabled) {
+        const cached=watermarkLogoCache.get(project+':'+watermarkVersionSignature)
+        if (!cached || cached.expiresAt<=Date.now()) {
+          try {
+            const logoHead=await fetch(resolveWatermarkLogoFetchUrl(request,project,logoUrl!),{method:'HEAD',signal:AbortSignal.timeout(6000)})
+            if (!logoHead.ok) return unavailable()
+          } catch { return unavailable() }
+        }
+      }
+      return new Response(null,{headers:{'Content-Type':'image/jpeg','Cache-Control':'private, no-store'}})
+    }
     const source = await loadPreferredImageSource({ mode, photoId: id, latestVersion, currentRequestOrigin: resolvePublicRequestOrigin(request), holderPublicBaseUrl })
     const debugSourceMeta = Buffer.from(JSON.stringify(source.debug ?? {})).toString('base64url')
     if (!source.buffer) {
@@ -558,7 +643,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         headers: {
           'Content-Type': cached.contentType,
           'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(cached.filename)}`,
-          'Cache-Control': 'public, max-age=600',
+          'Cache-Control': 'private, no-store',
           'X-Watermark-Cache': 'HIT',
           'X-Image-Source': source.sourceType,
           'X-Debug-Source-Meta': debugSourceMeta,
@@ -584,7 +669,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
         headers: {
           'Content-Type': 'image/jpeg',
           'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(`${id}-${mode}.jpg`)}`,
-          'Cache-Control': 'public, max-age=300',
+          'Cache-Control': 'private, no-store',
           'X-Watermark-Cache': 'BYPASS',
           'X-Image-Source': source.sourceType,
           'X-Debug-Source-Meta': debugSourceMeta,
@@ -674,7 +759,7 @@ async function buildClientImage(request: NextRequest, context: RouteContext, hea
       headers: {
         'Content-Type': 'image/jpeg',
         'Content-Disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(filename)}`,
-        'Cache-Control': 'public, max-age=600',
+        'Cache-Control': 'private, no-store',
         'X-Watermark-Cache': 'MISS',
         'X-Image-Source': source.sourceType,
         'X-Debug-Source-Meta': debugSourceMeta,
