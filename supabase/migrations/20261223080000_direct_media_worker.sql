@@ -61,7 +61,11 @@ DECLARE n int; result text; target text;
 BEGIN
  PERFORM assert_worker();
  SELECT target_photo_id INTO target FROM public.upload_sessions WHERE id=sid AND status='processing' FOR UPDATE;
- IF NOT FOUND THEN RETURN 'stale'; END IF;
+ IF NOT FOUND THEN
+   IF EXISTS(SELECT 1 FROM receipts WHERE session_id=sid) THEN RETURN 'completed'; END IF;
+   UPDATE work SET token=NULL,deadline=NULL WHERE session_id=sid AND token=lease;
+   RETURN 'stale';
+ END IF;
  UPDATE work SET token=NULL,deadline=NULL,available=now()+make_interval(secs=>attempts*5)
  WHERE session_id=sid AND token=lease RETURNING attempts INTO n;
  IF NOT FOUND THEN RETURN 'stale'; END IF;
@@ -73,7 +77,7 @@ BEGIN
  END IF;
  RETURN result;
 END $$;
-CREATE FUNCTION snapflare_direct.claim(requested uuid DEFAULT NULL) RETURNS jsonb
+CREATE FUNCTION snapflare_direct.claim(requested uuid, free_bytes bigint) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,snapflare_direct AS $$
 DECLARE s public.upload_sessions%ROWTYPE; w work%ROWTYPE; lease uuid:=gen_random_uuid(); prefs jsonb;
 BEGIN
@@ -96,6 +100,12 @@ BEGIN
  WHERE u.status='uploaded' AND (requested IS NULL OR u.id=requested) AND j.available<=now() AND j.attempts<3
  ORDER BY u.created_at,u.id LIMIT 1 FOR UPDATE OF u SKIP LOCKED;
  IF NOT FOUND THEN RETURN NULL; END IF;
+ -- Don't spend a retry on temporary disk pressure. Oversize jobs must
+ -- still reach the bounded invalid-input handler instead of blocking the FIFO.
+ IF s.file_size_bytes BETWEEN 1 AND 1072693248 AND
+    s.file_size_bytes + (CASE WHEN s.file_name ~* '\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$' THEN 0 ELSE 134217728 END) <= 1072693248 AND
+    s.file_size_bytes + (CASE WHEN s.file_name ~* '\.(cr2|cr3|nef|arw|dng|raf|rw2|orf|pef|srw)$' THEN 0 ELSE 134217728 END) + 269484032 > coalesce(free_bytes,0)
+ THEN RETURN jsonb_build_object('pressure',true); END IF;
  SELECT visual_settings INTO prefs FROM public.projects WHERE id=s.project_id;
  UPDATE public.upload_sessions SET status='processing',processing_error=NULL WHERE id=s.id RETURNING * INTO s;
  UPDATE work SET token=lease,deadline=now()+interval '6 minutes',attempts=attempts+1,
@@ -175,7 +185,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA snapflare_direct FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA snapflare_direct FROM PUBLIC;
 RESET ROLE;
 GRANT USAGE ON SCHEMA snapflare_direct TO snapflare_media_worker;
-GRANT EXECUTE ON FUNCTION snapflare_direct.claim(uuid),snapflare_direct.fail(uuid,uuid,boolean),snapflare_direct.publish(uuid,uuid,jsonb,boolean) TO snapflare_media_worker;
+GRANT EXECUTE ON FUNCTION snapflare_direct.claim(uuid,bigint),snapflare_direct.fail(uuid,uuid,boolean),snapflare_direct.publish(uuid,uuid,jsonb,boolean) TO snapflare_media_worker;
 CREATE OR REPLACE FUNCTION public.snapflare_guard_upload_claim_v1()
 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN

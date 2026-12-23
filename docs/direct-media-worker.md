@@ -82,3 +82,24 @@ Linux release packaging, live grants, or a full production schema.
    R2 objects. The reverse 080000 script refuses rollback with work/receipts;
    reconcile them first. Never restore an older snapshot over later writes.
    Do not restart an older destructive overwrite path on outstanding jobs.
+
+## Service and remaining acceptance gates
+
+See ops/deploy/snapflare-media.service.example (not installed). Its PartOf
+and WantedBy bind stop/start to the existing release switch once explicitly
+enabled; a release with no worker file must not start this service. These are
+trial limits, not measurements. Confirm the node binary path, OS permissions,
+socket group and a narrow peer map, release readability and parent disk quota
+in staging. Point SCRATCH_ROOT (full name above) at a new child of
+/var/lib/snapflare-media, never at the StateDirectory itself. Do not give the
+worker access to the web environment. Validate with the actual Linux artifact
+and restart/rollback before approving production. In particular, SIGKILL,
+memory pressure and disk exhaustion on a shared 1 GiB host need a maintenance
+window. An exhausted scratch root must not be manually cleared while in use.
+
+On synthetic PG17 a competing process was refused, a lost lease recovered,
+a simulated 385 MiB available-space input did not spend an attempt, and an
+injected dropped reply **after** real SQL commit was reconciled via receipt.
+This is not a real disk-fill test. Failed/abandoned R2 staging cleanup still
+requires a reference-aware reconciler. The original, prior retouches and old
+registered files must never be treated as disposable staging.

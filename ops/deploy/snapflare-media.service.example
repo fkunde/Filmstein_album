@@ -1,0 +1,38 @@
+# Candidate only: provision dedicated OS user, socket peer mapping and
+# worker-only secrets first. Do not copy the full web application environment.
+[Unit]
+Description=Snapflare single media consumer
+After=postgresql.service filmstein-album.service
+PartOf=filmstein-album.service
+ConditionPathExists=/opt/filmstein_album/current/.next/standalone/.next/media-worker.cjs
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=snapflare-media
+Group=snapflare-media
+WorkingDirectory=/opt/filmstein_album/current/.next/standalone
+EnvironmentFile=/etc/filmstein_album/media-worker.env
+Environment=NODE_ENV=production MALLOC_ARENA_MAX=2 VIPS_CONCURRENCY=1
+ExecStart=/usr/bin/node --max-old-space-size=96 .next/media-worker.cjs
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+UMask=0077
+StateDirectory=snapflare-media
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+Nice=10
+CPUQuota=65%
+MemoryHigh=180M
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=filmstein-album.service

@@ -10,7 +10,7 @@ END $$;
 DROP FUNCTION public.snapflare_direct_ready();
 REVOKE EXECUTE ON FUNCTION public.snapflare_upload_claims_ready() FROM snapflare_restore_owner;
 DROP TRIGGER snapflare_direct_capture ON public.upload_sessions;
-DROP FUNCTION snapflare_direct.publish(uuid,uuid,jsonb,boolean),snapflare_direct.claim(uuid),snapflare_direct.fail(uuid,uuid,boolean),snapflare_direct.capture(),snapflare_direct.assert_worker(),snapflare_direct.live_ids(text);
+DROP FUNCTION snapflare_direct.publish(uuid,uuid,jsonb,boolean),snapflare_direct.claim(uuid,bigint),snapflare_direct.fail(uuid,uuid,boolean),snapflare_direct.capture(),snapflare_direct.assert_worker(),snapflare_direct.live_ids(text);
 DROP TABLE snapflare_direct.work,snapflare_direct.receipts;
 DROP SCHEMA snapflare_direct;
 CREATE OR REPLACE FUNCTION public.snapflare_guard_upload_claim_v1()

@@ -1,3 +1,8 @@
+Latest status: the dedicated direct-upload and watermark CLI now uses this
+budget. See [direct worker](direct-media-worker.md) for entry-point evidence
+and release gates. The earlier helper notes below do not describe the current
+integration. FTP, AI output delivery and full-size downloads are separate.
+
 # Media scratch budget — isolated candidate, not integrated
 
 This candidate adds `20261223050000_media_scratch_budget.sql`, private `snapflare_media_scratch` functions and a dedicated `snapflare_media_worker` NOINHERIT/NOBYPASSRLS login. It grants the role only schema usage, the three reservation functions and current-database connect; the table and private schema are not exposed through PostgREST. Apply only after the upload guard migrations and a reviewed backup. The migration deliberately refuses to overwrite an existing role or schema. No remote listener is added.

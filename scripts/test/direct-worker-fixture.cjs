@@ -1,5 +1,5 @@
-// Execute the actual bundled worker CLI. Only replace S3 transport, never pg,
-// Sharp, the filesystem or the database transaction.
+// Execute the actual bundled worker CLI. Simulate S3 and lost ACK after a real PG commit; use real
+// Sharp, filesystem operations and database transactions.
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
 const {Readable} = require('node:stream')
@@ -109,7 +109,11 @@ async function test(){
   assert.equal(child.status,1);assert.match(child.stdout,/busy/)
   assert.equal((await one('select status from upload_sessions where id=$1',[first])).status,'uploaded')
   // Simulate owner exit after claim, before it downloaded anything.
-  const lost=(await one('select snapflare_direct.claim($1) as job',[first])).job
+  const pressure=(await one('select snapflare_direct.claim($1,$2) as job',[first,385*1024*1024])).job
+  assert.ok(pressure.pressure)
+  assert.equal((await one('select attempts from snapflare_direct.work where session_id=$1',[first])).attempts,0)
+  assert.equal((await one('select status from upload_sessions where id=$1',[first])).status,'uploaded')
+  const lost=(await one('select snapflare_direct.claim($1,$2) as job',[first,2**31])).job
   await query('select pg_advisory_unlock(734992145::bigint)')
   await run(first,'idle')
   await query("update snapflare_direct.work set deadline=now()-interval '1 minute' where session_id=$1",[first])
@@ -141,7 +145,19 @@ async function test(){
   assert.deepEqual(await one('select original_file_id,retouched_file_id,is_published,metadata from photos'),pointers)
   assert.equal((await query('select * from project_events')).length,0)
   await query('alter table upload_sessions drop constraint fixture_failure')
-  await run(next,'completed')
+  const send=Client.prototype.query
+  let lostAck=false
+  Client.prototype.query=function(sql,...args){
+    const real=send.call(this,sql,...args)
+    if(typeof sql==='string' && sql.startsWith('select snapflare_direct.publish(')){
+      return real.then(()=>{lostAck=true;throw Error('response lost after COMMIT')})
+    }
+    return real
+  }
+  try { await run(next,'completed') } finally { Client.prototype.query=send }
+  assert.ok(lostAck)
+  assert.equal((await one('select status from upload_sessions where id=$1',[next])).status,'completed')
+  await run(next,'idle')
   assert.ok(replay>=5)
   const active=await live()
   assert.equal(active.length,3)

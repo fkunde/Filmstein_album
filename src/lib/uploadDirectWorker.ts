@@ -97,7 +97,9 @@ export function mediaDBClient() {
 }
 
 export async function processDirectUploadSession(client: Client, root: string, shutdown: AbortSignal, id?: string) {
-  const { rows } = await client.query('select snapflare_direct.claim($1) as job', [id ?? null])
+  const disk = await statfs(root)
+  const { rows } = await client.query('select snapflare_direct.claim($1,$2) as job', [id ?? null, Number(disk.bavail)*Number(disk.bsize)])
+  if (rows[0].job?.pressure) return 'pressure'
   const job: Job | null = rows[0].job
   if (!job) return 'idle'
   const s = job.session
