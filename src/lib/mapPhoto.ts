@@ -10,6 +10,12 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function firstValidTimestamp(...values: unknown[]): string {
+  return values.find((value): value is string =>
+    typeof value === "string" && Number.isFinite(Date.parse(value))
+  ) ?? "";
+}
+
 function fileSize(file: Record<string, unknown> | null) {
   return { width: Number(file?.width) || undefined, height: Number(file?.height) || undefined,
     bytes: Number(file?.file_size_bytes) || undefined }
@@ -102,7 +108,11 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     tag: toStringValue(row.tag),
     selected: false,
     capturedAt: toStringValue(asRecord(firstOriginalFile?.exif)?.captured_at) || undefined,
-    uploadedAt: toStringValue(displayActiveFile?.created_at) || toStringValue(latestOriginalFile?.created_at) || toStringValue(pendingUpload?.created_at) || toStringValue(row.updated_at),
+    // A photo's upload order is distinct from the creation time of its
+    // generated display file. Never sort a finished placeholder by render time.
+    uploadedAt: firstValidTimestamp(row.gallery_uploaded_at, metadata?.gallery_uploaded_at,
+      row.first_source_created_at, firstOriginalFile?.created_at, pendingUpload?.created_at,
+      latestOriginalFile?.created_at, displayActiveFile?.created_at, row.updated_at),
     status: toStringValue(row.status) || "1",
     photoStatus,
     colorLabel: toStringValue(row.color_label) || "none",
@@ -131,7 +141,7 @@ export function mapRowToPhoto(row: Record<string, unknown>) {
     clientMarkDetails,
     rating: metadata?.bridge_rejected===true ? -1 : Number(row.star_rating)||0,
     xmpLabel: toStringValue(metadata?.bridge_label),
-    sourceName: toStringValue(firstOriginalFile?.original_file_name) || fileName,
+    sourceName: toStringValue(firstOriginalFile?.original_file_name) || toStringValue(firstOriginalFile?.file_name) || toStringValue(pendingUpload?.file_name) || fileName,
     adminColorTags: typeof row.color_label==="string" && ["none","red","yellow","green","blue","purple"].includes(row.color_label)
       ? (row.color_label==="none"?[]:[row.color_label]) : adminColorTags,
     isPlaceholder: !thumbUrl && !displayUrl && !downloadUrl && Boolean(processingState),

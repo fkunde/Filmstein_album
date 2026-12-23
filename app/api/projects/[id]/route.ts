@@ -6,6 +6,7 @@ import { mapRowToProject } from '@/lib/mapProject'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { mapRowToPhoto } from '@/lib/mapPhoto'
+import { earliestSourceUpload } from '@/lib/photoGalleryOrder'
 import { getFirstVersionFiles, getFirstVersionNo, getLatestVersionFiles, getLatestVersionNo, groupPhotoFilesByVersion, type PhotoFileRow } from '@/lib/photoVersions'
 import { DeleteObjectCommand } from '@aws-sdk/client-s3'
 import { r2 } from '@/lib/r2/client'
@@ -328,6 +329,10 @@ export async function GET(req: Request, context: RouteContext) {
         star_rating: publishedOnly ? 0 : row.star_rating,
         color_label: publishedOnly ? null : row.color_label,
         metadata: publishedOnly ? null : row.metadata,
+        // Expose only the already-public upload date even when private
+        // metadata is stripped from shared album responses.
+        gallery_uploaded_at: (row.metadata as Record<string, unknown> | null)?.gallery_uploaded_at,
+        first_source_created_at: earliestSourceUpload(fileRows),
         admin_color_tags: publishedOnly ? [] : adminColorTagsByPhotoId.get(row.global_photo_id) ?? [],
         client_mark_count: clientMarkCounts.get(row.global_photo_id) ?? 0,
         client_mark_details: publishedOnly ? [] : clientMarkDetailsByPhotoId.get(row.global_photo_id) ?? [],

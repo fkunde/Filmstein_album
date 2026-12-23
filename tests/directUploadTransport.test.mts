@@ -15,3 +15,13 @@ test('complete is retried finitely, same session and no repeated PUT',async()=>{
 test('success response without persisted ACK fails',async()=>{
  await assert.rejects(runDirectUpload({init:async()=>reply(200,{sessionId:'same',status:'initiated',needsComplete:true}),put:async()=>{throw Error('unexpected')},complete:async()=>reply(200,{status:'initiated'}),sleep:async()=>{}}))
 })
+test('a concurrent unconfirmed exact transfer may become a confirmed duplicate on bounded replay',async()=>{
+ let tries=0
+ const result=await runDirectUpload({init:async()=>({ok:false,status:409,body:{code:++tries===1?'EXACT_UPLOAD_PENDING':'EXACT_DUPLICATE'}}),put:async()=>{throw Error('unexpected PUT')},complete:async()=>{throw Error('unexpected complete')},sleep:async()=>{}})
+ assert.equal(result,'duplicate');assert.equal(tries,2)
+})
+test('unconfirmed pending upload stays a recoverable conflict after finitely many checks',async()=>{
+ let tries=0
+ await assert.rejects(runDirectUpload({init:async()=>{tries++;return {ok:false,status:409,body:{code:'EXACT_UPLOAD_PENDING',error:'wait for confirmation'}}},put:async()=>{throw Error('unexpected PUT')},complete:async()=>{throw Error('unexpected complete')},sleep:async()=>{}}),/wait for confirmation/)
+ assert.equal(tries,3)
+})

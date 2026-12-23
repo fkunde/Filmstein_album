@@ -134,3 +134,23 @@ test('bursts never mix projects, folders or processing modes and retouch-only st
     ['one'],
   )
 })
+
+test('cancel waiting manual and auto jobs without touching active or other project; restart retains cancellation', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'snapflare-jobs-'))
+  t.after(() => rm(dir, {recursive:true,force:true}))
+  const queue=new PhotoJobQueue(dir)
+  await queue.add({...job,photoId:'auto'})
+  await queue.add({...job,photoId:'other',projectId:'other'})
+  await queue.addManual({projectId:'p',config:{} as never,forceRetouch:false,cull:false,retouch:true},[
+    {photoId:'first',folderId:null,originalId:'o1',displayId:'d1'},
+    {photoId:'active',folderId:null,originalId:'o2',displayId:'d2'},
+  ])
+  assert.deepEqual(await queue.cancelPending('p',new Set(['first','active','other']),new Set(['active'])),{cancelled:1,running:1})
+  assert.deepEqual(await queue.cancelPending('p',null,new Set(['active'])),{cancelled:1,running:1})
+  const restored=new PhotoJobQueue(dir);await restored.load()
+  assert.deepEqual(restored.pending('p').map(j=>j.photoId),['active'])
+  assert.deepEqual(restored.pending('other').map(j=>j.photoId),['other'])
+  assert.equal(restored.progress('p')[0].cancelled,1)
+  await restored.acknowledgeBatch(restored.pending('p'),{done:new Set(['active'])})
+  assert.equal(restored.pending('p').length,0)
+})

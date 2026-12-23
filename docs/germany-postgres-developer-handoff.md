@@ -38,3 +38,74 @@ Preserve the existing `ADMIN_SESSION_SECRET`, webhook and R2 credentials and
 session semantics; never log their values. Verify runtime environment sources
 and any build-time `NEXT_PUBLIC_*` inlining during a simulated deployment before
 release. Consult `docs/postgres-transition.md` for the existing transition details.
+
+## Production bridge correction (2026-12-23, PR #6)
+Release 56694a6 is deployed on Germany PostgreSQL. Eleven media migrations
+20261223010000 through 20261223110000 were applied after a verified fresh
+backup; media worker runs separately with CPU/memory/scratch bounds, GC stays
+dry-run, canonical backend ENV is persistent across release changes.
+
+A signed private PostgREST RPC returned PGRST202 despite both DB guard functions
+existing and returning true: PostgREST had an old schema cache. This rejected
+upload initiation before any upload rows or R2 objects were created. Reload
+the private bridge schema cache (NOTIFY pgrst, 'reload schema'; or on the
+existing Germany systemd service, SIGUSR1). Verify **through the actual
+private socket with the app's signed internal JWT** that both
+snapflare_direct_ready and snapflare_upload_claims_ready return HTTP 200
+and boolean true before opening a maintenance window to traffic. SQL-only
+checks are insufficient. Never disable the guard to get uploads working.
+
+The selection panel also returned 42501: the original Supabase
+client_selections migration grants only service_role, whereas this private
+bridge signs short-lived anon-role JWTs. Germany-only repair:
+ops/deploy/germany-client-selections-bridge.sql. It preserves RLS, requires
+the bridge session identity and signed JWT role claim, and grants only
+SELECT/INSERT/UPDATE (no DELETE). The bridge Unix socket is readable only
+by its dedicated OS identity and is not public; app-level project/share
+authorization still applies. Never install this script on hosted Supabase
+or expose PostgREST publicly. Rollback is the neighboring rollback file.
+Production verification: both readiness RPCs HTTP 200 true; actual selection
+fields query HTTP 200 empty array for the test project; no delete privilege.
+No customer photo or selection records were modified.
+
+### Production pressure test 2026-12-23 (56694a6)
+
+Actual multiple web batches, 356 acknowledged originals totaling 3,695 MiB
+(3.61 GiB), all 356 completed. No failed *accepted* upload sessions, OOM kills,
+database deadlocks or temporary database bytes. Before the bridge fix, the
+guard rejected a 308-file attempt before creating sessions; later duplicate
+attempts rejected by the active-claim guard are not counted as accepted jobs.
+Those duplicate preflight cases are covered by the follow-up candidate.
+
+Observed activity 14:29:00–14:48:14 UTC, first session 14:29:12, final session
+created 14:41:51, all originals acknowledged by the 14:42:10 sample and final
+render 14:48:11. Two lightweight probe files were joined by absolute timestamp,
+discarding the 11-second overlap; no probe restart of production services.
+VPS 1 vCPU, 954 MiB RAM. Samples for actual old 88-photo test span
+2026-12-22 21:08:36–21:17:24 UTC.
+
+| Metric | Old 88 | New 356 |
+|---|---:|---:|
+| Active sample window seconds | 528 | 1153 |
+| Photos/minute (including transfer overlap) | 10.0 | 18.5 |
+| Max simultaneous app + media cgroup MiB | 583 | 320.5 |
+| Minimum available system memory MiB | 43.6 | 110.8 |
+| Host CPU peak / mean (%) | 100 / 60.1 | 78.7 / 42.1 |
+| PG cgroup peak MiB | 85.3 | 88.9 |
+| DB transaction commits | 3518 | 10696 |
+| Tuples returned | 2405098 | 1172673 |
+| Physical block reads / cache hits | 137 / 262077 | 10 / 518991 |
+| Peak observed DB connections | 5 | 8 |
+| Cumulative swap-in/out MiB | 4066 / 3686 | 5203 / 5239 |
+| Scratch peak MiB | n/a | 25.5 |
+| Network peak RX/TX Mbit/s | 52.7 / 8.4 | 109.1 / 106.9 |
+
+The two batches differ in file count and sizes; rates are observational, not
+a controlled benchmark. App alone peaked at 142.8 MiB, worker at 180 MiB and
+65% CPU (intentional cap). Combined peak memory lower ~45%; tuples returned
+per accepted photo lower ~88%, swap-in per photo lower ~68%; absolute swap
+traffic remains substantial. Keep the CPU cap to preserve web/DB responsiveness.
+R2 remains authoritative, local scratch low and bounded. PostgreSQL not the
+primary bottleneck; avoid adding image traffic to the web process. The probe
+was stopped after the final drain; results are aggregates, no photos or
+credentials in this document.

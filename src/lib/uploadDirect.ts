@@ -95,7 +95,7 @@ export async function createPlaceholderPhoto(params: {
     customer_public_consent: params.customerPublicConsent ?? null,
     print_code: printCode,
     print_count: 0,
-    metadata: {...markMeta(params.bridge??{}),...buildPendingUploadMetadata({
+    metadata: {...markMeta(params.bridge??{}),gallery_uploaded_at: now,...buildPendingUploadMetadata({
       sessionId: params.sessionId,
       fileName: params.fileName,
       status: 'uploading',
@@ -135,18 +135,46 @@ export function buildUploadTempKey(params: { projectId: string; sessionId: strin
   return `uploads/${params.projectId}/${params.sessionId}/${sanitizeFileName(params.fileName)}`
 }
 
-type DuplicateMatch = { photo_id: string; version_no: number | null }
+type DuplicateMatch = {
+  photo_id: string | null
+  version_no: number | null
+  activeStatus?: 'initiated' | 'uploaded' | 'processing'
+}
+
+const activeStatuses = ['initiated', 'uploaded', 'processing']
+
+/** Active claims are read first, followed by canonical file rows. Publication
+ * commits the canonical rows atomically with removing the active claim. Thus
+ * a concurrent publication cannot vanish between these two reads. No image
+ * bytes, unbounded scans, or completed/failed session-history lookup. */
+async function activeChecksumMatches(projectId: string | null, checksums: string[]) {
+  const { data, error } = await supabase.from('upload_sessions')
+    .select('checksum_sha256, target_photo_id, matched_version_no, status')
+    .eq('project_id', projectId).in('checksum_sha256', checksums)
+    .in('status', activeStatuses).limit(1001)
+  if (error) throw error
+  const matches = new Map<string, DuplicateMatch>()
+  for (const row of data ?? []) if (row.checksum_sha256)
+    matches.set(row.checksum_sha256, {
+      photo_id: row.target_photo_id ?? null,
+      version_no: row.matched_version_no ?? null,
+      activeStatus: row.status,
+    })
+  return matches
+}
 
 /** A bounded bulk prefetch; null means cardinality exceeded and callers must fall back. */
 export async function prefetchUploadChecksums(projectId: string, checksums: string[]): Promise<Map<string, DuplicateMatch> | null> {
-  const { data, error } = await supabase.from('photo_files')
-    .select('checksum_sha256, photo_id, version_no, photos!photo_id!inner(project_id)')
+  const unique = [...new Set(checksums)]
+  const matches = await activeChecksumMatches(projectId, unique)
+  const { data, error, count } = await supabase.from('photo_files')
+    .select('checksum_sha256, photo_id, version_no, photos!photo_id!inner(project_id)', {count:'exact'})
     .is('processing_meta->>bin_id',null).eq('photos.project_id',projectId)
-    .in('checksum_sha256',[...new Set(checksums)]).limit(1001)
+    .in('checksum_sha256',unique).limit(1001)
   if(error) throw error
-  if((data?.length ?? 0)>=1001) return null
-  const matches = new Map<string, DuplicateMatch>()
-  for(const row of data ?? []) if(row.checksum_sha256 && !matches.has(row.checksum_sha256))
+  // Respect a PostgREST max-rows cap as well as our own limit.
+  if((data?.length ?? 0)>=1001 || (typeof count==='number' && count>(data?.length ?? 0))) return null
+  for(const row of data ?? []) if(row.checksum_sha256 && (!matches.has(row.checksum_sha256) || matches.get(row.checksum_sha256)?.activeStatus))
     matches.set(row.checksum_sha256,{photo_id:row.photo_id,version_no:row.version_no})
   return matches
 }
@@ -171,19 +199,34 @@ export async function analyzeUploadMetadata(params: {
   let duplicateFileRows: DuplicateMatch[]
   if(params.prefetchedDuplicate !== undefined) duplicateFileRows = params.prefetchedDuplicate ? [params.prefetchedDuplicate] : []
   else {
+    const active = await activeChecksumMatches(targetProjectId, [params.checksumSha256])
     const { data, error } = await supabase.from('photo_files')
       .select('photo_id, version_no, photos!photo_id!inner(project_id)')
       .is('processing_meta->>bin_id',null).eq('photos.project_id',targetProjectId)
       .eq('checksum_sha256',params.checksumSha256).limit(1)
     if(error) throw error
-    duplicateFileRows = data ?? []
+    const pending = active.get(params.checksumSha256)
+    duplicateFileRows = data?.length ? data : pending ? [pending] : []
   }
 
+  let duplicateState: UploadAnalysisResult['duplicateState']
   if (duplicateFileRows && duplicateFileRows.length > 0) {
-    matchedPhotoId = String(duplicateFileRows[0].photo_id)
-    matchedVersionNo = Number(duplicateFileRows[0].version_no) || null
-    classification = 'duplicate_original'
-    reason = 'exact checksum duplicate'
+    const match = duplicateFileRows[0]
+    matchedPhotoId = match.photo_id ?? null
+    matchedVersionNo = Number(match.version_no) || null
+    // An initiated claim has not acknowledged the original in R2; the other
+    // upload may fail. Never silently skip on this evidence alone.
+    if (match.activeStatus === 'initiated') {
+      classification = 'unknown'
+      reason = 'exact checksum upload in progress'
+      duplicateState = 'in_progress'
+      matchedPhotoId = null
+      matchedVersionNo = null
+    } else {
+      classification = 'duplicate_original'
+      reason = 'exact checksum duplicate'
+      duplicateState = match.activeStatus ? 'queued' : 'stored'
+    }
   } else if (embeddedPhotoId) {
     const { data: matchedPhoto, error: matchedPhotoError } = await supabase
       .from('photos')
@@ -250,5 +293,6 @@ export async function analyzeUploadMetadata(params: {
     normalizedBaseName,
     reason,
     nextVersionNo,
+    ...(duplicateState ? { duplicateState } : {}),
   }
 }

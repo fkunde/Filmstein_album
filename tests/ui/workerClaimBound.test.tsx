@@ -10,5 +10,24 @@ it('limits even chunked metadata before claiming and accepts ordinary worker req
  const image=new Request('http://local',{method:'POST',body:JSON.stringify({image_base64:'AAAA'})})
  expect((await POST(image)).status).toBe(400);expect(calls).not.toHaveBeenCalled()
  const good=new Request('http://local',{method:'POST',headers:{'x-snapflare-protocol':'r2-v2'},body:JSON.stringify({workerName:'fixture',engineVersion:'1'})})
- expect((await POST(good)).status).toBe(200);expect(calls).toHaveBeenCalledWith('fixture','1','identity')
+ const result = await POST(good)
+ expect(result.status).toBe(200);expect(calls).toHaveBeenCalledWith('fixture','1','identity',3)
+ expect(await result.json()).toMatchObject({success:true,job:null,capabilities:{retouchBatchSizeMax:12}})
+})
+
+it('negotiates bounded integer batch size; malformed values never reach the queue',async()=>{
+ calls.mockClear()
+ const request=(retouchBatchSize:unknown)=>new Request('http://local',{method:'POST',
+  headers:{'x-snapflare-protocol':'r2-v2'},
+  body:JSON.stringify({workerName:'fixture',engineVersion:'1',retouchBatchSize})})
+ for(const size of [0,13,-1,1.5,'12',null,[],{},true]){
+  expect((await POST(request(size))).status).toBe(400)
+ }
+ expect(calls).not.toHaveBeenCalled()
+ for(const size of [1,3,12]){
+  const result=await POST(request(size))
+  expect(result.status).toBe(200)
+  expect(calls).toHaveBeenLastCalledWith('fixture','1','identity',size)
+  expect(await result.json()).toMatchObject({capabilities:{retouchBatchSizeMax:12}})
+ }
 })

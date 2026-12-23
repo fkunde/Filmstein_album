@@ -38,10 +38,11 @@ interface PhotoPreviewModalProps {
   project?: Project | null;
   onToggleClientMark?: (photo: Photo) => Promise<void> | void;
   onRemoveClientMark?: (photo: Photo, viewerSessionId: string) => Promise<void> | void;
+  aiEngineOnline?: boolean;
   onAiRetouchChanged?: () => Promise<void> | void;
 }
 
-const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onToggleSelect, onToggleAdminColorTag, projectId, printPreviewPhotoIds = [], initialIndex, open, onClose, onDeleteCurrent, onDeleteAllVersions, onTogglePublish, onMarkPrinted, clientDownloadMode = false, project = null, onToggleClientMark, onRemoveClientMark, onAiRetouchChanged }: PhotoPreviewModalProps) => {
+const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onToggleSelect, onToggleAdminColorTag, projectId, printPreviewPhotoIds = [], initialIndex, open, onClose, onDeleteCurrent, onDeleteAllVersions, onTogglePublish, onMarkPrinted, clientDownloadMode = false, project = null, onToggleClientMark, onRemoveClientMark, aiEngineOnline = false, onAiRetouchChanged }: PhotoPreviewModalProps) => {
   const tr = useTranslator();
   const { toast } = useToast();
   const [currentId,setCurrentId]=useState(photos[initialIndex]?.id);
@@ -406,7 +407,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
   return createPortal(
     <div
       data-immersive={immersive}
-      className="fixed inset-0 z-[1000] flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-black/95 backdrop-blur-md"
+      role="dialog" aria-modal="true" className="fixed inset-0 z-[1000] flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-black/95 backdrop-blur-md"
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
@@ -501,7 +502,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               {aiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
               <span className="hidden sm:inline">{tr("Revert original")}</span>
             </Button>
-          ) : (
+          ) : aiEngineOnline ? (
             <Button
               size="sm"
               variant="ghost"
@@ -516,7 +517,7 @@ const PhotoPreviewModal = ({ photos, editReview,onExclude,selectedIds=[], onTogg
               {aiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
               <span className="hidden sm:inline">{tr("AI Retouch")}</span>
             </Button>
-          )
+          ) : null
         )}
         {clientDownloadMode && onToggleClientMark ? (
           <Button

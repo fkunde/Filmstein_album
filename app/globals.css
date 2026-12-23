@@ -132,6 +132,20 @@
     @apply bg-gallery-paper text-gallery-ink font-sans;
     text-rendering: optimizeLegibility;
   }
+  /* Native/custom modal dialogs must never scroll the gallery behind them.
+     Stable scrollbar gutter also prevents the layout shifting on open/close. */
+  html { scrollbar-gutter: stable; }
+  html:has(dialog:modal, [role="dialog"][aria-modal="true"]),
+  body:has(dialog:modal, [role="dialog"][aria-modal="true"]) {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  :where(dialog:modal, [role="dialog"][aria-modal="true"]),
+  :where(dialog:modal, [role="dialog"][aria-modal="true"]) :where(.overflow-y-auto,.overflow-x-auto,.overflow-auto) {
+    overscroll-behavior: contain;
+  }
+
 
   * {
     @apply border-border;
@@ -475,3 +489,6 @@
   .sf-gallery-fade { animation: sf-gallery-fade 360ms var(--ease-out-studio) both; }
   .sf-skeleton { animation: sf-shimmer 1.5s ease-in-out infinite; }
 }
+
+/* Toasts over native dialogs enter the same top layer. Reset popover UA insets. */
+.sf-toast-stack:popover-open { margin: 0; border: 0; background: transparent; bottom: auto; width: auto; max-width: none; overflow: visible; }

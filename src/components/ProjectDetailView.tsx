@@ -48,7 +48,8 @@ import LivePanel from "./LivePanel";
 import BlinkPanel from "./BlinkPanel";
 import AiRetouchPanel from "./AiRetouchPanel";
 import UploadPanel from "@/components/UploadPanel";
-import WatermarkProgress from "@/components/WatermarkProgress";
+import { getWatermarkVersionSignature } from "@/lib/clientWatermark";
+import PhotoProcessingProgress from "@/components/PhotoProcessingProgress";
 import ProjectEditDialog from "@/components/ProjectEditDialog";
 import ShareModal from "@/components/ShareModal";
 import PrintQueuePanel from "@/components/PrintQueuePanel";
@@ -59,6 +60,7 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/ToastProvider";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { buildActiveFilterChips } from "@/lib/uxHelpers";
+import { sortGalleryPhotos } from "@/lib/photoGalleryOrder";
 import { countAiCullFilters, matchesAiCullFilter, type AiCullFilter } from "@/lib/aiCullDisplay";
 
 
@@ -214,6 +216,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [deleteFoldersConfirmOpen, setDeleteFoldersConfirmOpen] = useState(false);
   const [deletingFolders, setDeletingFolders] = useState(false);
   const aiRetouchTriggerRef = useRef<((mode?: "screen" | "edit") => void) | null>(null);
+  const [aiEngineOnline, setAiEngineOnline] = useState(false);
+  useEffect(() => { setAiEngineOnline(false); }, [projectId]);
   const [pendingAI, setPendingAI] = useState<string[]>([]);
   const { toast } = useToast();
 
@@ -457,15 +461,8 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
 
   const publishedCount = filteredPhotos.filter(p => p.isPublished).length;
   const displayPhotos = useMemo(() => {
-    let list = filteredPhotos.filter(p => publishFilter === "all" || Boolean(p.isPublished) === (publishFilter === "published"));
-    const mul = sortDir === "asc" ? 1 : -1;
-    list = [...list].sort((a, b) => {
-      if (sortKey === "name") return mul * a.fileName.localeCompare(b.fileName);
-      const ta = new Date(a.uploadedAt || 0).getTime();
-      const tb = new Date(b.uploadedAt || 0).getTime();
-      return mul * (ta - tb);
-    });
-    return list;
+    const list = filteredPhotos.filter(p => publishFilter === "all" || Boolean(p.isPublished) === (publishFilter === "published"));
+    return sortGalleryPhotos(list, sortKey, sortDir);
   }, [filteredPhotos, publishFilter, sortKey, sortDir]);
 
   const selectedPhotoIds = useMemo(()=>new Set(displayPhotos.filter(p=>selection.has(p.id)).map(p=>p.id)),[selection,displayPhotos]);
@@ -1380,7 +1377,6 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   }`}
                   aria-hidden="true"
                 />
-      {project && <WatermarkProgress projectId={project.id} /> }
                 {isProjectPaused ? tr("Access paused") : isProjectLive ? tr("Client gallery open") : tr("No published photos")}
               </span>
             ) : null}
@@ -1509,6 +1505,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     groupName={activeAlbumTitle}
                     strategy={publishStrategy(project.visual_settings)}
                     onPending={setPendingAI}
+                    onOnlineChange={setAiEngineOnline}
                     selectedIds={Array.from(selectedPhotoIds)}
                     onRefresh={refreshPhotos}
                     openTriggerRef={aiRetouchTriggerRef}
@@ -1721,9 +1718,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                     </>
                   )}
                 </div>
-                <h2 className="mt-1 truncate text-2xl font-semibold leading-tight tracking-[-0.03em] text-gallery-ink sm:text-[1.75rem]">
-                  {activeAlbumTitle}
-                </h2>
+                <div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <h2 className="min-w-0 truncate text-2xl font-semibold leading-tight tracking-[-0.03em] text-gallery-ink sm:text-[1.75rem]">{activeAlbumTitle}</h2>
+                  {showMeta && project && <PhotoProcessingProgress key={projectId} projectId={projectId} photos={photos} paused={polling.paused} watermarkEnabled={project.visual_settings?.watermark?.enabled === true} watermarkSignature={getWatermarkVersionSignature(project)} />}
+                </div>
               </div>
 
               <button
@@ -2129,7 +2127,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   <span>{publishing ? tr("Publishing…") : tr("Publish")}</span>
                 </button>
 
-                {showMeta ? (
+                {showMeta && aiEngineOnline ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -2169,10 +2167,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                       role="menu"
                       className="sf-dialog-in absolute right-0 bottom-full mb-2 max-h-[60dvh] w-56 overflow-y-auto rounded-md border border-gallery-line bg-gallery-surface p-1.5 text-gallery-ink shadow-float"
                     >
-                      <button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
+                      {aiEngineOnline && <button type="button" role="menuitem" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-sm hover:bg-gallery-paper-deep"
                         onClick={() => {setBatchMoreOpen(false); aiRetouchTriggerRef.current?.("screen")}}>
                         <SlidersHorizontal size={16}/>{tr("AI culling")}
-                      </button>
+                      </button>}
                 <button
                   type="button"
                   onClick={() => { setBatchMoreOpen(false); void handleBatchPublish(false); }}
@@ -2364,6 +2362,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 printPreviewPhotoIds={printPreviewPhotoIds}
                 onOpenPrint={handleOpenPrint}
                 onMarkPrinted={handleMarkPrinted}
+                aiEngineOnline={aiEngineOnline}
                 onAiRetouchChanged={refreshPhotos}
               />
             ) : (
@@ -2435,7 +2434,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             if (e.target === e.currentTarget && !deletingFolders) setManageFoldersOpen(false);
           }}
         >
-          <div className="sf-dialog-in flex w-full max-w-2xl flex-col rounded-lg border border-gallery-line bg-gallery-surface shadow-float">
+          <div role="dialog" aria-modal="true" aria-label={tr("Manage groups")} className="sf-dialog-in flex w-full max-w-2xl flex-col rounded-lg border border-gallery-line bg-gallery-surface shadow-float">
             <div className="flex items-center justify-between border-b border-gallery-line px-6 py-4">
               <div>
                 <h2 className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">{tr("Manage groups")}</h2>

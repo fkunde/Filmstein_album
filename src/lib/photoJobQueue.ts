@@ -31,6 +31,7 @@ type ManualRun = ManualOptions & {
   total: number
   skipped: number
   failed: number
+  cancelled?: number
   jobs: PhotoJob[]
 }
 
@@ -39,6 +40,12 @@ export type BatchResult = {
   skipped?: Set<string>
   terminal?: boolean
   offline?: boolean
+}
+
+export const RETOUCH_BATCH_DEFAULT = 3
+export const RETOUCH_BATCH_MAX = 12
+export function isRetouchBatchSize(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= RETOUCH_BATCH_MAX
 }
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
@@ -132,8 +139,8 @@ export class PhotoJobQueue {
   }
 
   progress(projectId: string) {
-    return (this.runs.get(projectId) ?? []).map(({ id, total, skipped, failed, jobs, cull, retouch }) => ({
-      id, total, skipped, failed, cull, retouch, remaining: jobs.length,
+    return (this.runs.get(projectId) ?? []).map(({ id, total, skipped, failed, cancelled, jobs, cull, retouch }) => ({
+      id, total, skipped, failed, cancelled: cancelled ?? 0, cull, retouch, remaining: jobs.length,
     }))
   }
 
@@ -147,6 +154,34 @@ export class PhotoJobQueue {
     return uploads.concat(runs.flatMap(run => run.jobs))
   }
 
+  /** Remove only jobs selected by the caller and not currently leased. Never
+   * touch photos, R2 or publication state. The caller serializes claims with
+   * cancellation and supplies the durable active photo set. */
+  async cancelPending(projectId: string, ids: ReadonlySet<string> | null, active: ReadonlySet<string>) {
+    await this.load()
+    return this.commit(async () => {
+      const matches = (j: PhotoJob) => j.projectId === projectId && (!ids || ids.has(j.photoId))
+      const selected = this.pending(projectId).filter(matches)
+      const removable = (j: PhotoJob) => matches(j) && !active.has(j.photoId)
+      let cancelled = 0
+      const runs = this.runs.get(projectId) ?? []
+      const next = runs.map(run => {
+        const jobs = run.jobs.filter(j => !removable(j))
+        const count = run.jobs.length - jobs.length
+        cancelled += count
+        return count ? {...run, jobs, cancelled: (run.cancelled ?? 0) + count} : run
+      })
+      if (next.some((run, i) => run !== runs[i])) await this.saveRuns(projectId, next)
+      for (const [k, job] of this.jobs.entries()) {
+        if (!removable(job)) continue
+        await rm(join(this.directory, k + '.json'), {force: true})
+        this.jobs.delete(k)
+        cancelled++
+      }
+      return {cancelled, running: selected.filter(j => active.has(j.photoId)).length}
+    })
+  }
+
   hasFollowingFrames(batch:PhotoJob[]) {
     const first=batch[0]
     return first?.cull && this.pending(first.projectId).some(j=>j.cull && j.folderId===first.folderId &&
@@ -154,7 +189,8 @@ export class PhotoJobQueue {
   }
 
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
-  batch(now: number, excludeKeys?: ReadonlySet<string>) {
+  batch(now: number, excludeKeys?: ReadonlySet<string>, retouchBatchSize = RETOUCH_BATCH_DEFAULT) {
+    const retouchLimit = isRetouchBatchSize(retouchBatchSize) ? retouchBatchSize : RETOUCH_BATCH_DEFAULT
     const pending=this.pending()
     const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId])
     // Do not hand a later page of the same burst stream to another poller.
@@ -170,7 +206,7 @@ export class PhotoJobQueue {
     for (const j of due) {
       const id = stream(j)
       const group = groups.get(id) ?? []
-      if (group.length < (j.runId && !j.cull ? 3 : 14)) group.push(j)
+      if (group.length < (j.cull ? 14 : retouchLimit)) group.push(j)
       groups.set(id, group)
     }
     // Alternate ready work so a large manual selection does not block live uploads.
@@ -210,9 +246,9 @@ export class PhotoJobQueue {
     await this.saveRuns(projectId, [...retained, next])
   }
 
-  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now()): Promise<PhotoJob[]> {
+  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now(), retouchBatchSize = RETOUCH_BATCH_DEFAULT): Promise<PhotoJob[]> {
     await this.load()
-    const batch = this.batch(now, excludeKeys)
+    const batch = this.batch(now, excludeKeys, retouchBatchSize)
     if (batch.length) this.lastWasManual = Boolean(batch[0].runId)
     return batch
   }

@@ -70,10 +70,18 @@ export async function POST(req: Request) {
         return Response.json({success:true,data:{sessionId:requestId,status:'initiated',uploadUrl,method:'PUT',headers:{'Content-Type':mimeType}}})
       }
     }
-    const normalizedAnalysis = await analyzeUploadMetadata({projectId,fileName,checksumSha256})
-    if (normalizedAnalysis.reason === 'exact checksum duplicate') {
-      return Response.json({success:false,code:'EXACT_DUPLICATE'}, {status:409})
+    const exactOverlapReply = (analysis: Awaited<ReturnType<typeof analyzeUploadMetadata>>) => {
+      if (analysis.reason === 'exact checksum duplicate') {
+        return Response.json({success:false,code:'EXACT_DUPLICATE',duplicateState:analysis.duplicateState ?? 'stored'}, {status:409})
+      }
+      if (analysis.duplicateState === 'in_progress') {
+        return Response.json({success:false,code:'EXACT_UPLOAD_PENDING',error:'The identical file is currently transferring. Retry when it is confirmed.'}, {status:409})
+      }
+      return null
     }
+    const normalizedAnalysis = await analyzeUploadMetadata({projectId,fileName,checksumSha256})
+    const duplicateReply = exactOverlapReply(normalizedAnalysis)
+    if (duplicateReply) return duplicateReply
     if (body.nameDecision === 'version' && (!body.expectedPhotoId || normalizedAnalysis.matchedPhotoId !== body.expectedPhotoId)) {
       return Response.json({success:false,error:'Review the matching original before uploading.'},{status:409})
     }
@@ -150,11 +158,17 @@ export async function POST(req: Request) {
 
     if (insertError || !insertedSession) {
       if (insertError?.code === '23505') {
-        if(insertError.message === 'checksum already exists') return Response.json({success:false,code:'EXACT_DUPLICATE'},{status:409})
         if(requestId) {
           const {data: same}=await supabase.from('upload_sessions').select('id,created_by_admin_user_id').eq('id',requestId).maybeSingle()
           if(same?.created_by_admin_user_id===auth.id) return Response.json({success:false,code:'SESSION_INITIALIZING',error:'Upload session is initializing'}, {status:409})
         }
+        // The atomic claim may race the analysis. Re-read the exact checksum
+        // before deciding it is safe to skip; a different hash targeting the
+        // same photo remains an actual conflict. Do not equate any 23505
+        // (including a merely initiated claim) with a durable duplicate.
+        const current = await analyzeUploadMetadata({projectId,fileName,checksumSha256})
+        const overlapReply = exactOverlapReply(current)
+        if(overlapReply) return overlapReply
         return Response.json({ success: false, code: 'UPLOAD_CONFLICT', error: 'An overlapping upload is already in progress. Try again after it completes.' }, { status: 409 })
       }
       return Response.json({ success: false, error: 'Failed to create upload session' }, { status: 500 })

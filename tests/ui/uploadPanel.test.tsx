@@ -109,3 +109,26 @@ describe('real UploadPanel through init/complete route handlers with fake DB and
   console.log(`synthetic files=${count} peakPUT=${state.peak} PUTs=${state.puts} durableACK=${count-1}`)
  },45000)
 })
+
+it('appends new files while transfer is active, checks hashes and skips exact duplicate without restarting slots',async()=>{
+ const initial=Array.from({length:6},(_,i)=>new NodeFile([`append-original-${i}`],`append-original-${i}.jpg`,{type:'image/jpeg'})) as unknown as File[]
+ const done=vi.fn()
+ const view=render(<UploadPanel open projectId="00000000-0000-4000-8000-000000000001" projectName="Append fixture" initialFiles={initial} onClose={()=>{}} onUploadDone={done}/>)
+ const button=await screen.findByRole('button',{name:/Upload photos · 6/},{timeout:20000})
+ await waitFor(()=>expect((button as HTMLButtonElement).disabled).toBe(false))
+ fireEvent.click(button)
+ await waitFor(()=>expect(state.active).toBeGreaterThan(0))
+ expect(screen.getByRole('button',{name:'Add photos'})).toBeTruthy()
+ const input=view.container.querySelector('input[type=file]')!
+ const additions=[
+  new NodeFile(['append-new-a'],'append-new-a.jpg',{type:'image/jpeg'}),
+  new NodeFile(['append-original-0'],'renamed-duplicate.jpg',{type:'image/jpeg'}),
+  new NodeFile(['append-new-b'],'append-new-b.jpg',{type:'image/jpeg'}),
+ ] as unknown as File[]
+ fireEvent.change(input,{target:{files:additions}})
+ await waitFor(()=>expect(done).toHaveBeenCalledWith(8,''),{timeout:20000})
+ expect(state.peak).toBeLessThanOrEqual(5)
+ expect(state.sessions.size).toBe(8)
+ expect([...state.sessions.values()].some(s=>s.file_name==='renamed-duplicate.jpg')).toBe(false)
+ expect(screen.queryByText(/Checked 9/)).toBeNull()
+},35000)

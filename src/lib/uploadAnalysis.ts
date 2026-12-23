@@ -11,6 +11,8 @@ export type UploadAnalysisResult = {
   normalizedBaseName: string
   reason: string
   nextVersionNo: number | null
+  /** Queued bytes are acknowledged; in_progress is an unconfirmed claim. */
+  duplicateState?: 'stored' | 'queued' | 'in_progress'
 }
 
 const GLOBAL_PHOTO_ID_RE = /GP-[A-Z0-9]{12,}/i

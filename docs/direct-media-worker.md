@@ -216,3 +216,33 @@ cannot be safely decoded fail the job. No implicit downgrade of resolution.
   signed GET SHA, mismatched ETag DELETE (412), matching ETag DELETE and HEAD 404.
   Only this synthetic object was touched; no user data was read or removed.
   Keep actual GC in dry-run until the operator explicitly enables it.
+
+### AI queue controls (candidate, not deployed)
+The gallery only offers manual AI culling/retouch when the authenticated Mac
+worker heartbeat is online; the server also rejects manual enqueue offline.
+Revert-original and queue/worker management remain accessible. The queue lists
+waiting and leased items for the current project. Cancel one or clear currently
+waiting tasks; running leases and photos/R2/publication state are not modified.
+New uploads can introduce fresh automatic tasks. A private, read-only
+snapflare_ai.active_photos(uuid) function in migration 20261223120000 protects
+durable leases across web restarts; apply and verify it before deploying this
+candidate. Claim and cancellation share a server lock. Rollback removes only
+this function after rolling back the candidate application.
+### Duplicate preflight and active uploads
+
+The admin upload analysis checks exact SHA-256 against both the existing canonical
+file rows and active upload sessions, scoped to the current project. No image
+download or full-album scan is required. An `uploaded` or `processing` claim has
+an acknowledged transfer, so a second selection is skipped as an already-queued
+duplicate. An `initiated` claim has not acknowledged the original; it is shown as
+an in-progress overlap for retry rather than silently discarding the new
+selection. Failed and completed-only session history are not evidence of an
+existing file; completed uploads are checked via their live file rows.
+
+The direct init route rechecks the exact hash after an atomic claim conflict.
+Only a confirmed exact duplicate gets `EXACT_DUPLICATE`. An unconfirmed transfer
+gets `EXACT_UPLOAD_PENDING` and bounded retry, while a different hash targeting
+the same photo remains an explicit conflict. The existing unique index and
+transactional claim guard are unchanged. Same-name, different-content matches are
+never treated as exact duplicates, and ambiguous original filenames still
+require an explicit decision.
