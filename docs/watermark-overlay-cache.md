@@ -39,3 +39,21 @@ job-concurrency change.
   cached 2,219 ms wall / 2,291 ms CPU (7% wall / 8% CPU improvement in this
   fixture). Identical output SHA-256, one retained overlay of 227,615 bytes.
   Benchmark is local instrumentation, not a production VPS pressure test.
+
+## Production baseline before prepared-overlay optimization
+
+2026-12-23 15:55:46–16:06:06 CET (current release 56694a6). User enabled
+watermark on the 356-photo album from earlier upload stress test. All 356
+current-generation jobs completed without failure in 619.27 seconds, about
+34.5 photos/minute. Probe activity window 624 seconds, peak/mean host CPU
+61.1/47.5%; media worker peak/mean CPU 57.3/44.78%, web peak/mean CPU
+4.1/0.33%; peak simultaneous Web+media 313.5 MiB, minimum available 106 MiB,
+PG peak 94.5 MiB, scratch peak 1.33 MiB, no OOM or deadlocks. Cumulative
+swap-in/out 5646/5536 MiB remains substantial. R2 traffic measured 231.7 MiB RX,
+235.4 MiB TX, peaks 9.0/7.5 Mbit/s, consistent with rendering existing
+display variants rather than redownloading the 3.61 GiB originals. PostgreSQL
+3447 commits, 0 rollback, 653173 tuples returned, 0 physical reads/200117
+buffer hits, max observed 8 connections. Probe stopped after final drain.
+These are aggregate observational metrics only; re-test a comparable album
+after the prepared overlay cache is deployed. The local synthetic benchmark
+is not a substitute for production measurement.
