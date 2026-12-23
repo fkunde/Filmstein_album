@@ -20,6 +20,17 @@ export class BoundedBufferCache<T extends { buffer: Buffer; expiresAt: number }>
     for (const [key, entry] of this.entries) if (entry.expiresAt <= now) this.remove(key)
   }
 
+  /** Release obsolete generations immediately instead of waiting for TTL/LRU. */
+  deleteWhere(predicate: (entry: T, key: string) => boolean): void {
+    this.prune(Date.now())
+    for (const [key, entry] of this.entries) if (predicate(entry, key)) this.remove(key)
+  }
+
+  stats(): { entries: number; bytes: number } {
+    this.prune(Date.now())
+    return { entries: this.entries.size, bytes: this.bytes }
+  }
+
   get(key: string): T | undefined {
     this.prune(Date.now())
     const entry = this.entries.get(key)
