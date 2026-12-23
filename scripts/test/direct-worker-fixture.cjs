@@ -18,7 +18,8 @@ S3Client.prototype.send = async function(cmd) {
     if(rejectDisplay && x.Key.includes('/display/')) throw Error('fixture connection lost')
     if(objects.has(x.Key)){replay++;throw Object.assign(Error('replay'),{$metadata:{httpStatusCode:412}})}
     const parts=[]
-    for await(const part of x.Body) parts.push(part)
+    if(Buffer.isBuffer(x.Body))parts.push(x.Body)
+    else for await(const part of x.Body) parts.push(part)
     const bytes=Buffer.concat(parts)
     assert.equal(bytes.length,x.ContentLength)
     assert.equal(sha(bytes),Buffer.from(x.ChecksumSHA256,'base64').toString('hex'))
@@ -95,6 +96,60 @@ async function run(id,expected){
 async function live(){
   return query(`select id,branch_type,object_key from photo_files where processing_meta->>'bin_id' is null order by branch_type`)
 }
+// Exercise the old multipart endpoint itself, not just its direct-session helper.
+async function legacyOverwrite(bytes){
+ const {buildSync}=require('esbuild')
+ const js=buildSync({entryPoints:['app/api/upload/route.ts'],platform:'node',bundle:true,format:'cjs',write:false,
+   external:['sharp','@aws-sdk/client-s3','@/lib/*']}).outputFiles[0].text
+ const module={exports:{}}
+ const id=crypto.randomUUID()
+ await query('insert into admin_users values($1)',[id])
+ let authorized=false
+ const db={from(t){
+  const filter={};let change
+  assert.ok(['photos','upload_sessions'].includes(t))
+  return {select(){return this},eq(k,v){filter[k]=v;return this},update(data){change=data;return this},
+    async maybeSingle(){
+      if(t==='photos')return {data:await one('select global_photo_id,project_id from photos where global_photo_id=$1',[filter.global_photo_id])}
+      assert.equal(change.status,'uploaded');assert.equal(filter.status,'initiated')
+      return {data:await one("update upload_sessions set status='uploaded' where id=$1 and status='initiated' returning status",[filter.id])}
+    }}
+ }}
+ const mocks={
+  '@/lib/auth/session':{requireAdminApiAuth:async()=>({username:'fixture',id})},
+  '@/lib/auth/projectPermissions':{getProjectPermissionContext:async(_a,p)=>({canManageProject:authorized&&p===project})},
+  '@/lib/folderSettings':{resolveUploadFolderByPrefix:async()=>({folderId:null})},
+  '@/lib/uploadClaimReadiness':{uploadClaimsReady:async direct=>direct},
+  '@/lib/r2/client':{r2:new S3Client({region:'auto'})},
+  '@/lib/supabase/server':{supabase:db,createScopedLegacyClaimClient(scope){
+    assert.deepEqual(scope,{projectId:project,photoId:photo,checksum:sha(bytes),directOverwrite:true})
+    return {from:t=>({insert:async ([data])=>{
+      assert.equal(t,'upload_sessions')
+      const names=Object.keys(data)
+      assert.ok(names.every(k=>/^[a-z_0-9]+$/.test(k)))
+      await query('insert into upload_sessions('+names.join(',')+') values('+names.map((_,n)=>'$'+(n+1)).join(',')+')',Object.values(data))
+      return {error:null}
+    }})}
+  }}
+ }
+ new Function('module','exports','require',js)(module,module.exports,k=>mocks[k]??(k.startsWith('@/lib/')?{}:require(k)))
+ const send=()=>{
+   const form=new FormData()
+   form.set('photoId',photo);form.set('projectId',project);form.set('uploadCategory','overwrite-original')
+   form.set('file',new File([bytes],'test.jpg',{type:'image/jpeg'}))
+   return module.exports.POST(new Request('https://fixture.invalid/api/upload',{method:'POST',body:form}))
+ }
+ const baseline=await live()
+ assert.equal((await send()).status,403)
+ authorized=true
+ const response=await send()
+ assert.equal(response.status,202)
+ const result=await response.json()
+ assert.equal(result.status,'uploaded')
+ assert.deepEqual(await live(),baseline)
+ return result.sessionId
+}
+
 async function gcChecks(old,current,sid){
  const app=process.argv.slice(), savedSend=S3Client.prototype.send
  const savedAccount=process.env.R2_ACCOUNT_ID
@@ -246,7 +301,7 @@ async function test(){
   const signed=await upload(before,true)
   await query("delete from upload_sessions where id=$1",[signed])
   await query("reset request.jwt.claims")
-  const next=await upload(after,true)
+  const next=await legacyOverwrite(after)
   rejectDisplay=true
   await run(next,'uploaded')
   assert.deepEqual(await live(),old)

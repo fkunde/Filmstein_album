@@ -123,3 +123,30 @@ unknown marker structure, mismatched edge or original-size/retouch mode goes thr
 Sharp with autorotation instead. The direct worker still creates the thumb and
 publishes the display through the regular watermark and permission paths. Files that
 cannot be safely decoded fail the job. No implicit downgrade of resolution.
+
+## Compatibility gates before switching
+
+* Standard FTP and multipart new/version submissions keep their synchronous route;
+  their asset object keys are now immutable per claim. Failed or ambiguous legacy
+  inserts are retained for review, not deleted. Managers are checked against the
+  resolved project. Test the actual clients before release.
+* The exceptional multipart `uploadCategory=overwrite-original` must specify an
+  existing image target (photoId or a recognized embedded ID) and have manager
+  credentials. The FTP internal ingest token cannot authorize a replacement.
+  The response is **202 uploaded**, not a synchronous 200 display URL. Poll
+  GET /api/upload/direct/sessions/{sessionId} for completed/failed with a bound;
+  do not retry an uncertain response blindly. RAW-only overwrites are not safe.
+  Use direct transfers for large images. The fixture posts an actual multipart
+  Request, rejects missing project management permission, then tests processing
+  failure and later atomic success with all previous objects preserved.
+* The direct Web flow still uses init/PUT/complete. The internal process endpoint
+  now authenticates and returns 202/external, not synchronous processing. Verify
+  the daemon is active before reopening uploads. Blink's existing blink_claim
+  reconciliation picks up eligible new displays (up to three minutes); it is not
+  dependent on the old in-process enqueue hint. Check a paired test project.
+* AI r2-v2 deliberately retires binary preview and worker proxy, requires a new
+  Mac worker, and makes single-photo edits asynchronous. See ios-ai-retouch-api.md.
+* Use [media-gc.md](media-gc.md) for migration 11 and dry-run only. Rollback
+  order is 11, 10, 09 then earlier dependencies, only when each precondition
+  allows it; otherwise leave durable schema and disable consumers. Never roll back
+  to a client that could pre-delete existing versions or reactivate a web AI proxy.
