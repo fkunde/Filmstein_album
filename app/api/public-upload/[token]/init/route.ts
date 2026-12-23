@@ -1,3 +1,4 @@
+import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
 import { PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
@@ -36,6 +37,7 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
       ? (body?.customerPublicConsent === false ? false : body?.customerPublicConsent === true ? true : folder.settings.customer_upload.default_public)
       : false
 
+    if (!(await uploadClaimsReady())) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503})
     const analysis = await analyzeUploadMetadata({ projectId: folder.project_id, fileName, checksumSha256 })
 
     const { data: insertedSession, error: insertError } = await supabase
@@ -67,7 +69,8 @@ export async function POST(req: Request, context: { params: Promise<{ token: str
       .single()
 
     if (insertError || !insertedSession) {
-      return Response.json({ success: false, error: insertError?.message || 'Failed to create upload session' }, { status: 500 })
+      if (insertError?.code === '23505') return Response.json({success:false,error:'This upload is already present or in progress'},{status:409})
+      return Response.json({ success: false, error: 'Failed to create upload session' }, { status: 500 })
     }
 
     const targetPhotoId = await createPlaceholderPhoto({

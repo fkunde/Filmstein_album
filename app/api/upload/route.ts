@@ -1,3 +1,4 @@
+import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
 import { encodeDisplayJpeg } from '@/lib/displayJpeg'
 import {readCapture} from "@/lib/captureMatch"
 import {cameraDate} from "@/lib/cameraDate"
@@ -477,6 +478,7 @@ export async function POST(req: Request) {
     const originalBuffer = Buffer.from(await file.arrayBuffer());
     const checksum = sha256(originalBuffer);
     const hasSystemPhotoIdPrefix = Boolean(file.name.match(GLOBAL_PHOTO_ID_RE)?.[0]?.toUpperCase());
+    if (!(await uploadClaimsReady())) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503});
     // Legacy FTP/import and direct browser uploads share the active-session claim.
     const legacyAllowExisting = Boolean(overwriteOriginal || (hasSystemPhotoIdPrefix && targetPhotoId));
     const claimClient = legacyAllowExisting ? createScopedLegacyClaimClient({projectId:targetProjectId,checksum,photoId:targetPhotoId}) : supabase;
@@ -489,6 +491,12 @@ export async function POST(req: Request) {
       classification: targetPhotoId ? 'retouch_upload' : 'new_original',
     }]).select('id').single();
     if (claimError || !claim) {
+      if(claimError?.code==='23505' && claimError.message==='checksum already exists') {
+        const {data: duplicates} = await supabase.from('photo_files').select('photo_id,version_no,photos!photo_id!inner(project_id)')
+          .is('processing_meta->>bin_id',null).eq('photos.project_id',targetProjectId).eq('checksum_sha256',checksum).limit(1);
+        const first=duplicates?.[0];
+        return Response.json({success:false,code:'EXACT_DUPLICATE',error:'Exact duplicate detected',...(first?{duplicateOf:{photoId:first.photo_id,versionNo:Number(first.version_no)||null}}:{})},{status:409});
+      }
       return Response.json({success:false,code:'UPLOAD_CONFLICT',error:'Conflicting or duplicate upload; review the existing photo.'},{status:claimError?.code==='23505'?409:503});
     }
     legacyClaimId = String(claim.id);

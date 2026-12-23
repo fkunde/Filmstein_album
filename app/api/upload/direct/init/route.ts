@@ -1,3 +1,4 @@
+import { uploadClaimsReady } from '@/lib/uploadClaimReadiness'
 import {normalizeMark} from "@/lib/bridge"
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
@@ -43,6 +44,7 @@ export async function POST(req: Request) {
       const {data: folder,error} = await supabase.from('project_folders').select('id').eq('id',folderId).eq('project_id',projectId).maybeSingle()
       if (error || !folder) return Response.json({success:false,error:'Album unavailable'},{status:400})
     }
+    if (!(await uploadClaimsReady())) return Response.json({success:false,error:'Upload safety guards unavailable'},{status:503})
     if (requestId) {
       const {data: existing, error: existingError} = await supabase.from('upload_sessions')
         .select('id,project_id,created_by_admin_user_id,file_name,file_size_bytes,checksum_sha256,mime_type,source_bucket_name,source_object_key,status,target_photo_id,classification,matched_photo_id,upload_decision,display_preset,folder_id')

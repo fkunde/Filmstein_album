@@ -7,6 +7,7 @@ import { Upload, X, CheckCircle2, AlertCircle, Loader2, Clock, Folder, Plus } fr
 import {parseXmp,sidecarKey,type BridgeMark} from "@/lib/bridge";
 import { checksumFile } from "@/lib/fileChecksum";
 import { runDirectUpload, type JsonReply } from "@/lib/directUploadTransport";
+import { runUploadSlots } from "@/lib/uploadSlots";
 import { planUploads, type NameDecision } from "@/lib/uploadPolicy";
 import AlbumCreator, { albumPath, type AlbumOption } from "./AlbumCreator";
 import type { ProjectType } from "@/data/mockData";
@@ -152,6 +153,10 @@ const UploadPanelContent = ({delivery, initialFiles,
   const [ignored,setIgnored]=useState(0);
   const folderInput=useRef<HTMLInputElement>(null);
   const stop=useRef(false);
+  const runningRef=useRef(false);
+  const [batchInfo,setBatchInfo]=useState<{startedAt:number;ids:string[];totalBytes:number}|null>(null);
+  const [clock,setClock]=useState(Date.now());
+  useEffect(()=>{if(!busy)return;const timer=setInterval(()=>setClock(Date.now()),1000);return ()=>clearInterval(timer)},[busy]);
   useEffect(() => {
     stop.current = false;
     return () => { stop.current = true; analyzeQueueRef.current = []; };
@@ -378,9 +383,9 @@ const UploadPanelContent = ({delivery, initialFiles,
 
       setFiles((prev) => prev.map((f) => f.id === file.id ? {
         ...f,
-        status: "Completed",
+        status: "Uploaded",
         progress: 100,
-        reason: "Upload completed. Previews will finish in the background — you can close this dialog.",
+        reason: "Original queued. Previews are still processing in the background — you can close this dialog.",
         uploadedBytes: f.sizeBytes ?? f.uploadedBytes,
         uploadSpeedBps: 0,
         _raw: undefined,
@@ -412,22 +417,29 @@ const UploadPanelContent = ({delivery, initialFiles,
   };
   const versions=counts.ready.filter(f=>f.nameDecision==="version"||f.classification==="retouch_upload").length;
   const analyzing=reading>0 || files.some(f=>f.status==="Analyzing");
-  const done=files.filter(f=>f.status==="Completed").length;
+  const done=files.filter(f=>f.status==="Uploaded"||f.status==="Completed").length;
   const bytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.sizeBytes||0),0);
   const uploadedQueueBytes=files.reduce((sum,f)=>sum+(excluded(f)?0:f.uploadedBytes||0),0);
   const progress=bytes?Math.round(uploadedQueueBytes/bytes*100):0;
+  const batchTransferred=batchInfo ? files.reduce((total,file)=>total+(batchInfo.ids.includes(file.id)?Math.min(file.sizeBytes||0,file.uploadedBytes||0):0),0) : 0;
+  const batchSeconds=batchInfo ? Math.max(0,(clock-batchInfo.startedAt)/1000) : 0;
+  const batchSpeed=batchSeconds>=2 ? batchTransferred/batchSeconds : 0;
+  const etaSeconds=batchInfo && batchSpeed>0 ? Math.ceil(Math.max(0,batchInfo.totalBytes-batchTransferred)/batchSpeed) : null;
   const run=async()=>{
-    if(busy||analyzing||counts.unresolved||!counts.ready.length) return;
-    stop.current=false;
+    if(runningRef.current||busy||analyzing||counts.unresolved||!counts.ready.length) return;
+    runningRef.current=true; stop.current=false;
+    const startedAt=Date.now();setClock(startedAt);
+    setBatchInfo({startedAt,ids:counts.ready.map(f=>f.id),totalBytes:counts.ready.reduce((sum,f)=>sum+(f.sizeBytes||0),0)});
     setBusy(true);
     let completed=0;
     try {
-      for(const file of counts.ready){
-        if(stop.current) break;
-        if(await uploadOne(file)) completed++;
-      }
+      completed=await runUploadSlots(counts.ready,file=>[
+        `hash:${file.checksumSha256}`,
+        `name:${file.fileName.trim().normalize('NFC').toLowerCase()}`,
+        ...(file.matchedPhotoId ? [`photo:${file.matchedPhotoId}`] : []),
+      ],uploadOne,()=>stop.current,5,100);
     } finally {
-      setBusy(false);
+      runningRef.current=false;setBusy(false);
       if(completed) onUploadDone?.(completed,mode==="new"?selectedFolderId:initialFolderId||"");
     }
   };
@@ -514,7 +526,7 @@ const UploadPanelContent = ({delivery, initialFiles,
           </div>}
           {(busy||done>0) && <div className="space-y-1 text-xs">
             <progress className="h-1.5 w-full" max="100" value={progress}/>
-            {tr("Transferred")} {done} · {progress}% {busy && formatSpeed(files.find(f=>f.status==="Uploading")?.uploadSpeedBps||0)}
+            {tr("Transferred")} {done} · {progress}% {busy && batchInfo && <> · {formatFileSize(batchTransferred)} / {formatFileSize(batchInfo.totalBytes)} · {formatSpeed(batchSpeed)} · ETA {etaSeconds === null ? "—" : `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s`}</>}
             {done>0 && <p>{tr("Previews are processed in the background.")}</p>}
           </div>}
           <details open={counts.problems.length>0||counts.conflicts.size>0||busy} className="text-xs">
@@ -562,7 +574,7 @@ const UploadPanelContent = ({delivery, initialFiles,
         </fieldset>}
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t p-4">
-        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true}}>{tr("Stop after current file")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
+        {busy?<><Button variant="ghost" onClick={()=>{stop.current=true}}>{tr("Stop after current uploads")}</Button><Button onClick={close}>{tr("Minimize")}</Button></>:<>
           <Button variant="ghost" onClick={close}>{tr(done?"View photos":"Cancel")}</Button>
           <Button onClick={run} disabled={analyzing||counts.unresolved>0||showNewFolder||!counts.ready.length||!!(selectedFolderId&&!destination)}>
             {analyzing?tr("Analyzing"):counts.unresolved?tr("Resolve conflicts first"):tr(title)}{!analyzing && !counts.unresolved && counts.ready.length>0?" · "+counts.ready.length:""}
