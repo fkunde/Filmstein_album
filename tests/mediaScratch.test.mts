@@ -32,7 +32,7 @@ test('oversize or mismatched streams fail and clean reservations',async()=>{
 test('failed output poisons workspace; unfinished write is canceled before release',async()=>{
  const {parent,root}=await fixture();const budget=new FakeBudget()
  try {
-  await withMediaScratch(root,budget,randomUUID(),1,1,async ws=>{await assert.rejects(ws.writeOutput(bytes('too long')));await assert.rejects(ws.writeOutput(bytes('x')),/unavailable/)})
+  await assert.rejects(withMediaScratch(root,budget,randomUUID(),1,1,async ws=>{await assert.rejects(ws.writeOutput(bytes('too long')));await assert.rejects(ws.writeOutput(bytes('x')),/unavailable/)}),/failed write/)
   await assert.rejects(withMediaScratch(root,budget,randomUUID(),1,1,async ws=>{void ws.writeSource((async function*(){await new Promise(r=>setTimeout(r,20));yield Buffer.from('x')})()).catch(()=>{});return 1}),/Unfinished scratch/)
   assert.equal(budget.rows.length,0)
  } finally {await rm(parent,{recursive:true})}
@@ -55,10 +55,10 @@ test('unmarked existing roots and output-count overflow fail closed',async()=>{
   await mkdir(root,{mode:0o700})
   await assert.rejects(withMediaScratch(root,budget,randomUUID(),1,20,async()=>{}));assert.equal(budget.rows.length,0)
   await rm(root,{recursive:true})
-  await withMediaScratch(root,budget,randomUUID(),1,20,async ws=>{
+  await assert.rejects(withMediaScratch(root,budget,randomUUID(),1,20,async ws=>{
    for(let i=0;i<16;i++)await ws.writeOutput(bytes('x'))
    await assert.rejects(ws.writeOutput(bytes('x')),/output count/)
-  })
+  }),/failed write/)
   assert.equal(budget.rows.length,0)
  } finally {await rm(parent,{recursive:true})}
 })

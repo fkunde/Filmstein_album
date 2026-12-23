@@ -69,12 +69,12 @@ export async function withMediaScratch<T>(rootPath:string,budget:ScratchBudget,j
   if(await freeBytes(root)<reserve+MEDIA_SCRATCH_FREE_FLOOR)throw new Error('Insufficient free disk for scratch reservation')
   if(!await budget.reserve({jobId,token,pid:process.pid,namespace,workspace,sourceBytes:sourceLimit,outputBytes:outputLimit}))throw new Error('Scratch capacity unavailable')
   let created=false, writing=false, poisoned=false, sourceWritten=false, outputUsed=0, outputIndex=0
-  let activeWrite:Promise<string>|undefined
+  let activeWrite:Promise<string>|undefined, callbackSucceeded=false
   const lifetime=new AbortController()
   try {
     await mkdir(dir,{mode:0o700});created=true
     const launch=(input:AsyncIterable<Uint8Array>,name:string,limit:number,isSource:boolean,signal?:AbortSignal):Promise<string>=>{
-      if(writing||poisoned)return Promise.reject(new Error('Scratch write unavailable'))
+      if(writing||poisoned){poisoned=true;return Promise.reject(new Error('Scratch write unavailable'))}
       writing=true
       const task=(async()=>{
         let bytes=0,nextDiskCheck=8*1024*1024
@@ -100,10 +100,12 @@ export async function withMediaScratch<T>(rootPath:string,budget:ScratchBudget,j
       void task.then(()=>{writing=false;activeWrite=undefined},()=>{writing=false;activeWrite=undefined})
       return task
     }
-    return await fn({
-      writeSource:(input,signal)=>{if(sourceWritten)return Promise.reject(new Error('Source already written'));sourceWritten=true;return launch(input,'source.bin',sourceLimit,true,signal)},
-      writeOutput:(input,signal)=>outputIndex>=MAX_OUTPUT_FILES ? Promise.reject(new Error('Scratch output count exceeded')) : launch(input,`output-${outputIndex++}.bin`,outputLimit-outputUsed,false,signal),
+    const result=await fn({
+      writeSource:(input,signal)=>{if(sourceWritten){poisoned=true;return Promise.reject(new Error('Source already written'))}sourceWritten=true;return launch(input,'source.bin',sourceLimit,true,signal)},
+      writeOutput:(input,signal)=>{if(outputIndex>=MAX_OUTPUT_FILES){poisoned=true;return Promise.reject(new Error('Scratch output count exceeded'))}return launch(input,`output-${outputIndex++}.bin`,outputLimit-outputUsed,false,signal)},
     })
+    callbackSucceeded=true
+    return result
   } finally {
     const unfinished=activeWrite
     lifetime.abort()
@@ -111,5 +113,6 @@ export async function withMediaScratch<T>(rootPath:string,budget:ScratchBudget,j
     if(created) await rm(dir,{recursive:true})
     if(!await budget.release(jobId,token))throw new Error('Scratch reservation release failed')
     if(unfinished)throw new Error('Unfinished scratch write was canceled')
+    if(callbackSucceeded && poisoned)throw new Error('Scratch job contained a failed write')
   }
 }
