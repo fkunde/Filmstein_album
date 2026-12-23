@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { PhotoJobQueue, type ManualOptions, type PhotoJob, type PhotoTarget } from './photoJobQueue'
+import { PhotoJobQueue, RETOUCH_BATCH_DEFAULT, type ManualOptions, type PhotoJob, type PhotoTarget } from './photoJobQueue'
 import { extractProjectAiRetouchConfig, nextUploadAction, uploadActions } from './aiRetouchConfig'
 import {aiDB, specification, signSource, publishResults} from './aiWorkerTransport'
 import {publishStrategy, webPublishPlan} from './publishStrategy'
@@ -171,6 +171,7 @@ async function drainInbox(){
 
 export type ClaimedWorkerBatch = {
   leaseId: string
+  leaseExpiresAt: string
   projectId: string
   runId: string | null
   sessionId: string
@@ -197,20 +198,21 @@ function asRec(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-export function claimWorkerBatch(workerName: string, engineVersion: string, worker: string) {
-  return withQueueControl(() => claimWorkerBatchLocked(workerName, engineVersion, worker))
+export function claimWorkerBatch(workerName: string, engineVersion: string, worker: string, retouchBatchSize = RETOUCH_BATCH_DEFAULT) {
+  return withQueueControl(() => claimWorkerBatchLocked(workerName, engineVersion, worker, retouchBatchSize))
 }
 
 async function claimWorkerBatchLocked(
   workerName: string,
   engineVersion: string,
   worker: string,
+  retouchBatchSize: number,
 ): Promise<ClaimedWorkerBatch | null> {
   recordWorkerHeartbeat(workerName, engineVersion)
   if (process.env.SNAPFLARE_RETOUCH_DISABLED === '1') return null
 
   await ingest()
-  const batch = await queue.claimBatch(getLeasedPhotoKeys())
+  const batch = await queue.claimBatch(getLeasedPhotoKeys(), Date.now(), retouchBatchSize)
   if (!batch.length) return null
 
   const { projectId, runId } = batch[0]
@@ -260,6 +262,9 @@ async function claimWorkerBatchLocked(
   const items: ClaimedWorkerBatch['items'] = []
   const candidates: Array<{job:PhotoJob;spec:ReturnType<typeof specification>;item:ClaimedWorkerBatch['items'][number]}>=[]
   const failures:PhotoJob[]=[]
+  // Signing occurs before durable reservation, so also bound the advertised
+  // deadline by the earliest possible source URL expiry.
+  let earliestSourceExpiry = Infinity
 
   for (const job of batch) {
     const row = (photoRows ?? []).find((r) => r.global_photo_id === job.photoId)
@@ -309,7 +314,9 @@ async function claimWorkerBatchLocked(
     done.delete(job.photoId)
     try {
       const spec=specification(job,action,retouch,engineVersion,config,src,asRec(first?.byBranch.display?.processing_meta)?.preset)
+      const signingStartedAt = Date.now()
       const downloadUrl=await signSource(spec,src.branch_type!,600)
+      earliestSourceExpiry = Math.min(earliestSourceExpiry, signingStartedAt + 599_000)
       candidates.push({job,spec,item:{photoId:job.photoId,action,downloadUrl,requiresWorkerAuth:false,
         edge:spec.edge,sourceSha256:(src as InputFile).checksum_sha256??undefined,timestamp:ts,fileName:job.photoId+'.jpg'}})
     } catch { failures.push(job) }
@@ -317,13 +324,22 @@ async function claimWorkerBatchLocked(
   if(failures.length)await queue.acknowledgeBatch(failures,{done:new Set()})
   const moreFrames=cull && queue.hasFollowingFrames(batch)
   const lease=createWorkerLease(candidates.map(x=>x.job),workerName)
+  let leaseDeadline = Math.min(lease.expiresAt, earliestSourceExpiry)
+  const leaseSeconds = Math.floor((lease.expiresAt - lease.claimedAt) / 1000)
   try {
     if(candidates.length)await aiDB(async db=>{
       for(const {job,spec,item} of candidates){
-        const {rows}=await db.query('SELECT snapflare_ai.reserve($1,$2,$3,$4) AS state',
-          [lease.leaseId,worker,Math.floor((lease.expiresAt-lease.claimedAt)/1000),{...spec,moreFrames,timestamp:item.timestamp}])
+        const {rows}=await db.query('SELECT snapflare_ai.reserve($1,$2,$3,$4) AS state, statement_timestamp() AS started_at',
+          [lease.leaseId,worker,leaseSeconds,{...spec,moreFrames,timestamp:item.timestamp}])
         switch(rows[0].state){
-          case 'ok':activeJobs.push(job);items.push(item);break
+          case 'ok': {
+            // reserve() uses clock_timestamp() + leaseSeconds; its statement
+            // start is a conservative lower bound on the actual durable deadline.
+            const startedAt = new Date(rows[0].started_at).getTime()
+            if (!Number.isFinite(startedAt)) throw new Error('Invalid lease clock')
+            leaseDeadline = Math.min(leaseDeadline, startedAt + leaseSeconds * 1000)
+            activeJobs.push(job);items.push(item);break
+          }
           case 'busy':break
           case 'done':done.add(job.photoId);break
           case 'exhausted':failures.push(job);break
@@ -346,6 +362,7 @@ async function claimWorkerBatchLocked(
   items.sort((a, b) => a.timestamp - b.timestamp || a.photoId.localeCompare(b.photoId))
   return {
     leaseId: lease.leaseId,
+    leaseExpiresAt: new Date(leaseDeadline).toISOString(),
     projectId,
     runId: runId ?? null,
     sessionId: `project-${projectId}`,

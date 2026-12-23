@@ -42,6 +42,12 @@ export type BatchResult = {
   offline?: boolean
 }
 
+export const RETOUCH_BATCH_DEFAULT = 3
+export const RETOUCH_BATCH_MAX = 12
+export function isRetouchBatchSize(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= RETOUCH_BATCH_MAX
+}
+
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const key = (job: PhotoJob) => hash(JSON.stringify([job.projectId, job.photoId, job.originalId]))
 const manualFile = (projectId: string) => 'manual-' + hash(projectId) + '.json'
@@ -183,7 +189,8 @@ export class PhotoJobQueue {
   }
 
   // Uploads get a short window for adjacent frames. Manual selections are already complete.
-  batch(now: number, excludeKeys?: ReadonlySet<string>) {
+  batch(now: number, excludeKeys?: ReadonlySet<string>, retouchBatchSize = RETOUCH_BATCH_DEFAULT) {
+    const retouchLimit = isRetouchBatchSize(retouchBatchSize) ? retouchBatchSize : RETOUCH_BATCH_DEFAULT
     const pending=this.pending()
     const stream=(j:PhotoJob)=>JSON.stringify([j.projectId,j.folderId,j.cull,j.retouch,j.runId])
     // Do not hand a later page of the same burst stream to another poller.
@@ -199,7 +206,7 @@ export class PhotoJobQueue {
     for (const j of due) {
       const id = stream(j)
       const group = groups.get(id) ?? []
-      if (group.length < (j.runId && !j.cull ? 3 : 14)) group.push(j)
+      if (group.length < (j.cull ? 14 : retouchLimit)) group.push(j)
       groups.set(id, group)
     }
     // Alternate ready work so a large manual selection does not block live uploads.
@@ -239,9 +246,9 @@ export class PhotoJobQueue {
     await this.saveRuns(projectId, [...retained, next])
   }
 
-  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now()): Promise<PhotoJob[]> {
+  async claimBatch(excludeKeys?: ReadonlySet<string>, now = Date.now(), retouchBatchSize = RETOUCH_BATCH_DEFAULT): Promise<PhotoJob[]> {
     await this.load()
-    const batch = this.batch(now, excludeKeys)
+    const batch = this.batch(now, excludeKeys, retouchBatchSize)
     if (batch.length) this.lastWasManual = Boolean(batch[0].runId)
     return batch
   }

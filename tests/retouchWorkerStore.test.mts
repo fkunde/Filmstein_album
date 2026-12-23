@@ -95,3 +95,43 @@ test('pull worker heartbeat tracks online window and leases exclude claimed jobs
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('retouch capacity caps FIFO pages and excludes active leases; cull bursts stay at fourteen', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-worker-capacity-'))
+  t.after(() => rm(dir,{recursive:true,force:true}))
+  const queue=new PhotoJobQueue(dir)
+  const t0 = Date.now()
+  const items = Array.from({length:20},(_,i)=>({projectId:'capacity',folderId:null,
+    photoId:'photo-'+i,originalId:'o-'+i,displayId:'d-'+i,retouch:true,cull:false}))
+  for (const [i,item] of items.entries()) await queue.add(item,t0+i)
+  const ids=(jobs: {photoId:string}[])=>jobs.map(j=>j.photoId)
+  assert.deepEqual(ids(queue.batch(t0+100)),ids(items.slice(0,3)))
+  assert.deepEqual(ids(queue.batch(t0+100,undefined,1)),ids(items.slice(0,1)))
+  assert.deepEqual(ids(queue.batch(t0+100,undefined,100)),ids(items.slice(0,3)))
+  const first=await queue.claimBatch(undefined,t0+100,12)
+  assert.deepEqual(ids(first),ids(items.slice(0,12)))
+  const lease=createWorkerLease(first,'capacity',t0+100)
+  try {
+    assert.equal(lease.expiresAt, t0 + 100 + 480_000)
+    assert.deepEqual(ids(await queue.claimBatch(getLeasedPhotoKeys(t0+101),t0+101,12)),ids(items.slice(12)))
+  } finally {releaseWorkerLease(lease.leaseId)}
+  await queue.acknowledgeBatch(items.map((j,i)=>({...j,queuedAt:t0+i,attempts:0,retryAt:0})),{done:new Set(ids(items))})
+  const culls=items.map((j,i)=>({...j,photoId:'cull-'+i,cull:true}))
+  for(const [i,item] of culls.entries()) await queue.add(item,t0+i)
+  const cullBatch=await queue.claimBatch(undefined,t0+100,1)
+  assert.deepEqual(ids(cullBatch),ids(culls.slice(0,14)))
+  const cullLease=createWorkerLease(cullBatch,'capacity',t0+100)
+  try {
+    assert.deepEqual(await queue.claimBatch(getLeasedPhotoKeys(t0+101),t0+101,12),[])
+  } finally {releaseWorkerLease(cullLease.leaseId)}
+})
+
+test('manual retouch selection keeps its own stream and capacity', async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'sf-worker-manual-capacity-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const queue=new PhotoJobQueue(dir)
+  const targets=Array.from({length:15},(_,i)=>({photoId:'manual-'+i,folderId:null,originalId:'o'+i,displayId:'d'+i}))
+  await queue.addManual({projectId:'manual',cull:false,retouch:true,config:{} as never,forceRetouch:false},targets)
+  const batch=await queue.claimBatch(undefined,Date.now(),12)
+  assert.deepEqual(batch.map(x=>x.photoId),targets.slice(0,12).map(x=>x.photoId))
+})

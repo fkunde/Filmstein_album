@@ -1,3 +1,4 @@
+import {isRetouchBatchSize,RETOUCH_BATCH_DEFAULT,RETOUCH_BATCH_MAX} from '@/lib/photoJobQueue'
 import {identity} from '@/lib/aiWorkerTransport'
 import { claimWorkerBatch } from '@/lib/automaticRetouch'
 import { extractWorkerKeyFromRequest, verifyWorkerKey } from '@/lib/retouchWorkerStore'
@@ -26,19 +27,22 @@ export async function POST(req: Request) {
     let body: Record<string, unknown>
     try { body = size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {} }
     catch { return Response.json({ success: false, error: 'Invalid metadata' }, { status: 400 }) }
-    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => k !== 'workerName' && k !== 'engineVersion') ||
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(k => k !== 'workerName' && k !== 'engineVersion' && k !== 'retouchBatchSize') ||
       (body.workerName !== undefined && (typeof body.workerName !== 'string' || body.workerName.length > 128)) ||
-      (body.engineVersion !== undefined && (typeof body.engineVersion !== 'string' || body.engineVersion.length > 128)))
+      (body.engineVersion !== undefined && (typeof body.engineVersion !== 'string' || body.engineVersion.length > 128)) ||
+      (body.retouchBatchSize !== undefined && !isRetouchBatchSize(body.retouchBatchSize)))
       return Response.json({ success: false, error: 'Invalid metadata' }, { status: 400 })
     const workerName = typeof body.workerName === 'string' && body.workerName.trim() ? body.workerName.trim() : 'Mac Worker'
     const engineVersion = typeof body.engineVersion === 'string' && body.engineVersion.trim() ? body.engineVersion.trim() : 'v5.1.2'
 
     if(req.headers.get('x-snapflare-protocol')!=='r2-v2')
       return Response.json({success:false,error:'Upgrade worker to r2-v2'},{status:426})
-    const job = await claimWorkerBatch(workerName, engineVersion,identity(rawKey,workerName,engineVersion))
+    const retouchBatchSize = isRetouchBatchSize(body.retouchBatchSize) ? body.retouchBatchSize : RETOUCH_BATCH_DEFAULT
+    const job = await claimWorkerBatch(workerName, engineVersion,identity(rawKey,workerName,engineVersion),retouchBatchSize)
     return Response.json(
       {
         success: true,
+        capabilities: { retouchBatchSizeMax: RETOUCH_BATCH_MAX },
         job,
         pollAfterMs: job ? 500 : 6000,
       },
