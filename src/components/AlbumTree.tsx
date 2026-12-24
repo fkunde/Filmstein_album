@@ -9,9 +9,24 @@ import {
   Lock,
   Printer,
   Upload,
+  GripVertical,
+  MoreHorizontal,
 } from "lucide-react";
+import type { DragEvent } from 'react';
 import { useTranslator } from "@/i18n/client";
 import type { Album } from "@/data/mockData";
+
+export const ALBUM_DRAG_TYPE = "application/x-snapflare-album";
+
+interface FolderActions {
+  dragId: string | null;
+  startDrag: (id: string) => void;
+  endDrag: () => void;
+  canDrop: (id: string | null) => boolean;
+  onDrop: (event: DragEvent, id: string | null) => void;
+  onMove: (id: string) => void;
+  onDelete: (id: string) => void;
+}
 
 interface AlbumTreeProps {
   albums: Album[];
@@ -20,6 +35,7 @@ interface AlbumTreeProps {
   depth?: number;
   expandedIds?: Set<string>;
   onToggle?: (id: string) => void;
+  folderActions?: FolderActions;
 }
 
 const AlbumTree = ({
@@ -29,6 +45,7 @@ const AlbumTree = ({
   depth = 0,
   expandedIds,
   onToggle,
+  folderActions,
 }: AlbumTreeProps) => {
   const tr = useTranslator();
   return (
@@ -37,17 +54,36 @@ const AlbumTree = ({
         const hasChildren = album.children && album.children.length > 0;
         const isExpanded = expandedIds?.has(album.id);
         const isActive = activeAlbumId === album.id;
+        const actions = album.id !== "all" && album.id !== "ungrouped" ? folderActions : undefined;
+        const isTarget = actions?.canDrop(album.id);
 
         return (
           <div key={album.id}>
             <div
               data-drop-album={album.id}
-              className={`flex min-h-9 w-full items-center gap-1 rounded-sm px-1.5 text-[13px] transition-colors data-[dragover=true]:bg-tech-blue-soft data-[dragover=true]:text-tech-blue data-[dragover=true]:ring-2 data-[dragover=true]:ring-inset data-[dragover=true]:ring-tech-blue ${
+              onDragOver={actions?.dragId ? (e) => {
+                if (!e.dataTransfer.types.includes(ALBUM_DRAG_TYPE)) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = isTarget ? "move" : "none";
+              } : undefined}
+              onDrop={actions?.dragId ? (e) => actions.onDrop(e, album.id) : undefined}
+              data-folder-target={isTarget || undefined}
+              className={`flex min-h-9 w-full items-center gap-1 rounded-sm px-1.5 text-[13px] transition-colors data-[dragover=true]:bg-tech-blue-soft data-[dragover=true]:text-tech-blue data-[dragover=true]:ring-2 data-[dragover=true]:ring-inset data-[dragover=true]:ring-tech-blue data-[folder-target=true]:outline-dashed data-[folder-target=true]:outline-1 data-[folder-target=true]:outline-tech-blue ${
                 isActive
                   ? "bg-tech-blue-soft font-medium text-tech-blue"
                   : "font-medium text-gallery-stone hover:bg-gallery-paper-deep hover:text-gallery-ink"
               }`}
             >
+              {actions && (
+                <span title={tr("Drag to move album")} draggable className="grid size-5 shrink-0 cursor-grab place-items-center text-gallery-stone active:cursor-grabbing"
+                  onDragStart={(e) => {
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData(ALBUM_DRAG_TYPE, album.id);
+                    actions.startDrag(album.id);
+                  }}
+                  onDragEnd={actions.endDrag}
+                ><GripVertical size={13} aria-hidden="true" /></span>
+              )}
               {hasChildren ? (
                 <button
                   type="button"
@@ -105,6 +141,23 @@ const AlbumTree = ({
                   {album.photoCount}
                 </span>
               </button>
+              {actions && (
+                <details className="relative shrink-0">
+                  <summary className="grid size-7 cursor-pointer list-none place-items-center rounded hover:bg-gallery-paper-deep [&::-webkit-details-marker]:hidden" aria-label={tr("Album actions") + ": " + album.name}>
+                    <MoreHorizontal size={16} aria-hidden="true" />
+                  </summary>
+                  <div className="absolute right-0 top-full z-30 w-36 rounded border border-gallery-line bg-gallery-surface p-1 shadow-lg">
+                    <button type="button" className="block w-full rounded px-2 py-2 text-left hover:bg-gallery-paper-deep" onClick={(e) => {
+                      e.currentTarget.closest("details")?.removeAttribute("open");
+                      actions.onMove(album.id);
+                    }}>{tr("Move album")}</button>
+                    <button type="button" className="block w-full rounded px-2 py-2 text-left text-red-600 hover:bg-gallery-paper-deep" onClick={(e) => {
+                      e.currentTarget.closest("details")?.removeAttribute("open");
+                      actions.onDelete(album.id);
+                    }}>{tr("Delete album")}</button>
+                  </div>
+                </details>
+              )}
             </div>
 
             {hasChildren && isExpanded ? (
@@ -115,6 +168,7 @@ const AlbumTree = ({
                 depth={depth + 1}
                 expandedIds={expandedIds}
                 onToggle={onToggle}
+                folderActions={folderActions}
               />
             ) : null}
           </div>

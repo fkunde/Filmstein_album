@@ -1,8 +1,35 @@
 import { supabase } from '@/lib/supabase/server'
+import { reparentFolderDirect, deleteFoldersDirect } from '@/lib/photoActionDirect'
+import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, hashSharePassword, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
 import { buildCustomerUploadToken, buildPrintClientToken, normalizeFolderKind, parseFolderSettings, serializeFolderSettings, shouldShowCustomerPublicChoice } from '@/lib/folderSettings'
+
+const folderIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const isFolderId = (value: unknown): value is string => typeof value === 'string' && folderIdPattern.test(value)
+
+function folderMutationError(error: { code?: string }) {
+  switch (error.code) {
+    case '22023':
+    case '22P02':
+      return Response.json({ success: false, error: 'Invalid parent album' }, { status: 400 })
+    case 'P0002':
+      return Response.json({ success: false, error: 'Not found' }, { status: 404 })
+    case 'P0010':
+      return Response.json({
+        success: false, error: 'Move the photos in protected sub-albums to another restricted album before deleting them', code: 'protected_album_has_photos',
+      }, { status: 409 })
+    case 'P0011':
+      return Response.json({
+        success: false, error: 'Resolve unfinished uploads in protected sub-albums before deleting them', code: 'protected_album_has_pending_uploads',
+      }, { status: 409 })
+    case '23503':
+      return Response.json({ success: false, error: 'Album structure changed. Refresh and try again.' }, { status: 409 })
+    default:
+      return Response.json({ success: false, error: 'Album operation failed' }, { status: 500 })
+  }
+}
 
 type RouteContext = { params: Promise<{ id: string }> }
 
@@ -101,6 +128,7 @@ export async function GET(req: Request, context: RouteContext) {
 
       return Response.json({
         success: true,
+        canManageFolders: permission.canManageProject,
         data: (data ?? []).map((folder) => mapFolderForAdmin(folder as FolderRow)),
       })
     }
@@ -191,7 +219,14 @@ export async function POST(req: Request, context: RouteContext) {
       folder_kind: 'standard',
       settings: serializeFolderSettings({}),
     }
-    if (typeof parentId === 'string' && parentId.trim()) payload.parent_id = parentId.trim()
+    if (parentId !== undefined && parentId !== null) {
+      if (!isFolderId(parentId)) return folderMutationError({ code: '22023' })
+      const { data: parent, error: parentError } = await supabase.from('project_folders')
+        .select('id').eq('project_id', id).eq('id', parentId).maybeSingle()
+      if (parentError) return folderMutationError(parentError)
+      if (!parent) return folderMutationError({ code: '22023' })
+      payload.parent_id = parent.id
+    }
 
     const { data, error } = await supabase
       .from('project_folders')
@@ -199,9 +234,7 @@ export async function POST(req: Request, context: RouteContext) {
       .select('id, name, parent_id, folder_kind, settings, access_mode, password_hash')
       .single()
 
-    if (error) {
-      return Response.json({ success: false, error: error.message }, { status: 500 })
-    }
+    if (error) return folderMutationError(error)
 
     return Response.json({ success: true, data: mapFolderForAdmin(data as FolderRow) })
   } catch {
@@ -218,10 +251,30 @@ export async function PATCH(req: Request, context: RouteContext) {
     const permission = await getProjectPermissionContext(auth, id)
     if (!permission.exists) return Response.json({ success: false, error: 'Not found' }, { status: 404 })
     if (!permission.canManageProject) return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
-    const { folderId, name, accessMode, password, folderKind, settings, rotateCustomerUploadToken, rotatePrintClientToken } = await req.json()
+    const { folderId, parentId, name, accessMode, password, folderKind, settings, rotateCustomerUploadToken, rotatePrintClientToken } = await req.json()
 
-    if (!folderId || typeof folderId !== 'string') {
+    if (!isFolderId(folderId)) {
       return Response.json({ success: false, error: 'Invalid folder id' }, { status: 400 })
+    }
+
+    if (parentId !== undefined) {
+      if (parentId !== null && !isFolderId(parentId)) return folderMutationError({ code: '22023' })
+      // Reparent independently from access/settings changes.
+      if ([name, accessMode, password, folderKind, settings, rotateCustomerUploadToken, rotatePrintClientToken].some((value) => value !== undefined)) {
+        return Response.json({ success: false, error: 'Move the album separately from editing its settings' }, { status: 400 })
+      }
+      let data: unknown;
+      if (process.env.SNAPFLARE_DATABASE_MODE === 'postgres') {
+        try { data = await reparentFolderDirect(id, folderId, parentId) }
+        catch (error) { return folderMutationError(error as {code?:string}) }
+      } else {
+        const result = await supabase.rpc('reparent_project_folder', { p_project: id, p_folder: folderId, p_parent: parentId })
+        if (result.error) return folderMutationError(result.error)
+        data = result.data
+      }
+      if (!data) return folderMutationError({})
+      invalidateProjectReadCaches(id)
+      return Response.json({ success: true, data: mapFolderForAdmin(data as FolderRow) })
     }
 
     const { data: existingFolder, error: existingFolderError } = await supabase
@@ -343,68 +396,25 @@ export async function DELETE(req: Request, context: RouteContext) {
     if (!permission.canManageProject) return Response.json({ success: false, error: 'Forbidden' }, { status: 403 })
     const { folderIds, folderId } = await req.json()
 
-    const seedIds = Array.isArray(folderIds)
-      ? folderIds.filter((value): value is string => typeof value === 'string' && value.length > 0)
-      : typeof folderId === 'string' && folderId
-        ? [folderId]
-        : []
-
-    if (seedIds.length === 0) {
+    const seedIds: unknown[] = Array.isArray(folderIds) ? folderIds : [folderId]
+    if (seedIds.length === 0 || seedIds.length > 10000 || !seedIds.every(isFolderId)) {
       return Response.json({ success: false, error: 'Invalid folder id' }, { status: 400 })
     }
 
-    const { data: allFolders, error: allFoldersError } = await supabase
-      .from('project_folders')
-      .select('id, parent_id')
-      .eq('project_id', id)
-
-    if (allFoldersError) {
-      return Response.json({ success: false, error: allFoldersError.message }, { status: 500 })
+    const distinct = [...new Set(seedIds)]
+    let data: unknown;
+    if (process.env.SNAPFLARE_DATABASE_MODE === 'postgres') {
+      try { data = await deleteFoldersDirect(id, distinct) }
+      catch (error) { return folderMutationError(error as {code?:string}) }
+    } else {
+      const result = await supabase.rpc('delete_project_folders', { p_project: id, p_folders: distinct })
+      if (result.error) return folderMutationError(result.error)
+      data = result.data
     }
+    if (!Array.isArray(data)) return folderMutationError({})
+    invalidateProjectReadCaches(id)
+    return Response.json({ success: true, deletedFolderIds: data })
 
-    const childrenByParent = new Map<string, string[]>()
-    for (const folder of allFolders ?? []) {
-      if (!folder.parent_id) continue
-      const list = childrenByParent.get(folder.parent_id) ?? []
-      list.push(folder.id)
-      childrenByParent.set(folder.parent_id, list)
-    }
-
-    const idsToDelete = new Set(seedIds)
-    const queue = [...seedIds]
-    while (queue.length > 0) {
-      const currentId = queue.shift()!
-      const childIds = childrenByParent.get(currentId) ?? []
-      for (const childId of childIds) {
-        if (idsToDelete.has(childId)) continue
-        idsToDelete.add(childId)
-        queue.push(childId)
-      }
-    }
-
-    const resolvedIds = Array.from(idsToDelete)
-
-    const { error: clearPhotosError } = await supabase
-      .from('photos')
-      .update({ folder_id: null })
-      .in('folder_id', resolvedIds)
-      .eq('project_id', id)
-
-    if (clearPhotosError) {
-      return Response.json({ success: false, error: clearPhotosError.message }, { status: 500 })
-    }
-
-    const { error } = await supabase
-      .from('project_folders')
-      .delete()
-      .in('id', resolvedIds)
-      .eq('project_id', id)
-
-    if (error) {
-      return Response.json({ success: false, error: error.message }, { status: 500 })
-    }
-
-    return Response.json({ success: true, deletedFolderIds: resolvedIds })
   } catch {
     return Response.json({ success: false, error: 'Server error' }, { status: 500 })
   }

@@ -4,10 +4,10 @@ import {publishStrategy} from "@/lib/publishStrategy"
 import {hasSelectedLargeImage} from "@/lib/displayPolicy"
 import {downloadPhotoZip} from "@/lib/browserBulkDownload"
 import { useTranslator } from "@/i18n/client";
-import { useState, useRef, useMemo, useEffect, useCallback } from "react";
+import { type DragEvent, useState, useRef, useMemo, useEffect, useCallback } from "react";
 import Link from "next/link";
 import QRCode from "qrcode";
-import AlbumCreator from "./AlbumCreator";
+import AlbumCreator, { albumPath } from "./AlbumCreator";
 import Navbar from "@/components/Navbar";
 import {
   Palette, SlidersHorizontal, PanelLeft, ChevronLeft,
@@ -36,9 +36,10 @@ import {
   MoreHorizontal,
   Trash2,
   FileCode2,
+  Printer,
 } from "lucide-react";
 import PhotoGrid, { type ViewMode } from "@/components/PhotoGrid";
-import AlbumTree from "@/components/AlbumTree";
+import AlbumTree, { ALBUM_DRAG_TYPE } from "@/components/AlbumTree";
 import {colors,defaultNames,labelColor} from "@/lib/bridge";
 import {PicksPanel} from "./ClientSelections";
 import {pickCounts,type Submission} from "@/lib/clientSelections";
@@ -194,6 +195,12 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [manageFoldersOpen, setManageFoldersOpen] = useState(false);
+  const [folderSettingsSection, setFolderSettingsSection] = useState<"albums" | "print" | "customer">("albums");
+  const [canManageFolders, setCanManageFolders] = useState(false);
+  const [folderDrag, setFolderDrag] = useState<string | null>(null);
+  const [moveFolderDialog, setMoveFolderDialog] = useState<{id: string; parent: string} | null>(null);
+  const movingFolder = useRef(false);
+  const [movingFolderBusy, setMovingFolderBusy] = useState(false);
   const [managedFolderIds, setManagedFolderIds] = useState<Set<string>>(new Set());
   const [renamingFolderName, setRenamingFolderName] = useState("");
   const [folderConfigDrafts, setFolderConfigDrafts] = useState<Record<string, FolderConfigDraft>>({});
@@ -256,6 +263,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
       const body = await res.json();
       if (body.success && Array.isArray(body.data)) {
         setFolders(body.data);
+        setCanManageFolders(body.canManageFolders === true);
       }
     } catch {
       // ignore
@@ -303,6 +311,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
         const foldersBody = foldersJson as {
           success?: boolean;
           data?: FolderItem[];
+          canManageFolders?: boolean;
         };
 
         if (projectRes.status >= 400 || projectBody.success === false) {
@@ -315,6 +324,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
           setPhotos(projectBody.data.photos as Photo[]);
           if (foldersBody.success && Array.isArray(foldersBody.data)) {
             setFolders(foldersBody.data);
+            setCanManageFolders(foldersBody.canManageFolders === true);
           }
         } else {
           setError(tr("Invalid response from server"));
@@ -482,10 +492,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     () => getChildAlbums(albumsForUi, activeAlbum),
     [activeAlbum, albumsForUi],
   );
-  const activePrintFolder = useMemo(
-    () => folders.find((folder) => folder.id === activeAlbum && folder.folder_kind === "print") || null,
-    [activeAlbum, folders],
-  );
+  const [printQueueFolderId, setPrintQueueFolderId] = useState<string | null>(null);
+  const printFolders = folders.filter((folder) => folder.folder_kind === "print");
+  const printQueueFolder = printFolders.find((folder) => folder.id === printQueueFolderId);
 
   const handleAlbumClick = (albumId: string) => {
     setActiveAlbum(albumId);
@@ -967,6 +976,75 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
     }
   };
 
+  const folderPath = (id: string) => {
+    const folder = folders.find((entry) => entry.id === id);
+    return folder ? albumPath(folder, folders) : "";
+  };
+
+  const canMoveFolder = (id: string, parentId: string | null) => {
+    const source = folders.find((f) => f.id === id);
+    if (!source || (source.parent_id || null) === parentId) return false;
+    const visited = new Set([id]);
+    for (let cursor = parentId; cursor;) {
+      const row = folders.find((f) => f.id === cursor);
+      if (!row || visited.has(cursor)) return false;
+      visited.add(cursor);
+      cursor = row.parent_id || null;
+    }
+    return true;
+  };
+
+  const moveFolderTo = async (id: string, parentId: string | null) => {
+    if (!canManageFolders || !canMoveFolder(id, parentId) || movingFolder.current) return;
+    movingFolder.current = true;
+    setMovingFolderBusy(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/folders`, {
+        method: "PATCH",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ folderId: id, parentId }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || body.success !== true || body.data?.parent_id !== parentId) {
+        toast({variant: "error", title: tr("Could not move album")});
+        return;
+      }
+      setFolders((prev) => prev.map((folder) => folder.id === id ? {...folder, parent_id: parentId} : folder));
+      if (parentId) setExpandedAlbums((prev) => new Set([...prev, parentId]));
+      setMoveFolderDialog(null);
+      toast({variant: "success", title: tr("Album moved")});
+    } catch {
+      toast({variant: "error", title: tr("Could not move album")});
+    } finally {
+      movingFolder.current = false;
+      setMovingFolderBusy(false);
+    }
+  };
+
+  const dropFolder = (event: DragEvent, parentId: string | null) => {
+    if (!event.dataTransfer.types.includes(ALBUM_DRAG_TYPE)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const id = event.dataTransfer.getData(ALBUM_DRAG_TYPE);
+    setFolderDrag(null);
+    if (folderDrag === id) void moveFolderTo(id, parentId);
+  };
+
+  const openFolderSettings = (section: "albums" | "print" | "customer") => {
+    setManagedFolderIds(new Set());
+    setRenamingFolderName("");
+    setFolderSettingsSection(section);
+    setManageFoldersOpen(true);
+    setSidebarOpen(false);
+  };
+
+  const requestFolderDelete = (id: string) => {
+    if (!canManageFolders) return;
+    setManagedFolderIds(new Set([id]));
+    setDeleteFoldersConfirmOpen(true);
+    setSidebarOpen(false);
+  };
+
   const toggleManagedFolder = (folderId: string, checked: boolean) => {
     setManagedFolderIds((prev) => {
       const next = new Set(prev);
@@ -1010,10 +1088,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           folderId: folder.id,
-          accessMode: draft.accessMode,
-          password: draft.accessMode === 'password_protected' ? draft.password : undefined,
-          folderKind: draft.folderKind,
-          settings: {
+          accessMode: folderSettingsSection === "albums" ? draft.accessMode : undefined,
+          password: folderSettingsSection === "albums" && draft.accessMode === 'password_protected' ? draft.password : undefined,
+          folderKind: folderSettingsSection === "print" ? draft.folderKind : undefined,
+          settings: folderSettingsSection === "customer" ? {
             customer_upload: {
               enabled: draft.customerUploadEnabled,
               default_public: draft.customerUploadDefaultPublic,
@@ -1022,6 +1100,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             routing: {
               prefix_rules: prefixRules,
             },
+          } : folderSettingsSection === "print" ? {
             print: {
               mode: draft.printMode,
               qr: {
@@ -1032,7 +1111,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 offset_y: Number(draft.printQrOffsetY) || 0,
               },
             },
-          },
+          } : undefined,
         }),
       })
       const body = await res.json().catch(() => ({}))
@@ -1203,6 +1282,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
       const body = await res.json();
       if (body.success) {
         await Promise.all([refreshFolders(), refreshPhotos()]);
+        if (Array.isArray(body.deletedFolderIds) && body.deletedFolderIds.includes(activeAlbum)) handleAlbumClick("all");
         setManagedFolderIds(new Set());
         setRenamingFolderName('');
         setDeleteFoldersConfirmOpen(false);
@@ -1211,8 +1291,13 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
           title: tr("Deleted {count} albums").replace("{count}", String(count)),
         });
       } else {
-        toast({ variant: "error", title: body.error || tr("Could not delete albums") });
+        toast({ variant: "error", title: body.code === "protected_album_has_photos"
+          ? tr("Move the photos to another protected album before deleting this album.")
+          : body.code === "protected_album_has_pending_uploads" ? tr("Wait for active uploads to finish before deleting this album.")
+          : tr("Could not delete albums") });
       }
+    } catch {
+      toast({variant: "error", title: tr("Could not delete albums")});
     } finally {
       setDeletingFolders(false);
     }
@@ -1551,10 +1636,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   {tr("Photo groups")}
                 </button>
               )}
-              {folders.length > 0 && (
+              {canManageFolders && folders.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setManageFoldersOpen(true)}
+                  onClick={() => openFolderSettings("albums")}
                   className="min-h-9 cursor-pointer rounded-sm px-2 text-xs font-medium text-tech-blue hover:bg-tech-blue-soft"
                   aria-label={tr("Manage groups")}
                 >
@@ -1567,7 +1652,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 {tr("Group photos by scene or event, like arrivals and group portraits.")}
               </p>
             )}
-            {showMeta && !showNewFolder && (
+            {showMeta && canManageFolders && !showNewFolder && (
               <button
                 type="button"
                 onClick={() => {
@@ -1577,13 +1662,14 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 className="mb-2 flex min-h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-sm border border-gallery-line bg-gallery-surface text-[13px] font-medium text-gallery-ink hover:border-gallery-ink/20"
               >
                 <Plus size={16} aria-hidden="true" />
-                {tr(activeAlbum === "all" || activeAlbum === "ungrouped" ? "New group" : "New subgroup")}
+                {tr("New group")}
               </button>
             )}
             {showNewFolder && project ? (
               <div className="mb-2.5">
                 <AlbumCreator
                   sheet={!desktop}
+                  chooseParent
                   type={project.type}
                   projectId={projectId}
                   folders={folders}
@@ -1591,6 +1677,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   onCreated={(album) => {
                     void refreshFolders();
                     handleAlbumClick(album.id);
+                    if (album.parent_id) setExpandedAlbums((prev) => new Set([...prev, album.parent_id!]));
                     setSidebarOpen(false);
                   }}
                   onCancel={() => setShowNewFolder(false)}
@@ -1598,6 +1685,12 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               </div>
             ) : null}
 
+            {folderDrag && canMoveFolder(folderDrag, null) && (
+              <div className="mb-2 rounded border border-dashed border-tech-blue px-2 py-2 text-xs text-tech-blue"
+                onDragOver={(e) => {if (e.dataTransfer.types.includes(ALBUM_DRAG_TYPE)) {e.preventDefault(); e.dataTransfer.dropEffect = "move";}}}
+                onDrop={(e) => dropFolder(e, null)}
+              >{tr("Drop here to move to top level")}</div>
+            )}
             {albumsOpen && folders.length > 0 ? (
               <AlbumTree
                 albums={[...albumsForUi.filter(album => album.id !== "all"), {id:"ungrouped", name:tr("Ungrouped"), photoCount:photos.filter(p => !(p.albumId ?? p.folderId)).length}]}
@@ -1608,6 +1701,15 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 }}
                 expandedIds={expandedAlbums}
                 onToggle={toggleExpand}
+                folderActions={canManageFolders ? {
+                  dragId: folderDrag,
+                  startDrag: setFolderDrag,
+                  endDrag: () => setFolderDrag(null),
+                  canDrop: (id) => Boolean(folderDrag && !movingFolderBusy && canMoveFolder(folderDrag, id)),
+                  onDrop: dropFolder,
+                  onMove: (id) => {setMoveFolderDialog({id, parent: folders.find((f) => f.id === id)?.parent_id || ""}); setSidebarOpen(false);},
+                  onDelete: requestFolderDelete,
+                } : undefined}
               />
             ) : null}
           </nav>
@@ -1616,6 +1718,22 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               <p className="px-2.5 pb-1.5 text-xs font-medium text-gallery-stone">
                 {tr("More tools")}
               </p>
+              {printFolders.length > 0 && <button type="button" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-sm font-medium text-gallery-stone hover:bg-gallery-paper-deep" onClick={() => {
+                    setPrintQueueFolderId((printFolders.find((folder) => folder.id === activeAlbum) || printFolders[0]).id);
+                    setSidebarOpen(false);
+                  }}>
+                    <Printer size={16} aria-hidden="true" />{tr("Print queue")}
+                  </button>}
+              {canManageFolders && folders.length > 0 && (
+                <>
+                  <button type="button" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-sm font-medium text-gallery-stone hover:bg-gallery-paper-deep" onClick={() => openFolderSettings("print")}>
+                    <Printer size={16} aria-hidden="true" />{tr("Print settings")}
+                  </button>
+                  <button type="button" className="flex min-h-9 w-full items-center gap-2.5 rounded-sm px-2.5 text-left text-sm font-medium text-gallery-stone hover:bg-gallery-paper-deep" onClick={() => openFolderSettings("customer")}>
+                    <Upload size={16} aria-hidden="true" />{tr("Customer upload and routing")}
+                  </button>
+                </>
+              )}
               {sections.map(([key, label, Icon]) => (
                 <Link
                   key={key}
@@ -2239,16 +2357,6 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               </div>
             ) : null}
 
-            {activePrintFolder ? (
-              <PrintQueuePanel
-                projectId={projectId}
-                folder={activePrintFolder}
-                photos={displayPhotos}
-                onFolderChanged={refreshFolders}
-                onPhotoPrinted={handleQueuePhotoPrinted}
-              />
-            ) : null}
-
             {loading && !error ? (
               <div
                 aria-busy="true"
@@ -2429,10 +2537,10 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
             if (e.target === e.currentTarget && !deletingFolders) setManageFoldersOpen(false);
           }}
         >
-          <div role="dialog" aria-modal="true" aria-label={tr("Manage groups")} className="sf-dialog-in flex w-full max-w-2xl flex-col rounded-lg border border-gallery-line bg-gallery-surface shadow-float">
+          <div role="dialog" aria-modal="true" aria-labelledby="folder-settings-heading" className="sf-dialog-in flex max-h-[92dvh] w-full max-w-2xl flex-col rounded-lg border border-gallery-line bg-gallery-surface shadow-float">
             <div className="flex items-center justify-between border-b border-gallery-line px-6 py-4">
               <div>
-                <h2 className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">{tr("Manage groups")}</h2>
+                <h2 id="folder-settings-heading" className="text-base font-semibold tracking-[-0.015em] text-gallery-ink">{tr(folderSettingsSection === "print" ? "Print settings" : folderSettingsSection === "customer" ? "Customer upload and routing" : "Manage albums")}</h2>
               </div>
               <Button variant="ghost" size="sm" onClick={() => setManageFoldersOpen(false)}>{tr("Close")}</Button>
             </div>
@@ -2441,12 +2549,17 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                 {folders.length === 0 ? (
                   <p className="text-sm text-gallery-stone">{tr("No albums yet.")}</p>
                 ) : (
-                  <div className="max-h-[54dvh] space-y-3 overflow-y-auto pr-1">
+                  <div className="space-y-3">
                     {folders.map((folder) => {
                       const configDraft = getFolderConfigDraft(folder)
                       return (
-                        <div key={folder.id} className="rounded-lg border border-border px-3 py-3 text-sm space-y-3">
-                          <div className="flex items-center gap-3">
+                        <details key={folder.id} className="rounded-lg border border-border px-3 py-3 text-sm space-y-3">
+                          <summary className="flex cursor-pointer list-none items-center gap-3 [&::-webkit-details-marker]:hidden">
+                            <ChevronRight className="shrink-0" size={15} aria-hidden="true" />
+                            <div className="min-w-0 flex-1 truncate font-medium">{folderPath(folder.id)}</div>
+                            <span className="shrink-0 text-xs text-muted-foreground">{tr(folder.access_mode || "public")}</span>
+                          </summary>
+                          {folderSettingsSection === "albums" && <div className="flex items-center gap-2"><label className="flex flex-1 items-center gap-2">
                             <input
                               type="checkbox"
                               checked={managedFolderIds.has(folder.id)}
@@ -2457,13 +2570,11 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                                 }
                               }}
                             />
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate font-medium text-foreground">{folder.name}</p>
-                              <p className="text-xs text-muted-foreground">{folder.parent_id ? 'Sub-album' : 'Top-level album'} · {folder.access_mode || 'public'} · {folder.folder_kind || 'standard'}</p>
-                            </div>
-                          </div>
+                            {tr("Select for rename or deletion")}</label>
+                            <Button type="button" size="sm" variant="destructive" onClick={() => requestFolderDelete(folder.id)}>{tr("Delete album")}</Button>
+                          </div>}
 
-                          <div className="grid gap-3 md:grid-cols-3">
+                          {folderSettingsSection === "albums" && <div className="grid gap-3 md:grid-cols-2">
                             <div className="space-y-1.5">
                               <label className="text-xs font-medium text-foreground">{tr("Access mode")}</label>
                               <select
@@ -2502,6 +2613,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                               />
                             </div>
 
+                          </div>}
+
+                          {folderSettingsSection === "print" && <div className="grid gap-3 md:grid-cols-2">
                             <div className="space-y-1.5">
                               <label className="text-xs font-medium text-foreground">{tr("Album kind")}</label>
                               <select
@@ -2520,9 +2634,29 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                                 <option value="print">{tr("print")}</option>
                               </select>
                             </div>
-                          </div>
+                            <div className="space-y-1.5">
+                              <label className="text-xs font-medium text-foreground">{tr("Print mode")}</label>
+                              <select
+                                value={configDraft.printMode}
+                                disabled={configDraft.folderKind !== 'print'}
+                                onChange={(e) => setFolderConfigDrafts((prev) => ({
+                                  ...prev,
+                                  [folder.id]: {
+                                    ...getFolderConfigDraft(folder),
+                                    ...prev[folder.id],
+                                    printMode: e.target.value as 'manual' | 'semi_auto' | 'auto',
+                                  },
+                                }))}
+                                className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground"
+                              >
+                                <option value="manual">{tr("manual")}</option>
+                                <option value="semi_auto">{tr("semi_auto")}</option>
+                                <option value="auto">{tr("auto")}</option>
+                              </select>
+                            </div>
+                          </div>}
 
-                          <div className="grid gap-3 md:grid-cols-2">
+                          {folderSettingsSection === "customer" && <div className="grid gap-3 md:grid-cols-2">
                             <label className="flex items-center gap-2 text-xs text-foreground">
                               <input
                                 type="checkbox"
@@ -2564,29 +2698,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                                   },
                                 }))}
                               />{tr("Show public consent checkbox")}</label>
-                            <div className="space-y-1.5">
-                              <label className="text-xs font-medium text-foreground">{tr("Print mode")}</label>
-                              <select
-                                value={configDraft.printMode}
-                                disabled={configDraft.folderKind !== 'print'}
-                                onChange={(e) => setFolderConfigDrafts((prev) => ({
-                                  ...prev,
-                                  [folder.id]: {
-                                    ...getFolderConfigDraft(folder),
-                                    ...prev[folder.id],
-                                    printMode: e.target.value as 'manual' | 'semi_auto' | 'auto',
-                                  },
-                                }))}
-                                className="flex h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground"
-                              >
-                                <option value="manual">{tr("manual")}</option>
-                                <option value="semi_auto">{tr("semi_auto")}</option>
-                                <option value="auto">{tr("auto")}</option>
-                              </select>
-                            </div>
-                          </div>
+                          </div>}
 
-                          <div className="space-y-1.5">
+                          {folderSettingsSection === "customer" && <div className="space-y-1.5">
                             <label className="text-xs font-medium text-foreground">{tr("Auto-route filename prefixes")}</label>
                             <Input
                               value={configDraft.prefixRulesText}
@@ -2601,9 +2715,9 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                               placeholder={tr("PNT, PRINT")}
                             />
                             <p className="text-xs text-muted-foreground">{tr("Only FTP imports without a destination use these rules. Web uploads stay where you put them.")}</p>
-                          </div>
+                          </div>}
 
-                          {configDraft.folderKind === 'print' ? (
+                          {folderSettingsSection === "print" && configDraft.folderKind === 'print' ? (
                             <div className="space-y-3 rounded-md border border-border bg-muted/20 p-3">
                               <div className="space-y-2">
                                 <div>
@@ -2737,11 +2851,11 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                             </div>
                           ) : null}
 
-                          {folder.hidden_print_upload_forces_private ? (
+                          {folderSettingsSection === "customer" && folder.hidden_print_upload_forces_private ? (
                             <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">{tr("This hidden print album forces customer uploads to stay private. The upload page will skip the public consent checkbox.")}</div>
                           ) : null}
 
-                          {configDraft.folderKind === 'print' ? (
+                          {folderSettingsSection === "print" && configDraft.folderKind === 'print' ? (
                             <div className="space-y-2 rounded-md border border-border bg-muted/30 p-3">
                               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                                 <div>
@@ -2774,7 +2888,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                             </div>
                           ) : null}
 
-                          <div className="space-y-2 rounded-md border border-border bg-muted/30 p-3">
+                          {folderSettingsSection === "customer" && <div className="space-y-2 rounded-md border border-border bg-muted/30 p-3">
                             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                               <div>
                                 <p className="text-xs font-medium text-foreground">{tr("Customer upload link")}</p>
@@ -2816,25 +2930,26 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                                 </div>
                               </div>
                             ) : null}
-                          </div>
+                          </div>}
 
                           <div className="flex justify-end">
                             <Button
                               type="button"
                               variant="outline"
                               onClick={() => void handleSaveFolderAccess(folder)}
-                              disabled={savingFolderAccessId === folder.id || (configDraft.accessMode === 'password_protected' && !folder.has_password && !configDraft.password.trim())}
+                              disabled={savingFolderAccessId === folder.id || (folderSettingsSection === "albums" && configDraft.accessMode === 'password_protected' && !folder.has_password && !configDraft.password.trim())}
                             >
                               {savingFolderAccessId === folder.id ? tr("Saving…") : tr("Save album settings")}
                             </Button>
                           </div>
-                        </div>
+                        </details>
                       )
                     })}
                   </div>
                 )}
               </div>
 
+              {folderSettingsSection === "albums" && <>
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">{tr("Rename selected album")}</label>
                 <div className="flex flex-col gap-2 sm:flex-row">
@@ -2851,12 +2966,48 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-sm text-muted-foreground">{tr("Deleting albums moves their photos back to All Photos.")}</p>
                 <Button type="button" variant="destructive" className="w-full sm:w-auto" onClick={() => void handleDeleteManagedFolders()} disabled={selectedManagedFolders.length === 0}>{tr("Delete selected")}</Button>
-              </div>
+              </div></>}
             </div>
           </div>
         </div>
       )}
 
+      {printQueueFolder && (
+        <dialog ref={(el) => {if (el && !el.open) el.showModal();}}
+          onCancel={(event) => {event.preventDefault(); setPrintQueueFolderId(null);}}
+          className="fixed inset-0 m-auto max-h-[88dvh] w-[min(94vw,900px)] overflow-y-auto rounded-lg bg-card p-4 text-foreground shadow-xl backdrop:bg-black/40 sm:p-6">
+          <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+            <label className="flex min-w-0 flex-col gap-1 text-sm font-medium">{tr("Print queue")}
+              <select value={printQueueFolder.id} onChange={(e) => setPrintQueueFolderId(e.target.value)} className="h-10 max-w-full rounded border border-border bg-background px-2">
+                {printFolders.map((folder) => <option key={folder.id} value={folder.id}>{folderPath(folder.id)}</option>)}
+              </select>
+            </label>
+            <Button type="button" variant="outline" onClick={() => setPrintQueueFolderId(null)}>{tr("Close")}</Button>
+          </div>
+          <PrintQueuePanel key={printQueueFolder.id} projectId={projectId} folder={printQueueFolder}
+            photos={photos} onFolderChanged={refreshFolders} onPhotoPrinted={handleQueuePhotoPrinted} />
+        </dialog>
+      )}
+      {moveFolderDialog && (
+        <dialog ref={(el) => {if (el && !el.open) el.showModal();}}
+          onCancel={(event) => {event.preventDefault(); if (!movingFolderBusy) setMoveFolderDialog(null);}}
+          className="fixed inset-0 m-auto w-[min(90vw,440px)] rounded-lg bg-card p-5 text-foreground shadow-xl backdrop:bg-black/40">
+          <h2 className="break-words font-semibold">{tr("Move album")}: {folderPath(moveFolderDialog.id)}</h2>
+          <label className="mt-4 block text-sm">{tr("Destination album")}
+            <select className="mt-1 h-10 w-full rounded border border-border bg-background px-2" value={moveFolderDialog.parent}
+              disabled={movingFolderBusy} onChange={(e) => setMoveFolderDialog({...moveFolderDialog, parent: e.target.value})}>
+              <option value="">{tr("Top level")}</option>
+              {folders.filter((f) => f.id === folders.find((row) => row.id === moveFolderDialog.id)?.parent_id || canMoveFolder(moveFolderDialog.id, f.id)).map((f) =>
+                <option key={f.id} value={f.id}>{folderPath(f.id)}</option>)}
+            </select>
+          </label>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button type="button" variant="outline" disabled={movingFolderBusy} onClick={() => setMoveFolderDialog(null)}>{tr("Cancel")}</Button>
+            <Button type="button" disabled={movingFolderBusy || !canMoveFolder(moveFolderDialog.id, moveFolderDialog.parent || null)}
+              onClick={() => void moveFolderTo(moveFolderDialog.id, moveFolderDialog.parent || null)}>{tr("Move")}</Button>
+          </div>
+        </dialog>
+      )}
       {downloadChoiceOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
@@ -2927,7 +3078,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
         destructive
         busy={deletingFolders}
         title={tr("Delete {count} sub-albums?").replace("{count}", String(selectedManagedFolders.length))}
-        description={tr("Photos inside them will be moved back to All Photos.")}
+        description={tr("Nested albums are also removed. Photos are kept in All Photos.")}
         confirmLabel={deletingFolders ? tr("Deleting…") : tr("Delete albums")}
         cancelLabel={tr("Cancel")}
         onConfirm={confirmDeleteManagedFolders}
