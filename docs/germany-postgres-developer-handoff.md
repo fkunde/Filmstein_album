@@ -163,3 +163,7 @@ rollback SQL; no originals or customer objects are copied/deleted. Verify
 the role ACL and peer connection, authenticated manager route and denied
 non-manager route in tests. Do not apply the Germany-only wrapper on hosted
 Supabase. Keep the migration/rollback in source control.
+
+### Failed upload placeholders in recycle bin (2026-12-24)
+
+Apply `ops/deploy/germany-failed-upload-bin.sql` once as the database operator before testing whole-photo deletion. It preserves the existing invoker RPC and ACL, permits only terminal failed new-original placeholders with no file rows, logs a standard whole-photo recycle-bin event, and preserves upload metadata when restored. The private helper locks the exact failed session with NOWAIT; a retry trigger rejects resurrection while binned. No R2 objects are deleted, no active uploads are cancelled, and no table or anonymous grants change. Restore any affected placeholder bin entries before using the paired rollback script if they need to be visible while the fix is rolled back.
