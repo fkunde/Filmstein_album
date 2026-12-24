@@ -3052,7 +3052,7 @@ export default function ProjectDetailView({ projectId, isSuperAdmin = false }: {
                   await handleBatchDelete('current-version');
                   setDeleteConfirmOpen(false);
                 }}
-                disabled={deleting}
+                disabled={deleting || displayPhotos.some(photo => selectedPhotoIds.has(photo.id) && !(Number.isSafeInteger(photo.latestVersionNo) && (photo.latestVersionNo ?? 0) >= 1))}
               >
                 {deleting ? tr("Deleting…") : tr("Delete Current Version")}
               </Button>
