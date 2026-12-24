@@ -146,3 +146,20 @@ progress origin and exposes a nested album-only projection from the existing
 progress function. Existing jobs conservatively stay album work; AI-only
 invalidation never suppresses previously pending album work. Apply before
 releasing Web; top-level counts and the media worker remain unchanged.
+
+## Subalbum hierarchy operations
+
+PR #4 permits authorized project managers to reparent or delete subalbums using
+the atomic folder-tree functions. The Germany PostgreSQL mode does not grant
+those public RPCs to the bridge role. Apply `ops/deploy/germany-folder-actions.sql`
+after the public folder-tree migration, before deploying the matching route.
+It grants only EXECUTE on two private-schema wrappers to the existing
+peer-authenticated backend action role. No anonymous grants, service key,
+new credentials, table grants or public listener are added. Legacy mode keeps
+the original service-role RPC route. SQL errors are mapped to client-safe
+conflict statuses; protected albums with photos or pending uploads remain
+blocked. For rollback, revert the release before applying the neighboring
+rollback SQL; no originals or customer objects are copied/deleted. Verify
+the role ACL and peer connection, authenticated manager route and denied
+non-manager route in tests. Do not apply the Germany-only wrapper on hosted
+Supabase. Keep the migration/rollback in source control.

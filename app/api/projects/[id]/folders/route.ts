@@ -1,4 +1,6 @@
 import { supabase } from '@/lib/supabase/server'
+import { reparentFolderDirect, deleteFoldersDirect } from '@/lib/photoActionDirect'
+import { invalidateProjectReadCaches } from '@/lib/projectReadCache'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { extractFolderShareAccessConfig, extractProjectShareAccessConfig, hashSharePassword, isFolderShareAccessGranted, isProjectShareAccessGranted } from '@/lib/shareAccess'
@@ -261,8 +263,17 @@ export async function PATCH(req: Request, context: RouteContext) {
       if ([name, accessMode, password, folderKind, settings, rotateCustomerUploadToken, rotatePrintClientToken].some((value) => value !== undefined)) {
         return Response.json({ success: false, error: 'Move the album separately from editing its settings' }, { status: 400 })
       }
-      const { data, error } = await supabase.rpc('reparent_project_folder', { p_project: id, p_folder: folderId, p_parent: parentId })
-      if (error) return folderMutationError(error)
+      let data: unknown;
+      if (process.env.SNAPFLARE_DATABASE_MODE === 'postgres') {
+        try { data = await reparentFolderDirect(id, folderId, parentId) }
+        catch (error) { return folderMutationError(error as {code?:string}) }
+      } else {
+        const result = await supabase.rpc('reparent_project_folder', { p_project: id, p_folder: folderId, p_parent: parentId })
+        if (result.error) return folderMutationError(result.error)
+        data = result.data
+      }
+      if (!data) return folderMutationError({})
+      invalidateProjectReadCaches(id)
       return Response.json({ success: true, data: mapFolderForAdmin(data as FolderRow) })
     }
 
@@ -386,15 +397,22 @@ export async function DELETE(req: Request, context: RouteContext) {
     const { folderIds, folderId } = await req.json()
 
     const seedIds: unknown[] = Array.isArray(folderIds) ? folderIds : [folderId]
-    if (seedIds.length === 0 || !seedIds.every(isFolderId)) {
+    if (seedIds.length === 0 || seedIds.length > 10000 || !seedIds.every(isFolderId)) {
       return Response.json({ success: false, error: 'Invalid folder id' }, { status: 400 })
     }
 
-    const { data, error } = await supabase.rpc('delete_project_folders', {
-      p_project: id,
-      p_folders: [...new Set(seedIds)],
-    })
-    if (error) return folderMutationError(error)
+    const distinct = [...new Set(seedIds)]
+    let data: unknown;
+    if (process.env.SNAPFLARE_DATABASE_MODE === 'postgres') {
+      try { data = await deleteFoldersDirect(id, distinct) }
+      catch (error) { return folderMutationError(error as {code?:string}) }
+    } else {
+      const result = await supabase.rpc('delete_project_folders', { p_project: id, p_folders: distinct })
+      if (result.error) return folderMutationError(result.error)
+      data = result.data
+    }
+    if (!Array.isArray(data)) return folderMutationError({})
+    invalidateProjectReadCaches(id)
     return Response.json({ success: true, deletedFolderIds: data })
 
   } catch {
