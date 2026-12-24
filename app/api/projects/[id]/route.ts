@@ -6,6 +6,7 @@ import { mapRowToProject } from '@/lib/mapProject'
 import { requireAdminApiAuth } from '@/lib/auth/session'
 import { getProjectPermissionContext } from '@/lib/auth/projectPermissions'
 import { mapRowToPhoto } from '@/lib/mapPhoto'
+import { mobilePhotoRenditions } from '@/lib/mobilePhotoRenditions'
 import { earliestSourceUpload } from '@/lib/photoGalleryOrder'
 import { getFirstVersionFiles, getFirstVersionNo, getLatestVersionFiles, getLatestVersionNo, groupPhotoFilesByVersion, type PhotoFileRow } from '@/lib/photoVersions'
 import { DeleteObjectCommand } from '@aws-sdk/client-s3'
@@ -132,6 +133,7 @@ export async function GET(req: Request, context: RouteContext) {
     const subset=publishedOnly?[]:url.searchParams.getAll("photo")
     if(subset.length>100||subset.some(v=>!v||v.length>100))return Response.json({}, {status:400})
     const isSnapshot = !publishedOnly && url.searchParams.get("snapshot") === "1"
+    const mobileRenditions = !publishedOnly && url.searchParams.get("mobileRenditions") === "1"
     let cachedProjectRow: Record<string, unknown> | null = null
     if (!publishedOnly) {
       const auth = await requireAdminApiAuth()
@@ -322,7 +324,8 @@ export async function GET(req: Request, context: RouteContext) {
       const fileRows = filesByPhotoId.get(row.global_photo_id) ?? []
       const latestVersion = getLatestVersionFiles(fileRows)
       const firstVersion = getFirstVersionFiles(fileRows)
-      const versionCount = groupPhotoFilesByVersion(fileRows).length
+      const groupedVersions = groupPhotoFilesByVersion(fileRows)
+      const versionCount = groupedVersions.length
 
       const mapped = mapRowToPhoto({
         ...(row as Record<string, unknown>),
@@ -349,7 +352,8 @@ export async function GET(req: Request, context: RouteContext) {
         first_version_no: getFirstVersionNo(fileRows),
       }, !publishedOnly)
       const original=firstVersion?.byBranch.original??firstVersion?.byBranch.raw
-      return publishedOnly?mapped:{...mapped,capture:original?.exif?.capture}
+      return publishedOnly?mapped:{...mapped,capture:original?.exif?.capture,
+        ...(mobileRenditions?{retouchRenditions:mobilePhotoRenditions(groupedVersions)}:{})}
     })
     project.photoCount = photos.length
 
